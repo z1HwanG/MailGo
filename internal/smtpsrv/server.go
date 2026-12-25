@@ -14,10 +14,10 @@ import (
 
 	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
-	"github.com/example/mail-server/internal/config"
-	"github.com/example/mail-server/internal/dkim"
-	"github.com/example/mail-server/internal/maildir"
-	"github.com/example/mail-server/internal/store"
+	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/dkim"
+	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/store"
 )
 
 // Server runs inbound SMTP (25) and authenticated submission (587).

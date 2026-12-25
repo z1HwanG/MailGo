@@ -20,11 +20,11 @@ import (
 	gomessage "github.com/emersion/go-message"
 	"github.com/emersion/go-message/mail"
 	"github.com/emersion/go-message/textproto"
-	"github.com/example/mail-server/internal/backup"
-	"github.com/example/mail-server/internal/config"
-	"github.com/example/mail-server/internal/maildir"
-	"github.com/example/mail-server/internal/smtpsrv"
-	"github.com/example/mail-server/internal/store"
+	"github.com/z1HwanG/MailGo/internal/backup"
+	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/smtpsrv"
+	"github.com/z1HwanG/MailGo/internal/store"
 )
 
 //go:embed static/*

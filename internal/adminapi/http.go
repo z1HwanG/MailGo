@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/example/mail-server/internal/backup"
-	"github.com/example/mail-server/internal/store"
+	"github.com/z1HwanG/MailGo/internal/backup"
+	"github.com/z1HwanG/MailGo/internal/store"
 )
 
 // Server serves admin endpoints guarded by an admin bearer token.

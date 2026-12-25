@@ -17,9 +17,9 @@ import (
 	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/emersion/go-message/textproto"
 	"github.com/emersion/go-sasl"
-	"github.com/example/mail-server/internal/config"
-	"github.com/example/mail-server/internal/maildir"
-	"github.com/example/mail-server/internal/store"
+	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/store"
 )
 
 // Server wraps listeners for IMAP (143) and implicit TLS IMAPS (993).

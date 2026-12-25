@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/example/mail-server/internal/dkim"
-	"github.com/example/mail-server/internal/maildir"
-	"github.com/example/mail-server/internal/store"
+	"github.com/z1HwanG/MailGo/internal/dkim"
+	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/store"
 )
 
 // Injector lets non-SMTP entry points (such as the Webmail UI) submit mail into the same pipeline.

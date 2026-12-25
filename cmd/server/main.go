@@ -10,15 +10,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/example/mail-server/internal/backup"
-	"github.com/example/mail-server/internal/config"
-	"github.com/example/mail-server/internal/dkim"
-	"github.com/example/mail-server/internal/imapsrv"
-	"github.com/example/mail-server/internal/maildir"
-	"github.com/example/mail-server/internal/outbound"
-	"github.com/example/mail-server/internal/smtpsrv"
-	"github.com/example/mail-server/internal/store"
-	"github.com/example/mail-server/internal/webapi"
+	"github.com/z1HwanG/MailGo/internal/backup"
+	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/dkim"
+	"github.com/z1HwanG/MailGo/internal/imapsrv"
+	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/outbound"
+	"github.com/z1HwanG/MailGo/internal/smtpsrv"
+	"github.com/z1HwanG/MailGo/internal/store"
+	"github.com/z1HwanG/MailGo/internal/webapi"
 )
 
 func main() {

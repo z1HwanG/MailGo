@@ -12,8 +12,8 @@ import (
 
 	"github.com/emersion/go-sasl"
 	smtpclient "github.com/emersion/go-smtp"
-	"github.com/example/mail-server/internal/config"
-	"github.com/example/mail-server/internal/store"
+	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/store"
 )
 
 // Worker polls the PostgreSQL outbound_queue and sends mail over a single worker loop.

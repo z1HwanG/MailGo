@@ -1,4 +1,4 @@
-module github.com/example/mail-server
+module github.com/z1HwanG/MailGo
 
 go 1.26.0
 
