@@ -56,3 +56,20 @@ Done in milestone 4 (operations and deliverability):
 - Scheduled backups: `BACKUP_INTERVAL` (default `24h`, `0` disables) runs an automatic backup at startup when the newest archive is older than the interval, and `BACKUP_KEEP` (default `7`, `0` keeps all) removes the oldest completed archives after each run.
 - Inbound authentication: SMTP port 25 messages are checked with SPF, DKIM (RSA-SHA256) and DMARC alignment; an `Authentication-Results` header is prepended before local delivery and the verdict is logged and shown in the Webmail detail view. DMARC failures are annotated, not rejected, so operators can tune DNS first.
 - Web attachments: compose supports multiple attachments via multipart upload (16 MiB total), received attachments are listed and downloadable from the Webmail detail view, and outbound MIME messages preserve filenames and binary content.
+
+Done in milestone 5 (safe reading and repeatable deployment):
+
+- HTML mail bodies are parsed alongside plain text. Webmail defaults to a sandboxed HTML view with a plain-text switch; scripts, forms, frames, event handlers and remote resources are blocked, so message content cannot access the MailGO session or load tracking pixels.
+- Every push to `main` runs tests and a Linux amd64 build in GitHub Actions, uploads the workflow artifact, and refreshes the public `latest` GitHub Release binary.
+- `deploy/update.sh` downloads the latest GitHub Release binary, checks its ELF header, atomically replaces the deployed binary, rebuilds the Compose service and waits for `/healthz`. It needs no GitHub token on the server.
+
+## Server update
+
+Run the checked-out script from the deployment directory:
+
+```bash
+cd /opt/1panel/apps/mailgo/mailgo
+./update.sh
+```
+
+The script defaults to `http://127.0.0.1:18080/healthz`. Override `MAILGO_DIR`, `MAILGO_RELEASE_URL`, or `MAILGO_HEALTH_URL` only for a non-standard deployment.

@@ -1,4 +1,4 @@
-let state = { email: '', isAdmin: false, folder: 'INBOX', selectedId: null };
+let state = { email: '', isAdmin: false, folder: 'INBOX', selectedId: null, htmlBody: '' };
 
 async function api(path, opts = {}) {
   const isForm = typeof FormData !== 'undefined' && opts.body instanceof FormData;
@@ -13,6 +13,48 @@ async function api(path, opts = {}) {
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function safeEmailHTML(html) {
+  const doc = new DOMParser().parseFromString(html || '', 'text/html');
+  doc.querySelectorAll('script, iframe, frame, object, embed, form, input, button, textarea, select, option, meta, link, base, style').forEach(el => el.remove());
+  doc.body.querySelectorAll('*').forEach(el => {
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase();
+      const value = attr.value.trim().toLowerCase();
+      if (name.startsWith('on') || ['srcdoc', 'formaction', 'action', 'method', 'target', 'ping'].includes(name)) {
+        el.removeAttribute(attr.name);
+      }
+      if (name === 'href' || name === 'xlink:href') {
+        el.removeAttribute(attr.name);
+      }
+      if ((name === 'href' || name === 'xlink:href' || name === 'src') && /^(javascript|vbscript|data:text\/html)/.test(value)) {
+        el.removeAttribute(attr.name);
+      }
+    }
+    if (el.tagName === 'IMG' && !/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(el.getAttribute('src') || '')) {
+      el.remove();
+    }
+  });
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:">`;
+  const baseStyle = `<style>body{margin:0;padding:4px 2px;color:#1e293b;background:#fff;font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;word-break:break-word}img{max-width:100%;height:auto}a{color:#2563eb}</style>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${csp}${baseStyle}</head><body>${doc.body.innerHTML}</body></html>`;
+}
+
+function showHTMLBody() {
+  if (!state.htmlBody) return;
+  $('dHtml').srcdoc = safeEmailHTML(state.htmlBody);
+  $('dHtml').classList.remove('hidden');
+  $('dBody').classList.add('hidden');
+  $('htmlViewBtn').classList.add('active');
+  $('plainViewBtn').classList.remove('active');
+}
+
+function showPlainBody() {
+  $('dHtml').classList.add('hidden');
+  $('dBody').classList.remove('hidden');
+  $('htmlViewBtn').classList.remove('active');
+  $('plainViewBtn').classList.add('active');
+}
 
 function showApp() {
   $('loginView').classList.add('hidden');
@@ -77,6 +119,9 @@ async function openMessage(id) {
     $('dFrom').textContent = '发件人：' + (m.from || '');
     $('dAuth').textContent = m.auth ? '认证结果：' + m.auth : '';
     $('dBody').textContent = m.body || '(无纯文本正文)';
+    state.htmlBody = m.html || '';
+    $('viewSwitch').classList.toggle('hidden', !state.htmlBody);
+    if (state.htmlBody) showHTMLBody(); else showPlainBody();
     $('dAttachments').innerHTML = (m.attachments || []).map(a =>
       `<a class="attachment-link" href="/api/messages/${m.id}/attachments/${a.index}">${esc(a.filename)}</a>`
     ).join('');
@@ -142,6 +187,8 @@ $('deleteMsgBtn').onclick = async () => {
   $('emptyRead').classList.remove('hidden');
   loadMessages();
 };
+$('htmlViewBtn').onclick = showHTMLBody;
+$('plainViewBtn').onclick = showPlainBody;
 $('sendBtn').onclick = async () => {
   $('sendMsg').textContent = '发送中…';
   try {

@@ -16,7 +16,7 @@ func TestStaticPagesAndAuthGuard(t *testing.T) {
 	mux := s.Handler()
 	for _, tc := range []struct{ path, wantSub string }{
 		{"/", "MailGO"},
-		{"/app.js", "doLogin"},
+		{"/app.js", "safeEmailHTML"},
 		{"/style.css", ".login-card"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
@@ -95,5 +95,40 @@ func TestBuildSimpleMessage(t *testing.T) {
 	}
 	if view.Subject != "hello" || !strings.Contains(view.Body, "line1") || len(view.Attachments) != 0 {
 		t.Fatalf("unexpected simple message: %+v", view)
+	}
+}
+
+func TestParseMessageWithHTMLBody(t *testing.T) {
+	raw := strings.Join([]string{
+		"From: Alice <alice@example.com>",
+		"To: Bob <bob@example.net>",
+		"Subject: HTML body",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/alternative; boundary="mailgo-test"`,
+		"",
+		"--mailgo-test",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"plain body",
+		"--mailgo-test",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		"<p>Hello <strong>HTML</strong></p>",
+		"--mailgo-test--",
+		"",
+	}, "\r\n")
+
+	view, err := parseMessageParts(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("parse message: %v", err)
+	}
+	if !strings.Contains(view.Body, "plain body") {
+		t.Fatalf("plain body missing: %+v", view)
+	}
+	if !strings.Contains(view.HTML, "<strong>HTML</strong>") {
+		t.Fatalf("HTML body missing: %+v", view)
+	}
+	if len(view.Attachments) != 0 {
+		t.Fatalf("inline HTML must not be treated as an attachment: %+v", view.Attachments)
 	}
 }

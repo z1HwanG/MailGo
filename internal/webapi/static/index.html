@@ -51,6 +51,11 @@
               <button id="deleteMsgBtn" class="danger small-btn">删除</button>
             </div>
           </div>
+          <div id="viewSwitch" class="view-switch hidden">
+            <button id="htmlViewBtn" class="small-btn">HTML</button>
+            <button id="plainViewBtn" class="small-btn">纯文本</button>
+          </div>
+          <iframe id="dHtml" class="body-html hidden" sandbox="" referrerpolicy="no-referrer" title="邮件正文"></iframe>
           <pre id="dBody" class="body-text"></pre>
           <div id="dAttachments" class="attachments"></div>
         </div>

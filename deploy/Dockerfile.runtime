@@ -1,0 +1,6 @@
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+COPY mail-server-linux-amd64 /usr/local/bin/mail-server
+RUN chmod +x /usr/local/bin/mail-server
+EXPOSE 25 587 143 993 8080
+ENTRYPOINT ["/usr/local/bin/mail-server"]

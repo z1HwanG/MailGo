@@ -88,6 +88,7 @@ type parsedMessage struct {
 	Subject     string
 	From        string
 	Body        string
+	HTML        string
 	Auth        string
 	Attachments []attachmentInfo
 }
@@ -287,6 +288,7 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": m.ID, "subject": view.Subject, "from": view.From, "body": view.Body,
+		"html": view.HTML,
 		"auth": view.Auth, "attachments": view.Attachments, "flags": flags, "size": m.SizeBytes,
 	})
 }
@@ -379,6 +381,11 @@ func parseMessageParts(r io.Reader) (parsedMessage, error) {
 			if (strings.HasPrefix(ct, "text/plain") || ct == "text") && view.Body == "" {
 				b, _ := io.ReadAll(io.LimitReader(p.Body, 2<<20))
 				view.Body = string(b)
+				continue
+			}
+			if ct == "text/html" && view.HTML == "" {
+				b, _ := io.ReadAll(io.LimitReader(p.Body, 2<<20))
+				view.HTML = string(b)
 				continue
 			}
 		}
