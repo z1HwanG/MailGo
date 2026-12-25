@@ -50,14 +50,14 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 func (s *Server) addUser(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Email    string `json:"email"`
-		password string `json:"password"`
+		Password string `json:"password"`
 		IsAdmin  bool   `json:"is_admin"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Email == "" || body.password == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Email == "" || body.Password == "" {
 		http.Error(w, `{"error":"email and password required"}`, http.StatusBadRequest)
 		return
 	}
-	if err := s.DB.AddUser(r.Context(), body.Email, body.password, body.IsAdmin); err != nil {
+	if err := s.DB.AddUser(r.Context(), body.Email, body.Password, body.IsAdmin); err != nil {
 		http.Error(w, `{"error":"failed to create user"}`, http.StatusInternalServerError)
 		return
 	}

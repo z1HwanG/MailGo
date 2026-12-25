@@ -64,11 +64,15 @@ func main() {
 	go outbound.New(cfg, db).Run(ctx)
 
 	backups := &backup.Service{Dir: cfg.BackupDir, Maildir: cfg.MaildirRoot, Export: db}
+	if cfg.BackupInterval > 0 {
+		log.Printf("automatic backups enabled: interval=%s keep=%d", cfg.BackupInterval, cfg.BackupKeep)
+		go backups.RunScheduler(ctx, cfg.BackupInterval, cfg.BackupKeep)
+	}
 	spoolDir := cfg.DataDir + string(os.PathSeparator) + "spool"
 	inject := &smtpsrv.Injector{Mail: mail, DB: db, SpoolDir: spoolDir, DKIM: signer}
 	webHandler := webapi.New(cfg, db, mail, backups, inject).Handler()
 	if bootEmail := os.Getenv("BOOTSTRAP_ADMIN_EMAIL"); bootEmail != "" {
-		if bootPass := os.Getenv("BOOTSTRAP_ADMIN_password"); bootPass != "" {
+		if bootPass := os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"); bootPass != "" {
 			if err := db.AddUser(ctx, bootEmail, bootPass, true); err != nil {
 				log.Printf("bootstrap admin: %v", err)
 			} else {

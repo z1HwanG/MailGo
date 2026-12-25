@@ -46,7 +46,7 @@ func TestSignProducesValidRSASignature(t *testing.T) {
 	}
 	bh := sha256.Sum256(canonicalBody(parts[1]))
 	unsigned := "v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=default; h=from:to:subject:date; bh=" + base64.StdEncoding.EncodeToString(bh[:]) + "; b="
-	toSign := strings.Join(chosen, "\r\n") + "\r\n" + "dkim-signature:" + canonicalHeader("DKIM-Signature: "+unsigned)
+	toSign := strings.Join(chosen, "\r\n") + "\r\n" + canonicalHeader("DKIM-Signature: "+unsigned)
 	dg := sha256.Sum256([]byte(toSign))
 	if err := rsa.VerifyPKCS1v15(&key.PublicKey, crypto.SHA256, dg[:], sig); err != nil {
 		t.Fatalf("signature did not verify: %v", err)

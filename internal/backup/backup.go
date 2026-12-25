@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -115,8 +116,21 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 	if err := zw.Close(); err != nil {
 		return Info{}, err
 	}
-	name := "backup-" + time.Now().UTC().Format("20060102-150405") + ".zip"
+	base := "backup-" + time.Now().UTC().Format("20060102-150405")
+	name := base + ".zip"
 	finalName := filepath.Join(s.Dir, name)
+	for i := 1; ; i++ {
+		_, statErr := os.Stat(finalName)
+		if statErr == nil {
+			name = fmt.Sprintf("%s-%d.zip", base, i)
+			finalName = filepath.Join(s.Dir, name)
+			continue
+		}
+		if os.IsNotExist(statErr) {
+			break
+		}
+		return Info{}, statErr
+	}
 	if err := tmp.Close(); err != nil {
 		return Info{}, err
 	}
@@ -166,6 +180,110 @@ func (s *Service) List() ([]Info, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out, nil
+}
+
+// Prune removes the oldest completed backups so at most keep archives remain.
+// A keep value of zero disables cleanup and keeps every backup.
+func (s *Service) Prune(keep int) ([]string, error) {
+	if keep <= 0 {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(s.Dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	type candidate struct {
+		name    string
+		modTime time.Time
+	}
+	var backups []candidate
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "backup-") || !strings.HasSuffix(e.Name(), ".zip") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		backups = append(backups, candidate{name: e.Name(), modTime: info.ModTime()})
+	}
+	if len(backups) <= keep {
+		return nil, nil
+	}
+	sort.Slice(backups, func(i, j int) bool { return backups[i].modTime.After(backups[j].modTime) })
+	var removed []string
+	var firstErr error
+	for _, b := range backups[keep:] {
+		if err := os.Remove(filepath.Join(s.Dir, b.name)); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		removed = append(removed, b.name)
+	}
+	return removed, firstErr
+}
+
+// RunScheduler creates backups on the configured interval and prunes old archives.
+// It runs an initial backup immediately when no recent backup exists.
+func (s *Service) RunScheduler(ctx context.Context, interval time.Duration, keep int) {
+	if interval <= 0 {
+		return
+	}
+	for {
+		delay := s.nextDelay(time.Now(), interval)
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+				continue
+			}
+		}
+		createCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		info, err := s.Create(createCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("automatic backup failed: %v", err)
+			timer := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
+		}
+		log.Printf("automatic backup created: %s (%d bytes)", info.Name, info.SizeBytes)
+		removed, pruneErr := s.Prune(keep)
+		if pruneErr != nil {
+			log.Printf("backup retention cleanup failed: %v", pruneErr)
+		}
+		if len(removed) > 0 {
+			log.Printf("backup retention removed %d old archive(s)", len(removed))
+		}
+	}
+}
+
+func (s *Service) nextDelay(now time.Time, interval time.Duration) time.Duration {
+	items, err := s.List()
+	if err != nil || len(items) == 0 {
+		return 0
+	}
+	elapsed := now.Sub(items[0].CreatedAt)
+	if elapsed >= interval {
+		return 0
+	}
+	return interval - elapsed
 }
 
 // Open verifies the filename is inside the backup directory and returns the archive for download.

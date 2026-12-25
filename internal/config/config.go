@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"time"
 )
 
 // Config holds all settings for the mail server process.
@@ -30,6 +31,8 @@ type Config struct {
 	RelayPort      int
 	RelayUsername  string
 	RelayPassword  string
+	BackupInterval time.Duration
+	BackupKeep     int
 }
 
 func env(key, fallback string) string {
@@ -44,6 +47,14 @@ func Load() (Config, error) {
 	relayPort, err := strconv.Atoi(env("RELAY_PORT", "587"))
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid RELAY_PORT: %w", err)
+	}
+	backupInterval, err := time.ParseDuration(env("BACKUP_INTERVAL", "24h"))
+	if err != nil || backupInterval < 0 {
+		return Config{}, fmt.Errorf("invalid BACKUP_INTERVAL")
+	}
+	backupKeep, err := strconv.Atoi(env("BACKUP_KEEP", "7"))
+	if err != nil || backupKeep < 0 {
+		return Config{}, fmt.Errorf("invalid BACKUP_KEEP")
 	}
 	cfg := Config{
 		Hostname:       env("MAIL_HOSTNAME", "mail.localhost"),
@@ -67,6 +78,8 @@ func Load() (Config, error) {
 		RelayPort:      relayPort,
 		RelayUsername:  env("RELAY_USERNAME", ""),
 		RelayPassword:  env("RELAY_PASSWORD", ""),
+		BackupInterval: backupInterval,
+		BackupKeep:     backupKeep,
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")

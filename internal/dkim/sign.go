@@ -111,7 +111,7 @@ func (s *Signer) Sign(raw []byte, fromDomain string) ([]byte, error) {
 	if len(chosen) > 0 {
 		toSign += "\r\n"
 	}
-	toSign += "dkim-signature:" + canonicalHeader("DKIM-Signature: "+unsigned)
+	toSign += canonicalHeader("DKIM-Signature: " + unsigned)
 	digest := sha256.Sum256([]byte(toSign))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, s.key, crypto.SHA256, digest[:])
 	if err != nil {

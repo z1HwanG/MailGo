@@ -9,14 +9,16 @@ services:
       REDIS_URL: ${REDIS_URL:-}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set a long random token}
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
-      BOOTSTRAP_ADMIN_password: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
       MAILDIR_ROOT: /data/maildir
       BACKUP_DIR: /data/backups
       DATA_DIR: /data
       RELAY_HOST: ${RELAY_HOST:-}
       RELAY_PORT: ${RELAY_PORT:-587}
       RELAY_USERNAME: ${RELAY_USERNAME:-}
-      RELAY_password: ${RELAY_PASSWORD:-}
+      RELAY_PASSWORD: ${RELAY_PASSWORD:-}
+      BACKUP_INTERVAL: ${BACKUP_INTERVAL:-24h}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
       GOMEMLIMIT: 400MiB
     ports:
       - "25:25"

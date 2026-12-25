@@ -46,11 +46,13 @@
           <div class="detail-head">
             <h2 id="dSubject"></h2>
             <div class="muted small" id="dFrom"></div>
+            <div class="muted small auth-line" id="dAuth"></div>
             <div class="detail-actions">
               <button id="deleteMsgBtn" class="danger small-btn">删除</button>
             </div>
           </div>
           <pre id="dBody" class="body-text"></pre>
+          <div id="dAttachments" class="attachments"></div>
         </div>
       </div>
     </main>
@@ -90,6 +92,8 @@
       <label>收件人（多个用逗号分隔）<input id="toInput" placeholder="friend@example.com"></label>
       <label>主题<input id="subjectInput"></label>
       <label>正文<textarea id="bodyInput" rows="10"></textarea></label>
+      <label>附件<input id="attachInput" type="file" multiple></label>
+      <div id="attachList" class="attach-list muted small"></div>
       <button id="sendBtn" class="primary full">发送</button>
       <div id="sendMsg" class="muted small"></div>
     </div>

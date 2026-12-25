@@ -1,10 +1,11 @@
 let state = { email: '', isAdmin: false, folder: 'INBOX', selectedId: null };
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...opts,
-  });
+  const isForm = typeof FormData !== 'undefined' && opts.body instanceof FormData;
+  const headers = isForm
+    ? { ...(opts.headers || {}) }
+    : { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  const res = await fetch(path, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || '请求失败');
   return data;
@@ -74,7 +75,11 @@ async function openMessage(id) {
     $('msgDetail').classList.remove('hidden');
     $('dSubject').textContent = m.subject || '(无主题)';
     $('dFrom').textContent = '发件人：' + (m.from || '');
+    $('dAuth').textContent = m.auth ? '认证结果：' + m.auth : '';
     $('dBody').textContent = m.body || '(无纯文本正文)';
+    $('dAttachments').innerHTML = (m.attachments || []).map(a =>
+      `<a class="attachment-link" href="/api/messages/${m.id}/attachments/${a.index}">${esc(a.filename)}</a>`
+    ).join('');
     loadMessages();
   } catch (e) {
     alert(e.message);
@@ -117,8 +122,18 @@ $('loginPass').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin
 $('logoutBtn').onclick = async () => { await api('/api/logout', { method: 'POST' }); location.reload(); };
 $('refreshBtn').onclick = loadMessages;
 $('adminTabBtn').onclick = loadAdmin;
-$('composeBtn').onclick = () => { $('composeModal').classList.remove('hidden'); $('sendMsg').textContent = ''; };
+$('composeBtn').onclick = () => {
+  $('composeModal').classList.remove('hidden');
+  $('sendMsg').textContent = '';
+  $('attachList').innerHTML = '';
+};
 $('closeCompose').onclick = () => $('composeModal').classList.add('hidden');
+$('attachInput').onchange = () => {
+  const files = [...$('attachInput').files];
+  $('attachList').innerHTML = files.length
+    ? '已选择：' + files.map(f => `${esc(f.name)} (${(f.size / 1024).toFixed(1)}K)`).join('、')
+    : '';
+};
 $('deleteMsgBtn').onclick = async () => {
   if (!state.selectedId) return;
   await api('/api/messages/' + state.selectedId, { method: 'DELETE' });
@@ -130,9 +145,20 @@ $('deleteMsgBtn').onclick = async () => {
 $('sendBtn').onclick = async () => {
   $('sendMsg').textContent = '发送中…';
   try {
-    const to = $('toInput').value.split(',').map(s => s.trim()).filter(Boolean);
-    await api('/api/send', { method: 'POST', body: JSON.stringify({ to, subject: $('subjectInput').value, text: $('bodyInput').value }) });
+    const form = new FormData();
+    form.append('to', $('toInput').value);
+    form.append('subject', $('subjectInput').value);
+    form.append('text', $('bodyInput').value);
+    for (const file of $('attachInput').files) {
+      form.append('attachments', file, file.name);
+    }
+    await api('/api/send', { method: 'POST', body: form });
     $('sendMsg').textContent = '已提交投递';
+    $('toInput').value = '';
+    $('subjectInput').value = '';
+    $('bodyInput').value = '';
+    $('attachInput').value = '';
+    $('attachList').innerHTML = '';
     setTimeout(() => { $('composeModal').classList.add('hidden'); }, 800);
     if (state.folder === 'Sent') loadMessages();
   } catch (e) { $('sendMsg').textContent = e.message; }

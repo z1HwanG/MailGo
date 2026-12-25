@@ -1,10 +1,8 @@
 # Mail Server (Go)
 
-A compact mail server designed for a 2-core, 2 GiB host running PostgreSQL and Redis in Docker.
-
 ## Architecture
 
-- **Go single static binary** (`CGO_ENABLED=0`, `pgx` pure-Go driver), built by GitHub Actions or cross-compiled locally.
+- **Go single static binary** (`CGO_ENABLED=0`, `pgx` pure-Go driver).
 - **Maildir on disk** holds message bodies and attachments; directories and Maildir filename flags (`:2,S` on Linux) carry folder and flag state. Streamed end to end, never buffered whole in memory.
 - **PostgreSQL** is authoritative for accounts, domains, message index metadata and the persistent outbound queue. Connection pool is capped at 8.
 - **Redis** is optional and treated as disposable coordination/cache infrastructure.
@@ -51,8 +49,10 @@ Done in milestone 3 (browser UI and management):
 - Cookie session login (`/api/login`) backed by Argon2id user records.
 - Webmail: folder navigation (INBOX/Sent/Drafts/Trash plus custom folders), message list with disk-to-PG reconciliation (`syncMaildir` scans Maildir and registers unindexed files so restored or dropped-in mail appears), plain-text reading (auto-marks `\Seen`), delete, and composing/sending (`/api/send` delivers locally, saves to `Sent`, queues remote recipients with DKIM signing if configured).
 - Admin console tab (visible to admin accounts): create users (normal/admin), add domains, create/list/download/restore backups with one click. Restore verifies SHA-256 manifest first, restores accounts/domains and `maildir/` files, then rebuilds the message index from disk.
-- First admin bootstrap: set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_password` in environment (wired into `deploy/docker-compose.yml`); on startup the user is created as admin if missing.
+- First admin bootstrap: set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in environment (wired into `deploy/docker-compose.yml`); on startup the user is created as admin if missing.
 
-Still to do:
+Done in milestone 4 (operations and deliverability):
 
-1. Scheduled automatic backups and retention cleanup; inbound SPF/DKIM/DMARC checks; attachments upload/download in the web UI.
+- Scheduled backups: `BACKUP_INTERVAL` (default `24h`, `0` disables) runs an automatic backup at startup when the newest archive is older than the interval, and `BACKUP_KEEP` (default `7`, `0` keeps all) removes the oldest completed archives after each run.
+- Inbound authentication: SMTP port 25 messages are checked with SPF, DKIM (RSA-SHA256) and DMARC alignment; an `Authentication-Results` header is prepended before local delivery and the verdict is logged and shown in the Webmail detail view. DMARC failures are annotated, not rejected, so operators can tune DNS first.
+- Web attachments: compose supports multiple attachments via multipart upload (16 MiB total), received attachments are listed and downloadable from the Webmail detail view, and outbound MIME messages preserve filenames and binary content.

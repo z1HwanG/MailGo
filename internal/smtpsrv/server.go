@@ -2,6 +2,7 @@
 package smtpsrv
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"github.com/emersion/go-smtp"
 	"github.com/z1HwanG/MailGo/internal/config"
 	"github.com/z1HwanG/MailGo/internal/dkim"
+	"github.com/z1HwanG/MailGo/internal/mailauth"
 	"github.com/z1HwanG/MailGo/internal/maildir"
 	"github.com/z1HwanG/MailGo/internal/store"
 )
@@ -71,14 +73,26 @@ type backend struct {
 }
 
 func (b *backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
-	return &session{b: b, authed: ""}, nil
+	s := &session{b: b, authed: "", conn: c}
+	if c != nil {
+		if addr := c.Conn().RemoteAddr(); addr != nil {
+			host, _, err := net.SplitHostPort(addr.String())
+			if err != nil {
+				host = addr.String()
+			}
+			s.remoteIP = net.ParseIP(host)
+		}
+	}
+	return s, nil
 }
 
 type session struct {
-	b      *backend
-	from   string
-	rcpts  []string
-	authed string
+	b        *backend
+	conn     *smtp.Conn
+	from     string
+	rcpts    []string
+	authed   string
+	remoteIP net.IP
 }
 
 func (s *session) Reset()        { s.from = ""; s.rcpts = nil }
@@ -149,15 +163,39 @@ func (s *session) Data(r io.Reader) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	var localRaw []byte
+	if !s.b.submission {
+		raw, rerr := os.ReadFile(spoolPath)
+		if rerr != nil {
+			return rerr
+		}
+		helo := ""
+		if s.conn != nil {
+			helo = s.conn.Hostname()
+		}
+		result := mailauth.Check(ctx, raw, s.remoteIP, helo, s.from)
+		log.Printf("mailauth from=%s ip=%v %s", s.from, s.remoteIP, result.Summary())
+		localRaw = mailauth.Annotate(raw, result, s.b.s.cfg.Hostname)
+	}
 	var outbound []string
 	for _, rcpt := range s.rcpts {
 		if s.b.s.db.IsLocalUser(ctx, rcpt) {
-			lf, openErr := os.Open(spoolPath)
-			if openErr != nil {
-				return openErr
+			var reader io.Reader
+			var lf *os.File
+			if localRaw != nil {
+				reader = bytes.NewReader(localRaw)
+			} else {
+				opened, openErr := os.Open(spoolPath)
+				if openErr != nil {
+					return openErr
+				}
+				lf = opened
+				reader = lf
 			}
-			rel, size, derr := s.b.s.mail.Deliver(rcpt, "INBOX", lf)
-			_ = lf.Close()
+			rel, size, derr := s.b.s.mail.Deliver(rcpt, "INBOX", reader)
+			if lf != nil {
+				_ = lf.Close()
+			}
 			if derr != nil {
 				return derr
 			}

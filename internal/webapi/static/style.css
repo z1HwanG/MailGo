@@ -45,6 +45,11 @@ button { cursor: pointer; border: none; border-radius: 6px; padding: 9px 14px; f
 .detail { background: #fff; border-radius: 10px; padding: 24px; box-shadow: 0 1px 3px rgba(0,0,0,.05); }
 .detail-head h2 { margin: 0 0 8px; font-size: 20px; }
 .detail-actions { margin-top: 12px; }
+.auth-line { margin-top: 6px; word-break: break-word; }
+.attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.attachment-link { display: inline-block; padding: 6px 10px; background: #eff6ff; color: #1d4ed8; border-radius: 6px; text-decoration: none; font-size: 13px; }
+.attachment-link:hover { background: #dbeafe; }
+.attach-list { margin: -6px 0 12px; word-break: break-all; }
 .body-text { white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 15px; line-height: 1.65; border-top: 1px solid #e2e8f0; padding-top: 18px; }
 .admin { flex-direction: column; gap: 16px; padding: 24px; overflow-y: auto; }
 .card { background: #fff; padding: 20px; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.05); }
