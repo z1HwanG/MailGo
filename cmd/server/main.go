@@ -1,0 +1,90 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/example/mail-server/internal/backup"
+	"github.com/example/mail-server/internal/config"
+	"github.com/example/mail-server/internal/dkim"
+	"github.com/example/mail-server/internal/imapsrv"
+	"github.com/example/mail-server/internal/maildir"
+	"github.com/example/mail-server/internal/outbound"
+	"github.com/example/mail-server/internal/smtpsrv"
+	"github.com/example/mail-server/internal/store"
+	"github.com/example/mail-server/internal/webapi"
+)
+
+func main() {
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var db *store.DB
+	for i := 0; i < 30; i++ {
+		db, err = store.Connect(ctx, cfg.DatabaseURL)
+		if err == nil {
+			break
+		}
+		log.Printf("waiting for postgres: %v", err)
+		time.Sleep(2 * time.Second)
+	}
+	if err != nil {
+		log.Fatalf("database unreachable: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		log.Fatalf("migrate: %v", err)
+	}
+
+	mail := &maildir.Store{Root: cfg.MaildirRoot}
+	var tlsCfg *tls.Config
+	if cfg.TLSCertPath != "" && cfg.TLSKeyPath != "" {
+		cert, cerr := tls.LoadX509KeyPair(cfg.TLSCertPath, cfg.TLSKeyPath)
+		if cerr != nil {
+			log.Fatalf("load TLS cert/key: %v", cerr)
+		}
+		tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	}
+	signer, derr := dkim.LoadSigner(cfg.DKIMKeyPath, cfg.DKIMDomain, cfg.DKIMSelector)
+	if derr != nil {
+		log.Fatalf("load DKIM key: %v", derr)
+	}
+	smtpsrv.New(cfg, db, mail, tlsCfg, signer).Start()
+	imapsrv.New(cfg, db, mail, tlsCfg).Start()
+	go outbound.New(cfg, db).Run(ctx)
+
+	backups := &backup.Service{Dir: cfg.BackupDir, Maildir: cfg.MaildirRoot, Export: db}
+	spoolDir := cfg.DataDir + string(os.PathSeparator) + "spool"
+	inject := &smtpsrv.Injector{Mail: mail, DB: db, SpoolDir: spoolDir, DKIM: signer}
+	webHandler := webapi.New(cfg, db, mail, backups, inject).Handler()
+	if bootEmail := os.Getenv("BOOTSTRAP_ADMIN_EMAIL"); bootEmail != "" {
+		if bootPass := os.Getenv("BOOTSTRAP_ADMIN_password"); bootPass != "" {
+			if err := db.AddUser(ctx, bootEmail, bootPass, true); err != nil {
+				log.Printf("bootstrap admin: %v", err)
+			} else {
+				log.Printf("bootstrap admin ensured for %s", bootEmail)
+			}
+		}
+	}
+	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: webHandler, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+	log.Printf("admin HTTP listening on %s", cfg.HTTPAddr)
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("http: %v", err)
+	}
+}

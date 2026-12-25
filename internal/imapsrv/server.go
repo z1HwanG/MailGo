@@ -1,0 +1,620 @@
+// Package imapsrv provides an IMAP4rev1 server backed by PostgreSQL metadata and Maildir files.
+package imapsrv
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/emersion/go-message/textproto"
+	"github.com/emersion/go-sasl"
+	"github.com/example/mail-server/internal/config"
+	"github.com/example/mail-server/internal/maildir"
+	"github.com/example/mail-server/internal/store"
+)
+
+// Server wraps listeners for IMAP (143) and implicit TLS IMAPS (993).
+type Server struct {
+	cfg    config.Config
+	db     *store.DB
+	mail   *maildir.Store
+	tlsCfg *tls.Config
+}
+
+// New constructs an IMAP server instance.
+func New(cfg config.Config, db *store.DB, mail *maildir.Store, tlsCfg *tls.Config) *Server {
+	return &Server{cfg: cfg, db: db, mail: mail, tlsCfg: tlsCfg}
+}
+
+// Start launches plaintext/STARTTLS and optional implicit TLS listeners.
+func (s *Server) Start() {
+	ln, err := net.Listen("tcp", s.cfg.IMAPAddr)
+	if err != nil {
+		log.Printf("imap listen %s failed: %v", s.cfg.IMAPAddr, err)
+	} else {
+		go s.serve(ln, false)
+	}
+	if s.tlsCfg != nil && s.cfg.IMAPSAddr != "" {
+		tln, err := net.Listen("tcp", s.cfg.IMAPSAddr)
+		if err != nil {
+			log.Printf("imaps listen %s failed: %v", s.cfg.IMAPSAddr, err)
+		} else {
+			go s.serve(tls.NewListener(tln, s.tlsCfg), true)
+		}
+	}
+}
+
+func (s *Server) serve(ln net.Listener, implicitTLS bool) {
+	srv := imapserver.New(&imapserver.Options{
+		NewSession: func(c *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return &session{s: s, tlsActive: implicitTLS}, nil, nil
+		},
+		TLSConfig:    s.tlsCfg,
+		InsecureAuth: s.tlsCfg == nil,
+		Caps: imap.CapSet{
+			imap.CapIMAP4rev1: {},
+			imap.CapIdle:      {},
+			imap.CapMove:      {},
+			imap.CapUIDPlus:   {},
+		},
+	})
+	log.Printf("imap listening on %s (tls=%v)", ln.Addr(), implicitTLS)
+	if err := srv.Serve(ln); err != nil {
+		log.Printf("imap serve stopped: %v", err)
+	}
+}
+
+type session struct {
+	s         *Server
+	email     string
+	selected  string
+	tlsActive bool
+}
+
+func (se *session) Close() error { return nil }
+
+func (se *session) Login(username, password string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if !se.s.db.CheckPassword(ctx, username, password) {
+		return imapserver.ErrAuthFailed
+	}
+	se.email = strings.ToLower(username)
+	_, _ = se.s.db.EnsureMailbox(ctx, se.email, "INBOX")
+	return nil
+}
+
+func (se *session) AuthenticateMechanisms() []string { return []string{sasl.Plain} }
+
+func (se *session) Authenticate(mech string) (sasl.Server, error) {
+	if mech != sasl.Plain {
+		return nil, fmt.Errorf("unsupported mechanism")
+	}
+	return sasl.NewPlainServer(func(identity, username, password string) error {
+		return se.Login(username, password)
+	}), nil
+}
+
+func (se *session) Unselect() error {
+	se.selected = ""
+	return nil
+}
+
+func normalizeFolder(name string) string {
+	if name == "" || strings.EqualFold(name, "INBOX") {
+		return "INBOX"
+	}
+	return strings.TrimPrefix(name, ".")
+}
+
+func (se *session) Select(mailbox string, options *imap.SelectOptions) (*imap.SelectData, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	name := normalizeFolder(mailbox)
+	uidValid, err := se.s.db.EnsureMailbox(ctx, se.email, name)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, name)
+	if err != nil {
+		return nil, err
+	}
+	se.selected = name
+	var maxUID imap.UID
+	for _, m := range msgs {
+		if imap.UID(m.ID) > maxUID {
+			maxUID = imap.UID(m.ID)
+		}
+	}
+	return &imap.SelectData{
+		Flags:          []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted, imap.FlagDraft},
+		PermanentFlags: []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted, imap.FlagDraft},
+		NumMessages:    uint32(len(msgs)),
+		UIDNext:        maxUID + 1,
+		UIDValidity:    uidValid,
+	}, nil
+}
+
+func (se *session) Create(mailbox string, options *imap.CreateOptions) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := se.s.db.EnsureMailbox(ctx, se.email, normalizeFolder(mailbox))
+	return err
+}
+
+func (se *session) Delete(mailbox string) error {
+	if normalizeFolder(mailbox) == "INBOX" {
+		return fmt.Errorf("cannot delete INBOX")
+	}
+	return nil
+}
+
+func (se *session) Rename(mailbox, newName string, options *imap.RenameOptions) error {
+	return fmt.Errorf("RENAME is not supported")
+}
+func (se *session) Subscribe(mailbox string) error   { return nil }
+func (se *session) Unsubscribe(mailbox string) error { return nil }
+
+func (se *session) List(w *imapserver.ListWriter, ref string, patterns []string, options *imap.ListOptions) error {
+	names := []string{"INBOX", "Sent", "Drafts", "Trash"}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	distinct, _ := se.s.db.DistinctFolders(ctx, se.email)
+	seen := map[string]bool{}
+	for _, n := range names {
+		seen[n] = true
+	}
+	for _, n := range distinct {
+		if !seen[n] {
+			names = append(names, n)
+			seen[n] = true
+		}
+	}
+	for _, name := range names {
+		match := false
+		for _, p := range patterns {
+			if p == "*" || p == "%" || strings.EqualFold(p, name) {
+				match = true
+			}
+		}
+		if !match {
+			continue
+		}
+		var status *imap.StatusData
+		if options.ReturnStatus != nil {
+			if st, serr := se.Status(name, options.ReturnStatus); serr == nil {
+				status = st
+			}
+		}
+		if err := w.WriteList(&imap.ListData{Mailbox: name, Delim: '.', Status: status}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (se *session) Status(mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	name := normalizeFolder(mailbox)
+	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, name)
+	if err != nil {
+		return nil, err
+	}
+	var unseen uint32
+	var maxUID imap.UID
+	for _, m := range msgs {
+		if !containsFlag(m.Flags, imap.FlagSeen) {
+			unseen++
+		}
+		if imap.UID(m.ID) > maxUID {
+			maxUID = imap.UID(m.ID)
+		}
+	}
+	uidV, _ := se.s.db.EnsureMailbox(ctx, se.email, name)
+	return &imap.StatusData{
+		Mailbox:     name,
+		NumMessages: u32ptr(uint32(len(msgs))),
+		UIDNext:     maxUID + 1,
+		UIDValidity: uidV,
+		NumUnseen:   &unseen,
+	}, nil
+}
+
+func u32ptr(v uint32) *uint32 { return &v }
+
+func (se *session) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	name := normalizeFolder(mailbox)
+	var flags []string
+	if options != nil {
+		for _, f := range options.Flags {
+			flags = append(flags, string(f))
+		}
+	}
+	rel, size, err := se.s.mail.Deliver(se.email, name, r)
+	if err != nil {
+		return nil, err
+	}
+	uid, err := se.s.db.InsertMessageAt(ctx, se.email, name, rel, flags, size)
+	if err != nil {
+		return nil, err
+	}
+	uidV, _ := se.s.db.EnsureMailbox(ctx, se.email, name)
+	return &imap.AppendData{UIDValidity: uidV, UID: imap.UID(uid)}, nil
+}
+
+func (se *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
+	if se.selected == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	if err != nil {
+		return err
+	}
+	return w.WriteNumMessages(uint32(len(msgs)))
+}
+
+func (se *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	ctx := context.Background()
+	var knownMax uint32
+	if se.selected != "" {
+		if msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected); err == nil {
+			for _, m := range msgs {
+				if uint32(m.ID) > knownMax {
+					knownMax = uint32(m.ID)
+				}
+			}
+		}
+	}
+	for {
+		select {
+		case <-stop:
+			return nil
+		case <-ticker.C:
+			if se.selected == "" {
+				continue
+			}
+			msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+			if err != nil {
+				continue
+			}
+			newMax := uint32(0)
+			for _, m := range msgs {
+				if uint32(m.ID) > newMax {
+					newMax = uint32(m.ID)
+				}
+			}
+			if newMax != knownMax {
+				if err := w.WriteNumMessages(uint32(len(msgs))); err != nil {
+					return err
+				}
+				knownMax = newMax
+			}
+		}
+	}
+}
+
+func (se *session) Expunge(w *imapserver.ExpungeWriter, uids *imap.UIDSet) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	if err != nil {
+		return err
+	}
+	// Walk in reverse so expunging higher sequence numbers never shifts lower ones.
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		match := uids == nil
+		if uids != nil {
+			match = uids.Contains(imap.UID(m.ID))
+		}
+		if match && containsFlag(m.Flags, imap.FlagDeleted) {
+			_ = se.s.db.DeleteMessageRow(ctx, se.email, m.RelPath)
+			_ = se.s.mail.Remove(se.email, m.RelPath)
+			if err := w.WriteExpunge(uint32(i + 1)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (se *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria, options *imap.SearchOptions) (*imap.SearchData, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	if err != nil {
+		return nil, err
+	}
+	var seqSet imap.SeqSet
+	var uidSet imap.UIDSet
+	for i, m := range msgs {
+		seq := uint32(i + 1)
+		if !matchCriteria(m, seq, criteria) {
+			continue
+		}
+		seqSet.AddNum(seq)
+		uidSet.AddNum(imap.UID(m.ID))
+	}
+	data := &imap.SearchData{All: seqSet}
+	if kind == imapserver.NumKindUID {
+		data.All = uidSet
+	}
+	return data, nil
+}
+
+func matchCriteria(m store.MessageMeta, seq uint32, c *imap.SearchCriteria) bool {
+	for _, s := range c.SeqNum {
+		if !s.Contains(seq) {
+			return false
+		}
+	}
+	for _, u := range c.UID {
+		if !u.Contains(imap.UID(m.ID)) {
+			return false
+		}
+	}
+	for _, sf := range c.Flag {
+		if !containsFlag(m.Flags, sf) {
+			return false
+		}
+	}
+	for _, nf := range c.NotFlag {
+		if containsFlag(m.Flags, nf) {
+			return false
+		}
+	}
+	return true
+}
+
+func (se *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	if err != nil {
+		return err
+	}
+	for i, m := range msgs {
+		seq := uint32(i + 1)
+		contains := false
+		switch ns := numSet.(type) {
+		case imap.SeqSet:
+			contains = ns.Contains(seq)
+		case imap.UIDSet:
+			contains = ns.Contains(imap.UID(m.ID))
+		}
+		if !contains {
+			continue
+		}
+		if err := se.fetchOne(ctx, w.CreateMessage(seq), m, options); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWriter, m store.MessageMeta, o *imap.FetchOptions) (err error) {
+	defer func() {
+		if cerr := rw.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	rw.WriteUID(imap.UID(m.ID))
+	flags := m.Flags
+	markSeen := false
+	for _, bs := range o.BodySection {
+		if !bs.Peek {
+			markSeen = true
+		}
+	}
+	if markSeen && !containsFlag(flags, imap.FlagSeen) {
+		flags = append(flags, string(imap.FlagSeen))
+		_ = se.s.db.UpdateFlags(ctx, se.email, m.RelPath, m.Flags, flags)
+	}
+	if o.Flags {
+		imf := make([]imap.Flag, len(flags))
+		for i, f := range flags {
+			imf[i] = imap.Flag(f)
+		}
+		rw.WriteFlags(imf)
+	}
+	if o.InternalDate {
+		rw.WriteInternalDate(m.InternalDate)
+	}
+	if o.RFC822Size {
+		rw.WriteRFC822Size(m.SizeBytes)
+	}
+	if o.Envelope || o.BodyStructure != nil || len(o.BodySection) > 0 {
+		f, err := se.s.mail.Open(se.email, m.RelPath)
+		if err != nil {
+			return err
+		}
+		raw, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil {
+			return err
+		}
+		if o.Envelope {
+			hdr, herr := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
+			if herr == nil {
+				rw.WriteEnvelope(imapserver.ExtractEnvelope(hdr))
+			}
+		}
+		if o.BodyStructure != nil {
+			rw.WriteBodyStructure(imapserver.ExtractBodyStructure(bytes.NewReader(raw)))
+		}
+		for _, bs := range o.BodySection {
+			b := imapserver.ExtractBodySection(bytes.NewReader(raw), bs)
+			wc := rw.WriteBodySection(bs, int64(len(b)))
+			_, werr := wc.Write(b)
+			cerr := wc.Close()
+			if werr != nil {
+				return werr
+			}
+			if cerr != nil {
+				return cerr
+			}
+		}
+	}
+	return nil
+}
+
+func (se *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	if err != nil {
+		return err
+	}
+	var changedSeqs []uint32
+	for i, m := range msgs {
+		seq := uint32(i + 1)
+		contains := false
+		switch ns := numSet.(type) {
+		case imap.SeqSet:
+			contains = ns.Contains(seq)
+		case imap.UIDSet:
+			contains = ns.Contains(imap.UID(m.ID))
+		}
+		if !contains {
+			continue
+		}
+		next := applyStoreFlags(m.Flags, flags)
+		if err := se.s.db.UpdateFlags(ctx, se.email, m.RelPath, m.Flags, next); err != nil {
+			return err
+		}
+		changedSeqs = append(changedSeqs, seq)
+	}
+	if !flags.Silent && len(changedSeqs) > 0 {
+		var s imap.SeqSet
+		for _, seq := range changedSeqs {
+			s.AddNum(seq)
+		}
+		return se.Fetch(w, s, &imap.FetchOptions{Flags: true})
+	}
+	return nil
+}
+
+func applyStoreFlags(cur []string, sf *imap.StoreFlags) []string {
+	out := []string{}
+	if sf.Op != imap.StoreFlagsSet {
+		for _, f := range cur {
+			if !(sf.Op == imap.StoreFlagsDel && flagIn(sf.Flags, f)) {
+				out = append(out, f)
+			}
+		}
+	}
+	for _, f := range sf.Flags {
+		if !flagInStr(out, string(f)) {
+			out = append(out, string(f))
+		}
+	}
+	return out
+}
+
+func flagIn(list []imap.Flag, val string) bool {
+	for _, f := range list {
+		if strings.EqualFold(string(f), val) {
+			return true
+		}
+	}
+	return false
+}
+
+func flagInStr(list []string, target string) bool {
+	for _, s := range list {
+		if strings.EqualFold(s, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsFlag(flags []string, target imap.Flag) bool {
+	for _, f := range flags {
+		if strings.EqualFold(f, string(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (se *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return se.copyMatching(ctx, numSet, normalizeFolder(dest))
+}
+
+func (se *session) copyMatching(ctx context.Context, numSet imap.NumSet, destName string) (*imap.CopyData, error) {
+	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	if err != nil {
+		return nil, err
+	}
+	dstUIDV, err := se.s.db.EnsureMailbox(ctx, se.email, destName)
+	if err != nil {
+		return nil, err
+	}
+	var srcUIDs, dstUIDs imap.UIDSet
+	for i, m := range msgs {
+		seq := uint32(i + 1)
+		ok := false
+		switch ns := numSet.(type) {
+		case imap.SeqSet:
+			ok = ns.Contains(seq)
+		case imap.UIDSet:
+			ok = ns.Contains(imap.UID(m.ID))
+		}
+		if !ok {
+			continue
+		}
+		rel, size, err := se.s.mail.CopyTo(se.email, m.RelPath, destName, m.Flags)
+		if err != nil {
+			continue
+		}
+		newUID, err := se.s.db.InsertMessageAt(ctx, se.email, destName, rel, m.Flags, size)
+		if err == nil {
+			srcUIDs.AddNum(imap.UID(m.ID))
+			dstUIDs.AddNum(imap.UID(newUID))
+		}
+	}
+	return &imap.CopyData{UIDValidity: dstUIDV, SourceUIDs: srcUIDs, DestUIDs: dstUIDs}, nil
+}
+
+func (se *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cd, err := se.copyMatching(ctx, numSet, normalizeFolder(dest))
+	if err != nil {
+		return err
+	}
+	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	if err != nil {
+		return err
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if cd.SourceUIDs != nil && cd.SourceUIDs.Contains(imap.UID(m.ID)) {
+			_ = se.s.db.DeleteMessageRow(ctx, se.email, m.RelPath)
+			_ = se.s.mail.Remove(se.email, m.RelPath)
+			if err := w.WriteExpunge(uint32(i + 1)); err != nil {
+				return err
+			}
+		}
+	}
+	return w.WriteCopyData(cd)
+}

@@ -1,0 +1,130 @@
+// Package maildir implements streaming Maildir delivery and reindexing support.
+package maildir
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+var counter atomic.Uint64
+
+// Store manages Maildir folders rooted at a single directory on the host.
+type Store struct {
+	Root string
+}
+
+// SanitizeFolder restricts folder names to simple mailboxes or dot-separated paths.
+func SanitizeFolder(folder string) (string, error) {
+	if folder == "" || folder == "INBOX" {
+		return "", nil
+	}
+	clean := strings.TrimPrefix(folder, ".")
+	if clean == "" || strings.Contains(clean, "..") || strings.ContainsAny(clean, `/\`) {
+		return "", fmt.Errorf("invalid folder name %q", folder)
+	}
+	return "." + clean, nil
+}
+
+// UserDir returns the root Maildir directory for an account.
+func (s *Store) UserDir(email string) string {
+	return filepath.Join(s.Root, filepath.FromSlash(email))
+}
+
+// Deliver streams a message from r into tmp/, fsyncs it, and atomically renames it to new/.
+// Callers record metadata in PostgreSQL only after this method succeeds.
+func (s *Store) Deliver(email, folder string, r io.Reader) (relpath string, size int64, err error) {
+	suffix, err := SanitizeFolder(folder)
+	if err != nil {
+		return "", 0, err
+	}
+	base := filepath.Join(s.UserDir(email), suffix)
+	tmpDir := filepath.Join(base, "tmp")
+	newDir := filepath.Join(base, "new")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		return "", 0, err
+	}
+	if err := os.MkdirAll(newDir, 0o700); err != nil {
+		return "", 0, err
+	}
+
+	name := fmt.Sprintf("%d.M%dP%dV%d.%s", time.Now().Unix(), os.Getpid(), counter.Add(1), time.Now().Nanosecond(), s.safeHost())
+	tmpPath := filepath.Join(tmpDir, name)
+	finalPath := filepath.Join(newDir, name)
+
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", 0, err
+	}
+	size, err = io.Copy(f, r)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, err
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, err
+	}
+	rel, err := filepath.Rel(s.UserDir(email), finalPath)
+	if err != nil {
+		return "", size, err
+	}
+	return filepath.ToSlash(rel), size, nil
+}
+
+func (s *Store) safeHost() string {
+	if s.Root == "" {
+		return "mail"
+	}
+	return "mail"
+}
+
+// Open opens a message file for streaming to IMAP or POP clients.
+func (s *Store) Open(email, relpath string) (io.ReadCloser, error) {
+	clean := filepath.Clean(filepath.FromSlash(relpath))
+	if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+		return nil, fmt.Errorf("invalid relative path")
+	}
+	return os.Open(filepath.Join(s.UserDir(email), clean))
+}
+
+// EnsureFlagsSync mirrors \Seen (\S) etc. onto the Maildir filename suffix (:2,S).
+func (s *Store) SetSeen(email, relpath string, seen bool) (string, error) {
+	clean := filepath.Clean(filepath.FromSlash(relpath))
+	if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+		return "", fmt.Errorf("invalid relative path")
+	}
+	full := filepath.Join(s.UserDir(email), clean)
+	dir := filepath.Dir(full)
+	name := filepath.Base(full)
+	sep := ":"
+	if runtime.GOOS == "windows" {
+		sep = ";"
+	}
+	stem := strings.SplitN(name, sep+"2,", 2)[0]
+	flags := ""
+	if seen {
+		flags = sep + "2,S"
+	}
+	newName := stem + flags
+	if newName == name {
+		return relpath, nil
+	}
+	if err := os.Rename(full, filepath.Join(dir, newName)); err != nil {
+		return "", err
+	}
+	newRel, err := filepath.Rel(s.UserDir(email), filepath.Join(dir, newName))
+	return filepath.ToSlash(newRel), err
+}

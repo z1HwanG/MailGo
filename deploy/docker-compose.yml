@@ -1,0 +1,30 @@
+services:
+  mail:
+    image: ghcr.io/example/mail-server:latest
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      MAIL_HOSTNAME: ${MAIL_HOSTNAME:-mail.example.com}
+      DATABASE_URL: ${DATABASE_URL:?set postgres url pointing at your existing PG container}
+      REDIS_URL: ${REDIS_URL:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set a long random token}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_password: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      MAILDIR_ROOT: /data/maildir
+      BACKUP_DIR: /data/backups
+      DATA_DIR: /data
+      RELAY_HOST: ${RELAY_HOST:-}
+      RELAY_PORT: ${RELAY_PORT:-587}
+      RELAY_USERNAME: ${RELAY_USERNAME:-}
+      RELAY_password: ${RELAY_PASSWORD:-}
+      GOMEMLIMIT: 400MiB
+    ports:
+      - "25:25"
+      - "587:587"
+      - "143:143"
+      - "993:993"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - /srv/ferroma/maildir:/data/maildir
+      - /srv/ferroma/backups:/data/backups
+      - /srv/ferroma/data:/data/spool

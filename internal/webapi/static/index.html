@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MailGO 邮件</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="loginView" class="login-wrap">
+    <div class="login-card">
+      <h1>MailGO</h1>
+      <p class="muted">登录你的邮箱</p>
+      <label>邮箱地址<input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="username"></label>
+      <label>密码<input id="loginPass" type="password" placeholder="••••••••" autocomplete="current-password"></label>
+      <button id="loginBtn" class="primary full">登录</button>
+      <div id="loginErr" class="error"></div>
+    </div>
+  </div>
+  <div id="appView" class="app hidden">
+    <aside class="sidebar">
+      <div class="brand">MailGO</div>
+      <button id="composeBtn" class="primary full">写邮件</button>
+      <div class="section-title">文件夹</div>
+      <nav id="folderNav"></nav>
+      <div id="adminNavWrap" class="hidden">
+        <div class="section-title">管理</div>
+        <button id="adminTabBtn" class="nav-btn">管理后台</button>
+      </div>
+      <div class="user-box">
+        <div id="currentUser" class="muted small"></div>
+        <button id="logoutBtn" class="ghost small-btn">退出登录</button>
+      </div>
+    </aside>
+    <main id="mailView" class="main">
+      <div class="list-pane">
+        <div class="pane-head">
+          <strong id="folderTitle">收件箱</strong>
+          <button id="refreshBtn" class="ghost small-btn">刷新</button>
+        </div>
+        <div id="msgList" class="msg-list"></div>
+      </div>
+      <div class="read-pane">
+        <div id="emptyRead" class="empty">选择一封邮件开始阅读</div>
+        <div id="msgDetail" class="detail hidden">
+          <div class="detail-head">
+            <h2 id="dSubject"></h2>
+            <div class="muted small" id="dFrom"></div>
+            <div class="detail-actions">
+              <button id="deleteMsgBtn" class="danger small-btn">删除</button>
+            </div>
+          </div>
+          <pre id="dBody" class="body-text"></pre>
+        </div>
+      </div>
+    </main>
+    <main id="adminView" class="main admin hidden">
+      <section class="card">
+        <h3>创建用户</h3>
+        <div class="row">
+          <input id="newUserEmail" placeholder="user@domain.com">
+          <input id="newUserPass" type="password" placeholder="密码">
+          <label class="inline"><input type="checkbox" id="newUserAdmin"> 管理员</label>
+          <button id="createUserBtn" class="primary">创建</button>
+        </div>
+        <h3>现有用户</h3>
+        <div id="userList" class="table-list"></div>
+        <h3>添加域名</h3>
+        <div class="row">
+          <input id="newDomain" placeholder="example.com">
+          <button id="createDomainBtn" class="primary">添加</button>
+        </div>
+      </section>
+      <section class="card">
+        <div class="row space-between">
+          <h3>备份与恢复</h3>
+          <button id="createBackupBtn" class="primary">立即备份</button>
+        </div>
+        <p class="muted small">备份包包含全部 Maildir 邮件文件及账号配置，可直接下载保存到本地。</p>
+        <div id="backupList" class="table-list"></div>
+      </section>
+    </main>
+  </div>
+  <div id="composeModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="row space-between">
+        <h3>写邮件</h3>
+        <button id="closeCompose" class="ghost">×</button>
+      </div>
+      <label>收件人（多个用逗号分隔）<input id="toInput" placeholder="friend@example.com"></label>
+      <label>主题<input id="subjectInput"></label>
+      <label>正文<textarea id="bodyInput" rows="10"></textarea></label>
+      <button id="sendBtn" class="primary full">发送</button>
+      <div id="sendMsg" class="muted small"></div>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
