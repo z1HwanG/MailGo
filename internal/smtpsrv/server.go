@@ -19,6 +19,7 @@ import (
 	"github.com/z1HwanG/MailGo/internal/dkim"
 	"github.com/z1HwanG/MailGo/internal/mailauth"
 	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/notify"
 	"github.com/z1HwanG/MailGo/internal/store"
 )
 
@@ -30,13 +31,14 @@ type Server struct {
 	spoolDir string
 	tlsCfg   *tls.Config
 	dkim     *dkim.Manager
+	notifier *notify.Notifier
 }
 
 // New creates the SMTP backend wrapper.
 func New(cfg config.Config, db *store.DB, mail *maildir.Store, tlsCfg *tls.Config, signer *dkim.Manager) *Server {
 	spool := filepath.Join(cfg.DataDir, "spool")
 	_ = os.MkdirAll(spool, 0o700)
-	return &Server{cfg: cfg, db: db, mail: mail, spoolDir: spool, tlsCfg: tlsCfg, dkim: signer}
+	return &Server{cfg: cfg, db: db, mail: mail, spoolDir: spool, tlsCfg: tlsCfg, dkim: signer, notifier: notify.New(db)}
 }
 
 // Start launches both listeners in background goroutines.
@@ -116,6 +118,9 @@ func (s *session) Auth(mechanism string, ir []byte) (sasl.Server, error) {
 func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 	if s.b.submission && s.authed == "" {
 		return smtp.ErrAuthRequired
+	}
+	if s.b.submission && from != "" && !strings.EqualFold(from, s.authed) {
+		return &smtp.SMTPError{Code: 553, Message: "Envelope sender must match authenticated user"}
 	}
 	s.from = from
 	s.rcpts = nil
@@ -201,6 +206,13 @@ func (s *session) Data(r io.Reader) error {
 			}
 			if merr := s.b.s.db.RecordMessage(ctx, rcpt, rel, s.from, []string{rcpt}, size); merr != nil {
 				return merr
+			}
+			if s.b.s.notifier != nil && rcpt != s.authed {
+				rawForNotify := localRaw
+				if rawForNotify == nil {
+					rawForNotify, _ = os.ReadFile(spoolPath)
+				}
+				s.b.s.notifier.NotifyNewMail(rcpt, rawForNotify)
 			}
 		} else {
 			outbound = append(outbound, rcpt)

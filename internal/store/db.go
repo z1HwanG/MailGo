@@ -100,7 +100,7 @@ func (d *DB) AddUser(ctx context.Context, email, password string, isAdmin bool) 
 // CheckPassword verifies login credentials for an existing local user.
 func (d *DB) CheckPassword(ctx context.Context, email, password string) bool {
 	var hash string
-	err := d.Pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE email=$1`, strings.ToLower(email)).Scan(&hash)
+	err := d.Pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE email=$1 AND status='active'`, strings.ToLower(email)).Scan(&hash)
 	return err == nil && verifyPassword(hash, password)
 }
 
@@ -174,6 +174,16 @@ func (d *DB) MarkResult(ctx context.Context, id int64, attempts int, lastErr str
 	}
 	_, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET attempts=$2, last_error=$3,
 		next_attempt_at = now() + ($4::int * interval '1 second') WHERE id=$1`, id, attempts, lastErr, retrySecs)
+	return err
+}
+
+// UpdateQueueRecipients narrows a pending job's recipients after partial delivery so retries
+// never re-send to recipients that already received the message. Column semantics are unchanged.
+func (d *DB) UpdateQueueRecipients(ctx context.Context, id int64, recipients []string) error {
+	if recipients == nil {
+		recipients = []string{}
+	}
+	_, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET recipients=$2 WHERE id=$1`, id, recipients)
 	return err
 }
 

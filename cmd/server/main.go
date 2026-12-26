@@ -15,6 +15,7 @@ import (
 	"github.com/z1HwanG/MailGo/internal/dkim"
 	"github.com/z1HwanG/MailGo/internal/imapsrv"
 	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/notify"
 	"github.com/z1HwanG/MailGo/internal/outbound"
 	"github.com/z1HwanG/MailGo/internal/smtpsrv"
 	"github.com/z1HwanG/MailGo/internal/store"
@@ -73,8 +74,9 @@ func main() {
 		go backups.RunScheduler(ctx, cfg.BackupInterval, cfg.BackupKeep)
 	}
 	spoolDir := cfg.DataDir + string(os.PathSeparator) + "spool"
-	inject := &smtpsrv.Injector{Mail: mail, DB: db, SpoolDir: spoolDir, DKIM: signer}
+	inject := &smtpsrv.Injector{Mail: mail, DB: db, SpoolDir: spoolDir, DKIM: signer, Notifier: notify.New(db)}
 	worker := outbound.New(cfg, db)
+	worker.EnableLocalDelivery(mail, notify.New(db))
 	go worker.Run(ctx)
 	inject.Notify = worker.Notify
 	webHandler := webapi.New(cfg, db, mail, backups, inject, signer).Handler()

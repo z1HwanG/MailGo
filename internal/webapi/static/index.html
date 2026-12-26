@@ -5,16 +5,32 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
   <title>MailGO · 邮件工作台</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <div id="loginView" class="login-page">
     <div class="login-aurora"></div>
+    <div class="login-orb orb-a"></div>
+    <div class="login-orb orb-b"></div>
+    <div class="login-orb orb-c"></div>
+    <div class="login-grid-glow" aria-hidden="true"></div>
     <div class="login-shell">
       <section class="login-hero">
-        <div class="brand-mark large"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg></div>
-        <h1>MailGO</h1>
+        <div class="hero-brand">
+          <div class="brand-mark large"><img src="/icon.svg" alt="MailGO" class="brand-logo"></div>
+          <div>
+            <h1>MailGO</h1>
+            <span class="hero-badge">SELF-HOSTED MAIL</span>
+          </div>
+        </div>
         <p class="hero-subtitle">简洁、安全、自主可控的自托管邮件系统</p>
+        <div class="hero-glass-preview" aria-hidden="true">
+          <div class="mini-mail-card m1"><span class="mini-dot"></span><div class="mini-lines"><i></i><i></i></div></div>
+          <div class="mini-mail-card m2"><span class="mini-dot alt"></span><div class="mini-lines"><i></i><i></i></div></div>
+          <div class="mini-mail-card m3"><span class="mini-check">✓</span><span class="mini-label">DKIM · SPF · DMARC</span></div>
+        </div>
         <ul class="hero-features">
           <li><span class="feat-icon">✦</span><div><strong>安全沙箱阅读</strong><span>自动隔离脚本与跟踪像素，保护隐私</span></div></li>
           <li><span class="feat-icon">✓</span><div><strong>SPF / DKIM / DMARC</strong><span>内置发件签名与收件来源验证</span></div></li>
@@ -22,6 +38,11 @@
         </ul>
       </section>
       <section class="login-card">
+        <div class="login-mobile-brand">
+          <img src="/icon.svg" alt="" class="login-mobile-icon">
+          <span>MailGO</span>
+        </div>
+        <div class="login-welcome-tag">✦ 欢迎进入你的私人邮局</div>
         <div class="login-tabs">
           <button type="button" id="loginTabBtn" class="login-tab active">登录</button>
           <button type="button" id="registerTabBtn" class="login-tab">注册邮箱</button>
@@ -44,11 +65,16 @@
           <div id="loginErr" class="error-msg" role="alert"></div>
         </form>
         <form id="registerForm" class="hidden" autocomplete="on">
-          <label class="field">邮箱地址
+          <label class="field">邮箱名称（@ 前面的部分）
             <div class="input-wrap">
-              <input id="registerEmail" type="email" placeholder="you@example.com" autocomplete="username" required>
+              <input id="registerLocal" type="text" placeholder="例如 alice" autocomplete="username" required>
+              <span class="input-suffix" id="registerAt">@</span>
             </div>
           </label>
+          <div class="field">
+            <span>选择可注册域名</span>
+            <div id="registerDomains" class="domain-checks"></div>
+          </div>
           <label class="field">密码
             <div class="input-wrap">
               <input id="registerPass" type="password" placeholder="至少 8 位，包含字母和数字" autocomplete="new-password" required>
@@ -74,16 +100,38 @@
   </div>
 
   <div id="appView" class="app hidden">
+    <div class="ambient-bg" aria-hidden="true">
+      <div class="ambient-orb ambient-1"></div>
+      <div class="ambient-orb ambient-2"></div>
+      <div class="ambient-orb ambient-3"></div>
+    </div>
     <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-brand">
-        <div class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg></div>
+        <div class="brand-mark brand-icon-img"><img src="/icon.svg" alt="" class="brand-logo"></div>
         <span>MailGO</span>
         <button id="closeMobileSidebar" class="icon-btn mobile-only" title="关闭侧栏">✕</button>
       </div>
+
+      <div id="workspaceSwitch" class="workspace-switch">
+        <button type="button" id="mailWorkspaceBtn" class="ws-btn active" title="返回邮箱工作台"><span data-icon="mail"></span> 邮箱</button>
+        <div id="adminNavWrap" class="ws-admin-slot hidden">
+          <button id="adminTabBtn" type="button" class="ws-btn" title="进入管理后台"><span data-icon="shield"></span> 管理</button>
+        </div>
+      </div>
+
+      <div id="mailboxSwitchWrap" class="mailbox-switch hidden">
+        <div class="mailbox-switch-head">
+          <label for="mailboxSwitch" class="muted small">当前邮箱</label>
+          <span id="accountBadge" class="account-badge hidden">代管中</span>
+        </div>
+        <select id="mailboxSwitch" title="以管理员身份切换查看的邮箱"></select>
+        <button type="button" id="backToMyMailboxBtn" class="link-btn small hidden">↩ 返回我的邮箱（<span id="ownerAccountLabel"></span>）</button>
+      </div>
+
       <button id="composeBtn" class="compose-btn"><span class="compose-plus">＋</span> 写邮件</button>
 
-      <div class="nav-scroll">
+      <div id="mailNavScroll" class="nav-scroll">
         <div class="nav-section-head">
           <span>邮箱文件夹</span>
           <button id="newFolderBtn" class="icon-btn tiny" title="新建文件夹">＋</button>
@@ -95,20 +143,9 @@
           <button class="nav-item" data-quickview="unread"><span class="nav-ico" data-icon="mail-open"></span><span class="nav-label">未读邮件</span></button>
           <button class="nav-item" data-quickview="starred"><span class="nav-ico" data-icon="star"></span><span class="nav-label">星标邮件</span></button>
         </nav>
-
-        <div id="adminNavWrap" class="hidden">
-          <div class="nav-section-head"><span>服务器管理</span></div>
-          <nav class="folder-nav">
-            <button id="adminTabBtn" class="nav-item"><span class="nav-ico" data-icon="shield"></span><span class="nav-label">管理后台</span></button>
-          </nav>
-        </div>
       </div>
 
       <div class="sidebar-bottom">
-        <div id="mailboxSwitchWrap" class="mailbox-switch hidden">
-          <label for="mailboxSwitch" class="muted small">切换邮箱</label>
-          <select id="mailboxSwitch" title="以管理员身份切换查看的邮箱"></select>
-        </div>
         <div class="storage-card">
           <div class="storage-head"><span>邮箱空间</span><span id="storageText">0 MB</span></div>
           <div class="storage-bar"><div id="storageBarFill" class="storage-bar-fill"></div></div>
@@ -190,6 +227,11 @@
         <article id="msgDetail" class="detail hidden">
           <div class="detail-toolbar">
             <button id="backToListBtn" class="btn ghost sm mobile-back">← 返回</button>
+            <div class="msg-nav-group">
+              <button id="prevMsgBtn" class="icon-btn" title="上一封 (K)"><span>‹</span></button>
+              <span id="msgPositionText" class="msg-pos muted small">1 / 1</span>
+              <button id="nextMsgBtn" class="icon-btn" title="下一封 (J)">›</button>
+            </div>
             <button id="replyBtn" class="btn subtle sm"><span data-icon="reply"></span> 回复</button>
             <button id="replyAllBtn" class="btn ghost sm">回复全部</button>
             <button id="forwardBtn" class="btn ghost sm"><span data-icon="forward"></span> 转发</button>
@@ -242,21 +284,33 @@
     </main>
 
     <main id="adminView" class="admin-view hidden">
-      <header class="admin-topbar">
-        <div>
-          <h2>管理后台</h2>
-          <p class="muted small">账户、域名解析、投递队列与数据备份</p>
-        </div>
-        <button id="adminRefreshBtn" class="btn subtle sm"><span data-icon="refresh"></span> 刷新当前页</button>
-      </header>
-      <nav class="admin-tabs">
-        <button class="admin-tab active" data-atab="overview">概览</button>
-        <button class="admin-tab" data-atab="users">用户管理</button>
-        <button class="admin-tab" data-atab="domains">域名与 DNS</button>
-        <button class="admin-tab" data-atab="queue">投递队列</button>
-        <button class="admin-tab" data-atab="backups">备份与恢复</button>
-      </nav>
-      <div id="adminContent" class="admin-content"></div>
+      <div class="admin-shell">
+        <aside class="admin-subnav">
+          <div class="admin-subnav-title">控制台</div>
+          <nav class="admin-nav-list">
+            <button class="admin-tab active" data-atab="overview"><span class="atab-ico">◈</span><span>系统概览</span></button>
+            <button class="admin-tab" data-atab="users"><span class="atab-ico">◉</span><span>用户与注册</span></button>
+            <button class="admin-tab" data-atab="domains"><span class="atab-ico">◎</span><span>域名与 DNS</span></button>
+            <button class="admin-tab" data-atab="queue"><span class="atab-ico">↗</span><span>投递队列</span></button>
+            <button class="admin-tab" data-atab="notify"><span class="atab-ico">✦</span><span>消息通知</span></button>
+            <button class="admin-tab" data-atab="backups"><span class="atab-ico">▣</span><span>备份与恢复</span></button>
+          </nav>
+          <div class="admin-subnav-foot muted small">MailGO 服务器管理</div>
+        </aside>
+        <section class="admin-main">
+          <header class="admin-topbar">
+            <div>
+              <h2 id="adminPageTitle">系统概览</h2>
+              <p id="adminPageDesc" class="muted small">账户、域名解析、投递队列与数据备份</p>
+            </div>
+            <div class="admin-top-actions">
+              <button id="adminRefreshBtn" class="btn subtle sm"><span data-icon="refresh"></span> 刷新</button>
+              <button id="adminBackToMailBtn" class="btn primary sm">返回邮箱</button>
+            </div>
+          </header>
+          <div id="adminContent" class="admin-content"></div>
+        </section>
+      </div>
     </main>
   </div>
 

@@ -51,7 +51,6 @@ func (s *Server) adminPutRegistration(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	err := s.db.SetSettings(ctx, map[string]string{
-		store.SettingRegistrationEnabled:  strconv.FormatBool(body.Enabled),
 		store.SettingRegistrationInvite:   invite,
 		store.SettingRegistrationApproval: strconv.FormatBool(body.ApprovalRequired),
 		store.SettingRegistrationMaxUsers: strconv.Itoa(body.MaxUsers),

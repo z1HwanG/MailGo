@@ -19,5 +19,9 @@ Closes #
 - [ ] `go test ./...` 通过
 - [ ] `node --check internal/webapi/static/app.js` 通过
 
+## Changelog
+- [ ] 面向用户的变化已写入 `CHANGELOG.md` 的 `[Unreleased]`
+- [ ] 仅内部变更/文档变更，无需 Changelog（请说明）：
+
 ## 部署后验证点
 <!-- 列出部署到 1panel 后需要重点检查的接口、端口或页面行为 -->
