@@ -72,15 +72,21 @@ func (w *Worker) tick(ctx context.Context) {
 		cancel()
 		if err == nil {
 			_ = os.Remove(it.SpoolPath)
-			_ = w.db.MarkResult(ctx, it.ID, it.Attempts+1, "", true, 0)
+			if merr := w.db.MarkResult(ctx, it.ID, it.Attempts+1, "", true, 0); merr != nil {
+				log.Printf("queue mark delivered failed for #%d: %v", it.ID, merr)
+			}
 			continue
 		}
 		attempts := it.Attempts + 1
 		backoff := retryDelay(attempts)
 		if attempts >= 10 {
-			_ = w.db.MarkResult(ctx, it.ID, attempts, err.Error(), true, 0)
+			if merr := w.db.MarkResult(ctx, it.ID, attempts, err.Error(), true, 0); merr != nil {
+				log.Printf("queue mark failed for #%d: %v", it.ID, merr)
+			}
 		} else {
-			_ = w.db.MarkResult(ctx, it.ID, attempts, err.Error(), false, backoff)
+			if merr := w.db.MarkResult(ctx, it.ID, attempts, err.Error(), false, backoff); merr != nil {
+				log.Printf("queue reschedule failed for #%d: %v", it.ID, merr)
+			}
 		}
 	}
 }
