@@ -9,19 +9,86 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// EnsureBootstrapAdmin creates the bootstrap admin or ensures an existing account is admin without resetting its password.
-func (d *DB) EnsureBootstrapAdmin(ctx context.Context, email, password string) error {
+const (
+	bootstrapAdminSettingKey       = "bootstrap_admin_initialized"
+	bootstrapAdminLockKey    int64 = 741986302
+)
+
+// BootstrapAdminResult reports what EnsureBootstrapAdmin did during startup.
+type BootstrapAdminResult string
+
+const (
+	BootstrapAdminCreated            BootstrapAdminResult = "created"
+	BootstrapAdminAlreadyInitialized BootstrapAdminResult = "already-initialized"
+	BootstrapAdminExistingUsers      BootstrapAdminResult = "existing-users"
+	BootstrapAdminNotConfigured      BootstrapAdminResult = "not-configured"
+)
+
+// EnsureBootstrapAdmin initializes the bootstrap administrator at most once for a
+// brand-new database with no users. Existing accounts (including disabled or
+// demoted admins) are never modified, and a persistent settings marker prevents
+// recreating a deleted bootstrap admin on later restarts.
+func (d *DB) EnsureBootstrapAdmin(ctx context.Context, email, password string) (BootstrapAdminResult, error) {
+	return bootstrapAdminOnce(ctx, d.Pool.Begin, email, password)
+}
+
+func bootstrapAdminOnce(ctx context.Context, begin func(context.Context) (pgx.Tx, error), email, password string) (BootstrapAdminResult, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" || password == "" {
-		return errors.New("bootstrap email and password are required")
-	}
-	_, err := d.Pool.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin) VALUES ($1,$2,true)
-		ON CONFLICT (email) DO UPDATE SET is_admin=true, status='active'`, email, HashPassword(password))
+	configured := email != "" && password != ""
+
+	tx, err := begin(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, err = d.EnsureMailbox(ctx, email, "INBOX")
-	return err
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, bootstrapAdminLockKey); err != nil {
+		return "", err
+	}
+	var initialized bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM settings WHERE key=$1)`, bootstrapAdminSettingKey).Scan(&initialized); err != nil {
+		return "", err
+	}
+	if initialized {
+		return BootstrapAdminAlreadyInitialized, nil
+	}
+
+	if _, err := tx.Exec(ctx, `LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return "", err
+	}
+	var usersExist bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users)`).Scan(&usersExist); err != nil {
+		return "", err
+	}
+	if usersExist {
+		if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1,'1') ON CONFLICT (key) DO NOTHING`, bootstrapAdminSettingKey); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return "", err
+		}
+		return BootstrapAdminExistingUsers, nil
+	}
+
+	if !configured {
+		// Do not mark an empty database as initialized when credentials are absent:
+		// configuring the bootstrap variables later must still allow first-time setup.
+		return BootstrapAdminNotConfigured, nil
+	}
+
+	if _, err := tx.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin) VALUES ($1,$2,true)`, email, HashPassword(password)); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO mailboxes (owner_email, name, uidvalidity) VALUES ($1,'INBOX',$2) ON CONFLICT (owner_email, name) DO NOTHING`, email, newUIDValidity()); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1,'1') ON CONFLICT (key) DO NOTHING`, bootstrapAdminSettingKey); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return BootstrapAdminCreated, nil
 }
 
 // DomainInfo summarizes a domain and how many accounts belong to it.
