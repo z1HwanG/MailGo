@@ -4,9 +4,9 @@ set -eu
 # MailGO versioned deployment / rollback script.
 # Usage:
 #   ./update.sh                 Deploy latest stable GitHub Release (skips -rc prereleases)
-#   ./update.sh v0.7.0          Deploy a specific version tag
+#   ./update.sh v0.0.1          Deploy a specific version tag
 #   ./update.sh status          Show active release and downloaded local versions
-#   MAILGO_AUTO_ROLLBACK=1 ./update.sh v0.7.1
+#   MAILGO_AUTO_ROLLBACK=1 ./update.sh v0.0.2
 #                               Also roll back automatically if health check fails after restart
 
 APP_DIR="${MAILGO_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
@@ -81,7 +81,7 @@ fi
 case "$TARGET_TAG" in
   v[0-9]*|pre-tags) ;;
   *)
-    echo "Invalid version tag '$TARGET_TAG' (expected format like v0.7.0 or v0.7.0-rc.1, or 'pre-tags' for the pre-versioning snapshot)." >&2
+    echo "Invalid version tag '$TARGET_TAG' (expected format like v0.0.1 or v0.0.1-rc.1, or 'pre-tags' for the pre-versioning snapshot)." >&2
     exit 1
     ;;
 esac
