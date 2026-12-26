@@ -11,6 +11,7 @@ import (
 	"time"
 
 	gomessage "github.com/emersion/go-message"
+	_ "github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
 	"github.com/emersion/go-message/textproto"
 	"github.com/z1HwanG/MailGo/internal/maildir"
@@ -47,6 +48,7 @@ type parsedMessage struct {
 	InReplyTo   string
 	Body        string
 	HTML        string
+	Truncated   bool
 	Auth        string
 	Attachments []attachmentInfo
 }
@@ -325,7 +327,8 @@ func parseMessageParts(r io.Reader) (parsedMessage, error) {
 		if err == io.EOF {
 			break
 		}
-		if err != nil {
+		// Keep any part already delivered alongside an UnknownCharset/Encoding warning.
+		if err != nil && (p == nil || (!gomessage.IsUnknownCharset(err) && !gomessage.IsUnknownEncoding(err))) {
 			if view.Body == "" && view.HTML == "" && len(view.Attachments) == 0 {
 				return view, err
 			}
@@ -336,13 +339,17 @@ func parseMessageParts(r io.Reader) (parsedMessage, error) {
 			ct = strings.ToLower(ct)
 			if strings.HasPrefix(ct, "text/plain") || ct == "text" {
 				if view.Body == "" {
-					view.Body = string(readTextPart(p.Body, ctParams["charset"]))
+					text, truncated := readTextPart(p.Body, ctParams["charset"])
+					view.Body = text
+					view.Truncated = view.Truncated || truncated
 				}
 				_, _ = io.Copy(io.Discard, p.Body)
 				continue
 			}
 			if ct == "text/html" && view.HTML == "" {
-				view.HTML = string(readTextPart(p.Body, ctParams["charset"]))
+				htmlBody, truncated := readTextPart(p.Body, ctParams["charset"])
+				view.HTML = htmlBody
+				view.Truncated = view.Truncated || truncated
 				_, _ = io.Copy(io.Discard, p.Body)
 				continue
 			}
@@ -364,10 +371,15 @@ func parseMessageParts(r io.Reader) (parsedMessage, error) {
 	return view, nil
 }
 
-func readTextPart(r io.Reader, charset string) []byte {
-	b, _ := io.ReadAll(io.LimitReader(r, 4<<20))
-	_ = charset
-	return b
+const maxTextPartBytes = 8 << 20
+
+func readTextPart(r io.Reader, _ string) (string, bool) {
+	b, _ := io.ReadAll(io.LimitReader(r, maxTextPartBytes+1))
+	truncated := len(b) > maxTextPartBytes
+	if truncated {
+		b = b[:maxTextPartBytes]
+	}
+	return strings.ToValidUTF8(string(b), "�"), truncated
 }
 
 func attachmentMeta(p *mail.Part) (filename, contentType string, ok bool) {

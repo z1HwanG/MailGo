@@ -128,25 +128,26 @@ func (d *DB) SetDomainRegistration(ctx context.Context, domain string, enabled b
 	return nil
 }
 
-// RegistrationDomain is a public-facing domain that allows self-registration.
+// RegistrationDomain describes a configured domain and whether self-registration is open on it.
 type RegistrationDomain struct {
-	Name string `json:"name"`
+	Name                string `json:"name"`
+	RegistrationEnabled bool   `json:"registration_enabled"`
 }
 
-// ListRegistrationDomains returns domains that allow self-registration.
-func (d *DB) ListRegistrationDomains(ctx context.Context) ([]string, error) {
-	rows, err := d.Pool.Query(ctx, `SELECT name FROM domains WHERE registration_enabled=true ORDER BY name`)
+// ListRegistrationDomains returns all configured domains with their registration status.
+func (d *DB) ListRegistrationDomains(ctx context.Context) ([]RegistrationDomain, error) {
+	rows, err := d.Pool.Query(ctx, `SELECT name, registration_enabled FROM domains ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []string{}
+	out := []RegistrationDomain{}
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var item RegistrationDomain
+		if err := rows.Scan(&item.Name, &item.RegistrationEnabled); err != nil {
 			return nil, err
 		}
-		out = append(out, name)
+		out = append(out, item)
 	}
 	return out, rows.Err()
 }

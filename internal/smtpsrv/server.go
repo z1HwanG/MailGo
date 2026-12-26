@@ -130,7 +130,10 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 func (s *session) Rcpt(to string, opts *smtp.RcptOptions) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	local := s.b.s.db.IsLocalUser(ctx, to)
+	local, err := s.b.s.db.IsLocalUser(ctx, to)
+	if err != nil {
+		return &smtp.SMTPError{Code: 451, Message: "Temporary recipient lookup failure"}
+	}
 	if !s.b.submission && !local {
 		return &smtp.SMTPError{Code: 550, Message: "Relaying denied: recipient is not local"}
 	}
@@ -148,7 +151,7 @@ func (s *session) Data(r io.Reader) error {
 	s.b.s.spoolDirMu()
 	f, err := os.CreateTemp(s.b.s.spoolDir, "msg-*.eml")
 	if err != nil {
-		return err
+		return temporarySMTPError("create spool file", err)
 	}
 	spoolPath := f.Name()
 	_, err = io.Copy(f, io.LimitReader(r, 25<<20))
@@ -157,14 +160,9 @@ func (s *session) Data(r io.Reader) error {
 	}
 	if err != nil {
 		_ = os.Remove(spoolPath)
-		return err
+		return temporarySMTPError("write spool file", err)
 	}
-	keepSpool := false
-	defer func() {
-		if !keepSpool {
-			_ = os.Remove(spoolPath)
-		}
-	}()
+	defer os.Remove(spoolPath)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -172,7 +170,7 @@ func (s *session) Data(r io.Reader) error {
 	if !s.b.submission {
 		raw, rerr := os.ReadFile(spoolPath)
 		if rerr != nil {
-			return rerr
+			return temporarySMTPError("read spool file", rerr)
 		}
 		helo := ""
 		if s.conn != nil {
@@ -182,74 +180,161 @@ func (s *session) Data(r io.Reader) error {
 		log.Printf("mailauth from=%s ip=%v %s", s.from, s.remoteIP, result.Summary())
 		localRaw = mailauth.Annotate(raw, result, s.b.s.cfg.Hostname)
 	}
-	var outbound []string
+	type deliveryTarget struct {
+		address string
+		local   bool
+	}
+	targets := make([]deliveryTarget, 0, len(s.rcpts))
 	for _, rcpt := range s.rcpts {
-		if s.b.s.db.IsLocalUser(ctx, rcpt) {
-			var reader io.Reader
-			var lf *os.File
-			if localRaw != nil {
-				reader = bytes.NewReader(localRaw)
-			} else {
-				opened, openErr := os.Open(spoolPath)
-				if openErr != nil {
-					return openErr
-				}
-				lf = opened
-				reader = lf
-			}
-			rel, size, derr := s.b.s.mail.Deliver(rcpt, "INBOX", reader)
-			if lf != nil {
-				_ = lf.Close()
-			}
-			if derr != nil {
-				return derr
-			}
-			if merr := s.b.s.db.RecordMessage(ctx, rcpt, rel, s.from, []string{rcpt}, size); merr != nil {
-				return merr
-			}
-			if s.b.s.notifier != nil && rcpt != s.authed {
-				rawForNotify := localRaw
-				if rawForNotify == nil {
-					rawForNotify, _ = os.ReadFile(spoolPath)
-				}
-				s.b.s.notifier.NotifyNewMail(rcpt, rawForNotify)
-			}
-		} else {
-			outbound = append(outbound, rcpt)
+		local, lookupErr := s.b.s.db.IsLocalUser(ctx, rcpt)
+		if lookupErr != nil {
+			return temporarySMTPError("lookup recipient", lookupErr)
+		}
+		address := rcpt
+		if local {
+			address = strings.ToLower(strings.TrimSpace(rcpt))
+		}
+		targets = append(targets, deliveryTarget{address: address, local: local})
+	}
+
+	needLocalData := s.b.submission && s.authed != ""
+	for _, target := range targets {
+		if target.local {
+			needLocalData = true
+			break
 		}
 	}
+	var localData []byte
+	if needLocalData {
+		if localRaw != nil {
+			localData = localRaw
+		} else {
+			localData, err = os.ReadFile(spoolPath)
+			if err != nil {
+				return temporarySMTPError("read spool file", err)
+			}
+		}
+	}
+
+	var outbound []string
+	for _, target := range targets {
+		if !target.local {
+			outbound = append(outbound, target.address)
+		}
+	}
+
+	var outboundSpool string
+	keepOutboundSpool := false
+	defer func() {
+		if outboundSpool != "" && !keepOutboundSpool {
+			_ = os.Remove(outboundSpool)
+		}
+	}()
+	var outboundData []byte
 	if len(outbound) > 0 {
-		finalSpool := spoolPath
+		var rerr error
+		outboundData, rerr = os.ReadFile(spoolPath)
+		if rerr != nil {
+			return temporarySMTPError("read outbound message", rerr)
+		}
 		if s.b.s.dkim != nil {
-			raw, rerr := os.ReadFile(spoolPath)
-			if rerr == nil {
-				if signed, serr := s.b.s.dkim.Sign(raw, domainOf(s.from)); serr == nil {
-					_ = os.WriteFile(spoolPath, signed, 0o600)
-					finalSpool = spoolPath
-				}
+			if signed, serr := s.b.s.dkim.Sign(outboundData, domainOf(s.from)); serr == nil {
+				outboundData = signed
+			} else {
+				log.Printf("smtp DKIM signing failed: %v", serr)
 			}
 		}
-		spoolCopy := filepath.Join(s.b.s.spoolDir, "q-"+filepath.Base(finalSpool))
-		if err := os.Rename(spoolPath, spoolCopy); err != nil {
-			return err
+		outboundSpool = filepath.Join(s.b.s.spoolDir, "q-"+filepath.Base(spoolPath))
+		if err := writeSpoolFile(outboundSpool, outboundData); err != nil {
+			return temporarySMTPError("queue spool file", err)
 		}
-		// Save a copy into the authenticated sender's Sent mailbox.
-		if s.b.submission && s.authed != "" {
-			if sf, oerr := os.Open(spoolCopy); oerr == nil {
-				rel, sz, derr := s.b.s.mail.Deliver(s.authed, "Sent", sf)
-				_ = sf.Close()
-				if derr == nil {
-					_, _ = s.b.s.db.InsertMessageAt(ctx, s.authed, "Sent", rel, []string{`\Seen`}, sz)
-				}
+	}
+
+	type deliveredFile struct {
+		owner string
+		rel   string
+	}
+	var deliveredFiles []deliveredFile
+	cleanupDeliveredFiles := func() {
+		for i := len(deliveredFiles) - 1; i >= 0; i-- {
+			if removeErr := s.b.s.mail.Remove(deliveredFiles[i].owner, deliveredFiles[i].rel); removeErr != nil {
+				log.Printf("smtp rollback remove %s/%s failed: %v", deliveredFiles[i].owner, deliveredFiles[i].rel, removeErr)
 			}
 		}
-		if err := s.b.s.db.Enqueue(ctx, s.from, outbound, spoolCopy); err != nil {
-			_ = os.Remove(spoolCopy)
-			return err
+	}
+
+	var records []store.DeliveryMessage
+	for _, target := range targets {
+		if !target.local {
+			continue
 		}
-		keepSpool = true
+		rel, size, derr := s.b.s.mail.Deliver(target.address, "INBOX", bytes.NewReader(localData))
+		if derr != nil {
+			cleanupDeliveredFiles()
+			return temporarySMTPError("deliver local message", derr)
+		}
+		deliveredFiles = append(deliveredFiles, deliveredFile{owner: target.address, rel: rel})
+		records = append(records, store.DeliveryMessage{
+			Owner: target.address, Folder: "INBOX", RelPath: rel, Sender: s.from,
+			Recipients: []string{target.address}, SizeBytes: size,
+		})
+	}
+
+	// Save a copy into the authenticated sender's Sent mailbox.
+	if len(outbound) > 0 && s.b.submission && s.authed != "" {
+		rel, size, derr := s.b.s.mail.Deliver(s.authed, "Sent", bytes.NewReader(outboundData))
+		if derr != nil {
+			log.Printf("smtp save Sent copy failed: %v", derr)
+		} else {
+			deliveredFiles = append(deliveredFiles, deliveredFile{owner: s.authed, rel: rel})
+			records = append(records, store.DeliveryMessage{
+				Owner: s.authed, Folder: "Sent", RelPath: rel, Sender: s.from,
+				Flags: []string{`\Seen`}, SizeBytes: size,
+			})
+		}
+	}
+
+	var enqueue *store.DeliveryEnqueue
+	if len(outbound) > 0 {
+		enqueue = &store.DeliveryEnqueue{Sender: s.from, Recipients: outbound, SpoolPath: outboundSpool}
+	}
+	if err := s.b.s.db.CommitDelivery(ctx, records, enqueue); err != nil {
+		cleanupDeliveredFiles()
+		return temporarySMTPError("commit delivery", err)
+	}
+	keepOutboundSpool = true
+
+	if s.b.s.notifier != nil {
+		for _, target := range targets {
+			if target.local && target.address != s.authed {
+				s.b.s.notifier.NotifyNewMail(target.address, localData)
+			}
+		}
 	}
 	return nil
+}
+
+func writeSpoolFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, bytes.NewReader(data))
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return err
+}
+
+func temporarySMTPError(operation string, err error) error {
+	log.Printf("smtp temporary failure (%s): %v", operation, err)
+	return &smtp.SMTPError{Code: 451, Message: "Temporary local delivery failure"}
 }
 
 func (s *Server) spoolDirMu() {}

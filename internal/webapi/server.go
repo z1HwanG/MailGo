@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -405,52 +406,262 @@ func (s *Server) deleteFolder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) syncMaildir(ctx context.Context, email string) {
+type maildirSyncStats struct {
+	Indexed   int `json:"indexed_messages"`
+	Updated   int `json:"updated_messages"`
+	Unchanged int `json:"unchanged_messages"`
+	Skipped   int `json:"skipped_files"`
+	Failed    int `json:"index_failures"`
+}
+
+func (s *Server) syncMaildir(ctx context.Context, email string) (maildirSyncStats, error) {
+	var stats maildirSyncStats
 	rows, err := s.db.ListAllUserMessages(ctx, email)
 	if err != nil {
-		return
+		stats.Failed++
+		return stats, fmt.Errorf("读取邮件索引失败: %w", err)
 	}
 	known := map[string]store.MessageMeta{}
 	for _, r := range rows {
 		known[r.RelPath] = r
 	}
 	root := s.mail.UserDir(email)
-	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || info.IsDir() {
+	var errs []error
+	fail := func(syncErr error) {
+		stats.Failed++
+		if len(errs) < 5 {
+			errs = append(errs, syncErr)
+		}
+	}
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			fail(fmt.Errorf("%s: %w", path, walkErr))
+			return nil
+		}
+		if info == nil || info.IsDir() {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
+			fail(fmt.Errorf("%s: %w", path, err))
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
 		if strings.Contains(relSlash, "/tmp/") || strings.HasSuffix(relSlash, "/tmp") || strings.Contains(filepath.Base(relSlash), "tmp") {
+			stats.Skipped++
 			return nil
 		}
 		folder := inferFolderFromRel(relSlash)
 		if existing, ok := known[relSlash]; ok {
 			flags := maildir.FlagsFromRelPath(relSlash)
-			// Merge database-only flags (such as \Answered) with filename flags.
 			merged := mergeFlags(existing.Flags, flags)
-			if len(merged) != len(existing.Flags) {
-				_ = s.db.UpdateFlags(ctx, email, relSlash, existing.Flags, merged)
+			changed := false
+			hadError := false
+			if !sameStrings(existing.Flags, merged) {
+				if err := s.db.UpdateFlags(ctx, email, relSlash, existing.Flags, merged); err != nil {
+					hadError = true
+					fail(fmt.Errorf("%s: 更新标记失败: %w", relSlash, err))
+				} else {
+					changed = true
+				}
+			}
+			if existing.Sender == "" {
+				sender, subject, err := s.readMessageHeader(email, relSlash)
+				if err != nil {
+					hadError = true
+					fail(fmt.Errorf("%s: 读取邮件头失败: %w", relSlash, err))
+				} else if existing.Sender != sender || existing.Subject != subject {
+					if err := s.db.UpdateMessageHeaderIndex(ctx, email, relSlash, sender, subject); err != nil {
+						hadError = true
+						fail(fmt.Errorf("%s: 更新邮件头失败: %w", relSlash, err))
+					} else {
+						changed = true
+					}
+				}
+			}
+			if hadError {
+				return nil
+			}
+			if changed {
+				stats.Updated++
+			} else {
+				stats.Unchanged++
 			}
 			return nil
 		}
 		flags := maildir.FlagsFromRelPath(relSlash)
-		uid, err := s.db.InsertMessageAt(ctx, email, folder, relSlash, flags, info.Size())
-		if err == nil {
-			if rc, oerr := s.mail.Open(email, relSlash); oerr == nil {
-				view, perr := parseMessageParts(io.LimitReader(rc, 4<<20))
-				_ = rc.Close()
-				if perr == nil {
-					_ = s.db.UpdateMessageHeaderIndex(ctx, email, relSlash, view.From, view.Subject)
-					_ = uid
-				}
-			}
+		if _, err := s.db.InsertMessageAt(ctx, email, folder, relSlash, flags, info.Size()); err != nil {
+			fail(fmt.Errorf("%s: 新增邮件索引失败: %w", relSlash, err))
+			return nil
 		}
+		sender, subject, err := s.readMessageHeader(email, relSlash)
+		if err != nil {
+			fail(fmt.Errorf("%s: 读取邮件头失败: %w", relSlash, err))
+			return nil
+		}
+		if err := s.db.UpdateMessageHeaderIndex(ctx, email, relSlash, sender, subject); err != nil {
+			fail(fmt.Errorf("%s: 更新邮件头失败: %w", relSlash, err))
+			return nil
+		}
+		stats.Indexed++
 		return nil
 	})
+	if stats.Failed > len(errs) {
+		errs = append(errs, fmt.Errorf("另有 %d 项索引操作失败", stats.Failed-len(errs)))
+	}
+	return stats, errors.Join(errs...)
+}
+
+type restoredMessage struct {
+	email   string
+	relPath string
+	folder  string
+}
+
+func parseRestoredMessagePath(relSlash string) (restoredMessage, bool) {
+	relSlash = filepath.ToSlash(relSlash)
+	parts := strings.Split(relSlash, "/")
+	if len(parts) != 3 && len(parts) != 4 {
+		return restoredMessage{}, false
+	}
+	email := parts[0]
+	if !strings.Contains(email, "@") {
+		return restoredMessage{}, false
+	}
+	if len(parts) == 3 {
+		if (parts[1] != "cur" && parts[1] != "new") || parts[2] == "" {
+			return restoredMessage{}, false
+		}
+		return restoredMessage{email: email, relPath: parts[1] + "/" + parts[2], folder: "INBOX"}, true
+	}
+	if parts[1] == "" || parts[1] == "." || (parts[2] != "cur" && parts[2] != "new") || parts[3] == "" {
+		return restoredMessage{}, false
+	}
+	folder := strings.TrimPrefix(parts[1], ".")
+	if folder == "" {
+		return restoredMessage{}, false
+	}
+	return restoredMessage{
+		email: email, relPath: parts[1] + "/" + parts[2] + "/" + parts[3], folder: folder,
+	}, true
+}
+
+func (s *Server) reindexRestoredMaildir(ctx context.Context, paths []string) (maildirSyncStats, error) {
+	var stats maildirSyncStats
+	grouped := map[string][]restoredMessage{}
+	for _, relPath := range paths {
+		message, ok := parseRestoredMessagePath(relPath)
+		if !ok {
+			stats.Skipped++
+			continue
+		}
+		grouped[message.email] = append(grouped[message.email], message)
+	}
+
+	emails := make([]string, 0, len(grouped))
+	for email := range grouped {
+		emails = append(emails, email)
+	}
+	sort.Strings(emails)
+
+	var errs []error
+	report := func(err error) {
+		if len(errs) < 5 {
+			errs = append(errs, err)
+		}
+	}
+	for _, email := range emails {
+		messages := grouped[email]
+		rows, err := s.db.ListAllUserMessages(ctx, email)
+		if err != nil {
+			stats.Failed += len(messages)
+			report(fmt.Errorf("%s: 读取恢复邮件的索引失败: %w", email, err))
+			continue
+		}
+		known := make(map[string]store.MessageMeta, len(rows))
+		for _, row := range rows {
+			known[row.RelPath] = row
+		}
+		for _, message := range messages {
+			fullPath := filepath.Join(s.mail.UserDir(email), filepath.FromSlash(message.relPath))
+			info, err := os.Stat(fullPath)
+			if err != nil {
+				stats.Failed++
+				report(fmt.Errorf("%s/%s: 读取恢复文件失败: %w", email, message.relPath, err))
+				continue
+			}
+			sender, subject, err := s.readMessageHeader(email, message.relPath)
+			if err != nil {
+				stats.Failed++
+				report(fmt.Errorf("%s/%s: 读取邮件头失败: %w", email, message.relPath, err))
+				continue
+			}
+			flags := maildir.FlagsFromRelPath(message.relPath)
+			if existing, ok := known[message.relPath]; ok {
+				merged := refreshMaildirFlags(existing.Flags, flags)
+				if existing.Folder == message.folder && existing.SizeBytes == info.Size() &&
+					existing.Sender == sender && existing.Subject == subject && sameStrings(existing.Flags, merged) {
+					stats.Unchanged++
+					continue
+				}
+				if err := s.db.UpdateMessageIndex(ctx, email, message.folder, message.relPath, merged, info.Size(), sender, subject); err != nil {
+					stats.Failed++
+					report(fmt.Errorf("%s/%s: 更新恢复邮件索引失败: %w", email, message.relPath, err))
+					continue
+				}
+				stats.Updated++
+				continue
+			}
+			inserted, err := s.db.InsertMessageIndex(ctx, email, message.folder, message.relPath, flags, info.Size(), sender, subject)
+			if err != nil {
+				stats.Failed++
+				report(fmt.Errorf("%s/%s: 新增恢复邮件索引失败: %w", email, message.relPath, err))
+				continue
+			}
+			if inserted {
+				stats.Indexed++
+				continue
+			}
+			if err := s.db.UpdateMessageIndex(ctx, email, message.folder, message.relPath, flags, info.Size(), sender, subject); err != nil {
+				stats.Failed++
+				report(fmt.Errorf("%s/%s: 更新并发写入的邮件索引失败: %w", email, message.relPath, err))
+				continue
+			}
+			stats.Updated++
+		}
+	}
+	if stats.Failed > len(errs) {
+		errs = append(errs, fmt.Errorf("另有 %d 项恢复索引操作失败", stats.Failed-len(errs)))
+	}
+	return stats, errors.Join(errs...)
+}
+
+func (s *Server) readMessageHeader(email, relSlash string) (string, string, error) {
+	rc, err := s.mail.Open(email, relSlash)
+	if err != nil {
+		return "", "", err
+	}
+	view, parseErr := parseMessageParts(io.LimitReader(rc, 4<<20))
+	closeErr := rc.Close()
+	if parseErr != nil {
+		return "", "", parseErr
+	}
+	if closeErr != nil {
+		return "", "", closeErr
+	}
+	return view.From, view.Subject, nil
+}
+
+func sameStrings(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func inferFolderFromRel(relSlash string) string {
@@ -469,6 +680,21 @@ func mergeFlags(a, b []string) []string {
 	for _, f := range b {
 		if !hasFlag(out, f) {
 			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func refreshMaildirFlags(existing, fromFile []string) []string {
+	out := []string{}
+	for _, flag := range existing {
+		if flag != `\Seen` && flag != `\Flagged` && !hasFlag(out, flag) {
+			out = append(out, flag)
+		}
+	}
+	for _, flag := range fromFile {
+		if !hasFlag(out, flag) {
+			out = append(out, flag)
 		}
 	}
 	return out
@@ -505,7 +731,9 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	s.syncMaildir(ctx, e.email)
+	if _, err := s.syncMaildir(ctx, e.email); err != nil {
+		log.Printf("mailbox index sync failed for %s: %v", e.email, err)
+	}
 	msgs, total, err := s.db.QueryFolderMessages(ctx, e.email, folder, store.MessageFilter{
 		Query:   q.Get("q"),
 		Unread:  q.Get("unread") == "1",
@@ -609,7 +837,7 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": m.ID, "subject": view.Subject, "from": view.From, "to": view.To, "cc": view.Cc,
 		"reply_to": view.ReplyTo, "bcc": view.Bcc, "message_id": view.MessageID, "date": date,
-		"body": view.Body, "html": view.HTML, "folder": m.Folder,
+		"body": view.Body, "html": view.HTML, "body_truncated": view.Truncated, "folder": m.Folder,
 		"auth": view.Auth, "attachments": view.Attachments, "flags": flags, "size": m.SizeBytes,
 	})
 }
@@ -1412,6 +1640,21 @@ func (s *Server) adminListQueue(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminRetryQueue(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	spool, err := s.db.QueueRetrySpool(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	spoolPath, ok := s.safeSpoolPath(spool)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, errors.New("队列任务的文件路径无效"))
+		return
+	}
+	info, err := os.Stat(spoolPath)
+	if err != nil || info.IsDir() {
+		writeErr(w, http.StatusBadRequest, errors.New("原始邮件文件不存在，无法重投"))
+		return
+	}
 	if err := s.db.RetryQueueItem(r.Context(), id); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1429,14 +1672,20 @@ func (s *Server) adminDeleteQueue(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	// Only remove spool files inside the configured data directory.
-	spoolDir := s.cfg.DataDir + string(os.PathSeparator) + "spool"
-	cleanSpool := filepath.Clean(spool)
-	cleanDir := filepath.Clean(spoolDir)
-	if strings.HasPrefix(cleanSpool, cleanDir+string(os.PathSeparator)) {
-		_ = os.Remove(cleanSpool)
+	if spoolPath, ok := s.safeSpoolPath(spool); ok {
+		_ = os.Remove(spoolPath)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) safeSpoolPath(spool string) (string, bool) {
+	cleanDir := filepath.Clean(filepath.Join(s.cfg.DataDir, "spool"))
+	cleanSpool := filepath.Clean(spool)
+	rel, err := filepath.Rel(cleanDir, cleanSpool)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	return cleanSpool, true
 }
 
 func (s *Server) adminListBackups(w http.ResponseWriter, r *http.Request) {
@@ -1496,7 +1745,7 @@ func (s *Server) adminRestore(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "备份包校验未通过: " + err.Error()})
 		return
 	}
-	rows, files, err := s.backups.CoreRows(name)
+	rows, err := s.backups.ReadCoreRows(name)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取备份失败: " + err.Error()})
 		return
@@ -1507,27 +1756,34 @@ func (s *Server) adminRestore(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "恢复账号配置失败: " + err.Error()})
 		return
 	}
-	for rel, data := range files {
-		clean := filepath.Clean(filepath.FromSlash(rel))
-		if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
-			continue
-		}
-		dst := filepath.Join(s.cfg.MaildirRoot, clean)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			continue
-		}
-		if err := os.WriteFile(dst, data, 0o600); err != nil {
-			log.Printf("restore write %s failed: %v", rel, err)
+	stats, restoreErr := s.backups.RestoreMaildir(name, s.cfg.MaildirRoot)
+	indexStats, indexErr := s.reindexRestoredMaildir(ctx, stats.RestoredPaths)
+	restoredUsers := 0
+	seenUsers := map[string]bool{}
+	for _, u := range rows["users"] {
+		email, _ := u["email"].(string)
+		hash, _ := u["password_hash"].(string)
+		if email != "" && hash != "" && !seenUsers[email] {
+			seenUsers[email] = true
+			restoredUsers++
 		}
 	}
-	entries, _ := os.ReadDir(s.cfg.MaildirRoot)
-	restoredCount := 0
-	for _, d := range entries {
-		if !d.IsDir() || !strings.Contains(d.Name(), "@") {
-			continue
-		}
-		s.syncMaildir(ctx, d.Name())
-		restoredCount++
+	restoreFailure := errors.Join(restoreErr, indexErr)
+	response := map[string]any{
+		"ok": true, "restored_users": restoredUsers,
+		"restored_files": stats.FilesRestored, "failed_files": stats.FilesFailed,
+		"skipped_files":    indexStats.Skipped,
+		"indexed_messages": indexStats.Indexed, "updated_messages": indexStats.Updated,
+		"unchanged_messages": indexStats.Unchanged, "index_failures": indexStats.Failed,
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restored_users": restoredCount, "restored_files": len(files)})
+	if restoreFailure != nil {
+		response["ok"] = false
+		response["error"] = fmt.Sprintf(
+			"恢复未完全成功: %v（恢复文件 %d，恢复失败 %d，索引新增 %d，索引更新 %d，无需更新 %d，跳过 %d，索引失败 %d）",
+			restoreFailure, stats.FilesRestored, stats.FilesFailed, indexStats.Indexed,
+			indexStats.Updated, indexStats.Unchanged, indexStats.Skipped, indexStats.Failed)
+		writeJSON(w, http.StatusInternalServerError, response)
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
 }
