@@ -341,8 +341,7 @@ function showLogin() {
   closeMobileSidebar();
   clearSelection(false);
   renderBatchBar();
-  if ($('searchInput')) $('searchInput').value = '';
-  if ($('clearSearchBtn')) $('clearSearchBtn').classList.add('hidden');
+  resetSearchInput();
   if ($('msgList')) $('msgList').innerHTML = '';
   if ($('folderCountBadge')) $('folderCountBadge').textContent = '0';
   if ($('listNotice')) $('listNotice').classList.add('hidden');
@@ -458,7 +457,7 @@ $('registerForm').addEventListener('submit', async (e) => {
     $('registerPass2').value = '';
     if (data.logged_in) {
       Object.assign(state, { email: data.email, isAdmin: false, folder: 'INBOX', quickView: '', filter: 'all', query: '', offset: 0, selectedId: null });
-      $('searchInput').value = '';
+      resetSearchInput();
       await refreshMe();
       showApp();
       toast('注册成功，已自动登录');
@@ -607,9 +606,7 @@ async function switchToMailbox(target) {
     closeCurrentDetail();
     renderMessageList();
     Object.assign(state, { folder: 'INBOX', quickView: '', filter: 'all', query: '', offset: 0, selectedId: null, currentMsg: null });
-    $('searchInput').value = '';
-    const clearBtn = $('clearSearchBtn');
-    if (clearBtn) clearBtn.classList.add('hidden');
+    resetSearchInput();
     await refreshMe();
     showApp();
     await loadFolders();
@@ -649,8 +646,7 @@ $('loginForm').addEventListener('submit', async (e) => {
   try {
     const me = await api('/api/login', { method: 'POST', body: { email: $('loginEmail').value.trim(), 'password': $('loginPass').value } });
     Object.assign(state, { email: me.email, isAdmin: me.is_admin, folder: 'INBOX', quickView: '', filter: 'all', query: '', offset: 0, selectedId: null });
-    $('searchInput').value = '';
-    $('clearSearchBtn').classList.add('hidden');
+    resetSearchInput();
     $('loginPass').value = '';
     await refreshMe();
     showApp();
@@ -763,7 +759,7 @@ function renderFolderNav() {
       state.quickView = '';
       state.filter = 'all';
       state.query = '';
-      $('searchInput').value = '';
+      resetSearchInput();
       state.offset = 0;
       clearSelection(false);
       closeMobileSidebar();
@@ -803,7 +799,7 @@ document.querySelectorAll('[data-quickview]').forEach((btn) => {
     state.folder = 'INBOX';
     state.filter = state.quickView === 'unread' ? 'unread' : 'starred';
     state.query = '';
-    $('searchInput').value = '';
+    resetSearchInput();
     state.offset = 0;
     clearSelection(false);
     closeMobileSidebar();
@@ -1049,10 +1045,17 @@ async function pickFolderDialog(title, onPick) {
 }
 
 let searchTimer = null;
+function resetSearchInput() {
+  clearTimeout(searchTimer);
+  searchTimer = null;
+  $('searchInput').value = '';
+  $('clearSearchBtn').classList.add('hidden');
+}
 $('searchInput').addEventListener('input', () => {
   $('clearSearchBtn').classList.toggle('hidden', !$('searchInput').value);
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
+    searchTimer = null;
     state.query = $('searchInput').value.trim();
     state.offset = 0;
     state.quickView = '';
@@ -1060,12 +1063,20 @@ $('searchInput').addEventListener('input', () => {
     loadMessages();
   }, 280);
 });
-$('clearSearchBtn').onclick = () => {
-  $('searchInput').value = '';
-  $('clearSearchBtn').classList.add('hidden');
+$('searchInput').addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !$('searchInput').value) return;
+  e.preventDefault();
+  resetSearchInput();
   state.query = '';
   state.offset = 0;
   loadMessages();
+});
+$('clearSearchBtn').onclick = () => {
+  resetSearchInput();
+  state.query = '';
+  state.offset = 0;
+  loadMessages();
+  $('searchInput').focus();
 };
 
 $('refreshBtn').onclick = () => {
