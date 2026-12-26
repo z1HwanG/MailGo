@@ -87,13 +87,21 @@ func main() {
 	go worker.Run(ctx)
 	inject.Notify = worker.Notify
 	webHandler := webapi.New(cfg, db, mail, backups, inject, signer).Handler()
-	if bootEmail := os.Getenv("BOOTSTRAP_ADMIN_EMAIL"); bootEmail != "" {
-		if bootPass := os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"); bootPass != "" {
-			if err := db.EnsureBootstrapAdmin(ctx, bootEmail, bootPass); err != nil {
-				log.Printf("bootstrap admin: %v", err)
-			} else {
-				log.Printf("bootstrap admin ensured for %s", bootEmail)
-			}
+	bootEmail := os.Getenv("BOOTSTRAP_ADMIN_EMAIL")
+	bootPass := os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")
+	bootResult, err := db.EnsureBootstrapAdmin(ctx, bootEmail, bootPass)
+	if err != nil {
+		log.Printf("bootstrap admin: %v", err)
+	} else if bootResult == store.BootstrapAdminCreated {
+		log.Printf("bootstrap admin: created initial admin %s with INBOX", bootEmail)
+	} else if bootEmail != "" || bootPass != "" {
+		switch bootResult {
+		case store.BootstrapAdminExistingUsers:
+			log.Printf("bootstrap admin: skipped (database already has users)")
+		case store.BootstrapAdminAlreadyInitialized:
+			log.Printf("bootstrap admin: skipped (already initialized)")
+		default:
+			log.Printf("bootstrap admin: skipped (set both BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD)")
 		}
 	}
 	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: webHandler, ReadHeaderTimeout: 10 * time.Second}

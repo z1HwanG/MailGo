@@ -93,7 +93,7 @@ Runtime configuration is read from environment variables (`internal/config/confi
 | `RELAY_USERNAME`, `RELAY_PASSWORD` | empty | Smarthost PLAIN credentials |
 | `BACKUP_INTERVAL` | `24h` | Default auto-backup interval (`0` disables); the admin setting overrides it once saved |
 | `BACKUP_KEEP` | `7` | Default retention count (`0` keeps all); the admin setting overrides it once saved |
-| `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | empty | Creates the admin account on startup if missing; never resets an existing password |
+| `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | empty | One-time initialization of the admin account and INBOX on a brand-new empty user database (same transaction); skipped when users already exist or after initialization, including disabled, demoted or deleted admins. An empty database with these variables unset is not marked initialized |
 
 ## API quick reference
 
