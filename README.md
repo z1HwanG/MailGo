@@ -38,7 +38,7 @@ Already added in milestone 2 (send/receive loop):
 - **IMAP4rev1** on `:143` (STARTTLS) and `:993` (implicit TLS once certs are set), implementing LOGIN/AUTH PLAIN, SELECT, LIST, STATUS, APPEND, FETCH, STORE, SEARCH, EXPUNGE, COPY, MOVE and IDLE (polling every 5s). Message bodies stream from Maildir; UIDs map to PostgreSQL message row IDs.
 - **Argon2id** password hashing (`internal/store/db.go`); password parameters are `t=1, m=64MiB, p=2` — note that on 2-core hosts keep login concurrency modest.
 - **TLS**: set `TLS_CERT_PATH` and `TLS_KEY_PATH` to enable SMTP STARTTLS and IMAPS 993.
-- **DKIM**: set `DKIM_PRIVATE_KEY_PATH` (RSA key, PKCS#1 or PKCS#8), optional `DKIM_DOMAIN` and `DKIM_SELECTOR` (default `default`) to sign outbound messages (`relaxed/relaxed`, RSA-SHA256).
+- **DKIM**: per-domain keys are generated in the admin console (Domains & DNS → 生成 DKIM), stored in PostgreSQL and used automatically for the sender's domain (`relaxed/relaxed`, RSA-SHA256). A static key via `DKIM_PRIVATE_KEY_PATH` (+ optional `DKIM_DOMAIN` / `DKIM_SELECTOR`) still works as a fallback.
 - Authenticated submissions on `:587` now save a copy to the sender's `Sent` folder.
 
 Remaining next milestones:
@@ -72,6 +72,13 @@ Done in milestone 6 (full Webmail workbench and modern UI):
 - Account and admin console: users can change their own password and see storage usage/quota. The admin console has five tabs — Overview (stats, TLS/DKIM/relay/backup status, client ports), Users (create, reset password, toggle admin, adjust quota, delete with self-protection), Domains & DNS (add/delete domains plus copyable MX/SPF/DKIM/DMARC records), Outbound Queue (pending/failed/delivered counters, retry, delete), and Backups (create, download, SHA-256 verify, restore, delete).
 - Outbound delivery: new queue entries wake the worker immediately via `Notify()`; remote delivery groups recipients by domain, sorts MX records by priority and fails over across MX hosts with dial timeouts.
 - Redesigned frontend: no build step, embedded `static/` assets, light/dark theme toggle, SVG icon set, Toast notifications and modal dialogs instead of `alert()`/`confirm()`, drag-and-drop attachments, remote-image privacy toggle for HTML mail, keyboard shortcuts (`C` compose, `/` search, `R` refresh, `J`/`K` next/prev, `Esc` back/close) and a responsive mobile layout.
+
+Done in milestone 7 (accounts, deliverability and queue reliability):
+
+- **Registration & accounts**: the login page gains self-registration for domains explicitly opened by an admin. Restrictions are layered: global switch, per-domain switch, invite code, optional admin approval (`pending` accounts cannot log in), total user cap, reserved local parts (`admin`, `postmaster`, `abuse`, …), local-part format (3–32 chars, lowercase letters/digits/`. _ -`), password policy (8+ chars with letters and digits, not equal to the local part), and per-IP rate limits (10 attempts / 10 min, 3 created accounts / hour). Admins can approve, disable or re-enable accounts in the Users tab.
+- **Admin mailbox switching**: an admin session can switch the active mailbox from the sidebar without logging out, keeps admin console access, and can switch back to the login account. Mail sent or read after switching acts on the selected mailbox.
+- **Per-domain DKIM & DNS check**: generate/rotate a 2048-bit RSA DKIM key per domain from the Domains & DNS tab; the DNS guide shows the matching `<selector>._domainkey` TXT record. “检测解析” performs live MX, A/AAAA, SPF, DKIM and DMARC lookups and reports pass / warning / failure with expected vs. actual values.
+- **Outbound queue fixes**: recipients with display names (`Name <user@domain>`) are normalized to bare addresses before local delivery and queueing (this was why quick replies stayed queued); SMTP sessions have a 2-minute deadline; queue claims use an atomic lease so a stuck worker cannot block later mail forever; retry backoff is shorter and the queue view shows “等待重试”, next retry time and the last error.
 
 ## Release & deployment workflow
 

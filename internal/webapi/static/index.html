@@ -22,8 +22,12 @@
         </ul>
       </section>
       <section class="login-card">
-        <h2>欢迎回来</h2>
-        <p class="muted">登录你的 MailGO 邮箱账户</p>
+        <div class="login-tabs">
+          <button type="button" id="loginTabBtn" class="login-tab active">登录</button>
+          <button type="button" id="registerTabBtn" class="login-tab">注册邮箱</button>
+        </div>
+        <h2 id="loginTitle">欢迎回来</h2>
+        <p id="loginSubtitle" class="muted">登录你的 MailGO 邮箱账户</p>
         <form id="loginForm" autocomplete="on">
           <label class="field">邮箱地址
             <div class="input-wrap">
@@ -38,6 +42,31 @@
           </label>
           <button id="loginBtn" type="submit" class="btn primary full lg">登录邮箱</button>
           <div id="loginErr" class="error-msg" role="alert"></div>
+        </form>
+        <form id="registerForm" class="hidden" autocomplete="on">
+          <label class="field">邮箱地址
+            <div class="input-wrap">
+              <input id="registerEmail" type="email" placeholder="you@example.com" autocomplete="username" required>
+            </div>
+          </label>
+          <label class="field">密码
+            <div class="input-wrap">
+              <input id="registerPass" type="password" placeholder="至少 8 位，包含字母和数字" autocomplete="new-password" required>
+            </div>
+          </label>
+          <label class="field">确认密码
+            <div class="input-wrap">
+              <input id="registerPass2" type="password" placeholder="再次输入密码" autocomplete="new-password" required>
+            </div>
+          </label>
+          <label class="field hidden" id="registerInviteWrap">邀请码
+            <div class="input-wrap">
+              <input id="registerInvite" type="text" placeholder="请输入管理员提供的邀请码" autocomplete="off">
+            </div>
+          </label>
+          <p id="registerHint" class="muted small"></p>
+          <button id="registerBtn" type="submit" class="btn primary full lg">注册邮箱</button>
+          <div id="registerErr" class="error-msg" role="alert"></div>
         </form>
         <div class="login-foot muted small">会话有效期 7 天 · 受 HttpOnly Cookie 保护</div>
       </section>
@@ -76,6 +105,10 @@
       </div>
 
       <div class="sidebar-bottom">
+        <div id="mailboxSwitchWrap" class="mailbox-switch hidden">
+          <label for="mailboxSwitch" class="muted small">切换邮箱</label>
+          <select id="mailboxSwitch" title="以管理员身份切换查看的邮箱"></select>
+        </div>
         <div class="storage-card">
           <div class="storage-head"><span>邮箱空间</span><span id="storageText">0 MB</span></div>
           <div class="storage-bar"><div id="storageBarFill" class="storage-bar-fill"></div></div>

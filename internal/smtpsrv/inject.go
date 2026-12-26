@@ -15,7 +15,7 @@ type Injector struct {
 	Mail     *maildir.Store
 	DB       *store.DB
 	SpoolDir string
-	DKIM     *dkim.Signer
+	DKIM     *dkim.Manager
 	Notify   func()
 }
 

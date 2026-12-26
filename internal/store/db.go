@@ -19,6 +19,9 @@ import (
 //go:embed migrations/001_init.sql
 var initSQL string
 
+//go:embed migrations/002_auth_dkim.sql
+var authDKIMSQL string
+
 // DB provides repositories for accounts, metadata, and the outbound queue.
 type DB struct {
 	Pool *pgxpool.Pool
@@ -48,7 +51,10 @@ func Connect(ctx context.Context, url string) (*DB, error) {
 
 // Migrate applies embedded forward-only DDL.
 func (d *DB) Migrate(ctx context.Context) error {
-	_, err := d.Pool.Exec(ctx, initSQL)
+	if _, err := d.Pool.Exec(ctx, initSQL); err != nil {
+		return err
+	}
+	_, err := d.Pool.Exec(ctx, authDKIMSQL)
 	return err
 }
 
@@ -135,10 +141,16 @@ type QueueItem struct {
 	Attempts   int
 }
 
-// ClaimPending fetches due jobs. Delivery itself is serialized by the single outbound worker.
+// ClaimPending leases due jobs atomically. The lease moves next_attempt_at forward so a
+// crashed worker's jobs become claimable again instead of being lost or double-sent.
 func (d *DB) ClaimPending(ctx context.Context, limit int) ([]QueueItem, error) {
-	rows, err := d.Pool.Query(ctx, `SELECT id, sender, recipients, spool_path, attempts FROM outbound_queue
-		WHERE NOT done AND next_attempt_at <= now() ORDER BY next_attempt_at LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
+	rows, err := d.Pool.Query(ctx, `UPDATE outbound_queue SET next_attempt_at = now() + interval '3 minutes'
+		WHERE id IN (
+			SELECT id FROM outbound_queue
+			WHERE NOT done AND next_attempt_at <= now()
+			ORDER BY next_attempt_at LIMIT $1 FOR UPDATE SKIP LOCKED
+		)
+		RETURNING id, sender, recipients, spool_path, attempts`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -156,8 +168,8 @@ func (d *DB) ClaimPending(ctx context.Context, limit int) ([]QueueItem, error) {
 
 // MarkResult records delivery success or schedules a retry with backoff.
 func (d *DB) MarkResult(ctx context.Context, id int64, attempts int, lastErr string, done bool, retrySecs int) error {
-	if done || lastErr == "" {
-		_, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET done=true, last_error=$2 WHERE id=$1`, id, lastErr)
+	if done {
+		_, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET done=true, attempts=$2, last_error=$3 WHERE id=$1`, id, attempts, lastErr)
 		return err
 	}
 	_, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET attempts=$2, last_error=$3,
@@ -168,7 +180,7 @@ func (d *DB) MarkResult(ctx context.Context, id int64, attempts int, lastErr str
 // ExportCoreTables returns JSON rows for backup; reindexable messages table is intentionally excluded.
 func (d *DB) ExportCoreTables(ctx context.Context) (map[string][]map[string]any, error) {
 	out := make(map[string][]map[string]any)
-	for _, table := range []string{"domains", "users"} {
+	for _, table := range []string{"domains", "users", "settings"} {
 		rows, err := d.Pool.Query(ctx, `SELECT * FROM `+pgx.Identifier{table}.Sanitize())
 		if err != nil {
 			return nil, err

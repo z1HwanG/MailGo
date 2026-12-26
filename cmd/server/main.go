@@ -55,10 +55,15 @@ func main() {
 		}
 		tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	}
-	signer, derr := dkim.LoadSigner(cfg.DKIMKeyPath, cfg.DKIMDomain, cfg.DKIMSelector)
+	fallbackSigner, derr := dkim.LoadSigner(cfg.DKIMKeyPath, cfg.DKIMDomain, cfg.DKIMSelector)
 	if derr != nil {
 		log.Fatalf("load DKIM key: %v", derr)
 	}
+	signer := dkim.NewManager(fallbackSigner, func(domain string) (string, string, error) {
+		qctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return db.GetDomainDKIM(qctx, domain)
+	})
 	smtpsrv.New(cfg, db, mail, tlsCfg, signer).Start()
 	imapsrv.New(cfg, db, mail, tlsCfg).Start()
 
@@ -72,7 +77,7 @@ func main() {
 	worker := outbound.New(cfg, db)
 	go worker.Run(ctx)
 	inject.Notify = worker.Notify
-	webHandler := webapi.New(cfg, db, mail, backups, inject).Handler()
+	webHandler := webapi.New(cfg, db, mail, backups, inject, signer).Handler()
 	if bootEmail := os.Getenv("BOOTSTRAP_ADMIN_EMAIL"); bootEmail != "" {
 		if bootPass := os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"); bootPass != "" {
 			if err := db.EnsureBootstrapAdmin(ctx, bootEmail, bootPass); err != nil {

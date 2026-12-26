@@ -14,7 +14,7 @@ func (d *DB) EnsureBootstrapAdmin(ctx context.Context, email, password string) e
 		return errors.New("bootstrap email and password are required")
 	}
 	_, err := d.Pool.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin) VALUES ($1,$2,true)
-		ON CONFLICT (email) DO UPDATE SET is_admin=true`, email, HashPassword(password))
+		ON CONFLICT (email) DO UPDATE SET is_admin=true, status='active'`, email, HashPassword(password))
 	if err != nil {
 		return err
 	}
@@ -24,14 +24,18 @@ func (d *DB) EnsureBootstrapAdmin(ctx context.Context, email, password string) e
 
 // DomainInfo summarizes a domain and how many accounts belong to it.
 type DomainInfo struct {
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
-	UserCount int       `json:"user_count"`
+	Name                string    `json:"name"`
+	CreatedAt           time.Time `json:"created_at"`
+	UserCount           int       `json:"user_count"`
+	RegistrationEnabled bool      `json:"registration_enabled"`
+	DKIMEnabled         bool      `json:"dkim_enabled"`
+	DKIMSelector        string    `json:"dkim_selector"`
 }
 
 // ListDomains returns configured local domains with account counts.
 func (d *DB) ListDomains(ctx context.Context) ([]DomainInfo, error) {
 	rows, err := d.Pool.Query(ctx, `SELECT d.name, d.created_at,
+		d.registration_enabled, d.dkim_private_key <> '', d.dkim_selector,
 		(SELECT COUNT(*) FROM users u WHERE lower(split_part(u.email, '@', 2)) = lower(d.name))
 		FROM domains d ORDER BY d.name`)
 	if err != nil {
@@ -41,7 +45,7 @@ func (d *DB) ListDomains(ctx context.Context) ([]DomainInfo, error) {
 	out := []DomainInfo{}
 	for rows.Next() {
 		var di DomainInfo
-		if err := rows.Scan(&di.Name, &di.CreatedAt, &di.UserCount); err != nil {
+		if err := rows.Scan(&di.Name, &di.CreatedAt, &di.RegistrationEnabled, &di.DKIMEnabled, &di.DKIMSelector, &di.UserCount); err != nil {
 			return nil, err
 		}
 		out = append(out, di)
@@ -123,7 +127,7 @@ func (d *DB) CountAdmins(ctx context.Context) (int, error) {
 
 // ListUsers returns all local accounts with storage and message counts for the admin page.
 func (d *DB) ListUsers(ctx context.Context) ([]map[string]any, error) {
-	rows, err := d.Pool.Query(ctx, `SELECT u.email, u.is_admin, u.quota_bytes, u.created_at,
+	rows, err := d.Pool.Query(ctx, `SELECT u.email, u.is_admin, u.status, u.quota_bytes, u.created_at,
 		COALESCE(m.used_bytes, 0), COALESCE(m.msg_count, 0)
 		FROM users u LEFT JOIN (
 			SELECT owner_email, SUM(size_bytes) AS used_bytes, COUNT(*) AS msg_count FROM messages GROUP BY owner_email
@@ -136,14 +140,15 @@ func (d *DB) ListUsers(ctx context.Context) ([]map[string]any, error) {
 	for rows.Next() {
 		var email string
 		var isAdmin bool
+		var status string
 		var quota, used int64
 		var count int
 		var createdAt time.Time
-		if err := rows.Scan(&email, &isAdmin, &quota, &createdAt, &used, &count); err != nil {
+		if err := rows.Scan(&email, &isAdmin, &status, &quota, &createdAt, &used, &count); err != nil {
 			return nil, err
 		}
 		out = append(out, map[string]any{
-			"email": email, "is_admin": isAdmin, "quota_bytes": quota,
+			"email": email, "is_admin": isAdmin, "status": status, "quota_bytes": quota,
 			"used_bytes": used, "message_count": count, "created_at": createdAt,
 		})
 	}

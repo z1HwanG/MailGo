@@ -7,15 +7,16 @@ import (
 	"strings"
 )
 
-// CheckUserCredentials returns isAdmin and error when credentials do not match.
-func (d *DB) CheckUserCredentials(ctx context.Context, email, password string) (bool, error) {
+// CheckUserCredentials returns isAdmin, account status and error when credentials do not match.
+func (d *DB) CheckUserCredentials(ctx context.Context, email, password string) (bool, string, error) {
 	var hash string
 	var isAdmin bool
-	err := d.Pool.QueryRow(ctx, `SELECT password_hash, is_admin FROM users WHERE email=$1`, email).Scan(&hash, &isAdmin)
+	var status string
+	err := d.Pool.QueryRow(ctx, `SELECT password_hash, is_admin, status FROM users WHERE email=$1`, email).Scan(&hash, &isAdmin, &status)
 	if err != nil || !verifyPassword(hash, password) {
-		return false, errors.New("invalid credentials")
+		return false, "", errors.New("invalid credentials")
 	}
-	return isAdmin, nil
+	return isAdmin, status, nil
 }
 
 // DeleteFolderMessages removes all rows of a folder (used during full restore).
@@ -30,20 +31,43 @@ func (d *DB) RestoreCoreRows(ctx context.Context, rows map[string][]map[string]a
 		email, _ := u["email"].(string)
 		hash, _ := u["password_hash"].(string)
 		isAdmin, _ := u["is_admin"].(bool)
+		status, _ := u["status"].(string)
+		if status == "" {
+			status = "active"
+		}
 		if email == "" || hash == "" {
 			continue
 		}
-		if _, err := d.Pool.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin) VALUES ($1,$2,$3)
-			ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash, is_admin=EXCLUDED.is_admin`, email, hash, isAdmin); err != nil {
+		if _, err := d.Pool.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin, status) VALUES ($1,$2,$3,$4)
+			ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash, is_admin=EXCLUDED.is_admin, status=EXCLUDED.status`, email, hash, isAdmin, status); err != nil {
 			return err
 		}
 	}
 	for _, dom := range rows["domains"] {
 		name, _ := dom["name"].(string)
+		regEnabled, _ := dom["registration_enabled"].(bool)
+		dkimSelector, _ := dom["dkim_selector"].(string)
+		dkimKey, _ := dom["dkim_private_key"].(string)
+		_, hasDKIM := dom["dkim_private_key"]
 		if name == "" {
 			continue
 		}
-		if _, err := d.Pool.Exec(ctx, `INSERT INTO domains (name) VALUES ($1) ON CONFLICT (name) DO NOTHING`, name); err != nil {
+		if _, err := d.Pool.Exec(ctx, `INSERT INTO domains (name, registration_enabled, dkim_selector, dkim_private_key) VALUES ($1,$2,$3,$4)
+			ON CONFLICT (name) DO UPDATE SET registration_enabled=EXCLUDED.registration_enabled,
+			dkim_selector=CASE WHEN $5 THEN EXCLUDED.dkim_selector ELSE domains.dkim_selector END,
+			dkim_private_key=CASE WHEN $5 THEN EXCLUDED.dkim_private_key ELSE domains.dkim_private_key END`,
+			name, regEnabled, dkimSelector, dkimKey, hasDKIM); err != nil {
+			return err
+		}
+	}
+	for _, s := range rows["settings"] {
+		key, _ := s["key"].(string)
+		value, _ := s["value"].(string)
+		if key == "" {
+			continue
+		}
+		if _, err := d.Pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1,$2)
+			ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value); err != nil {
 			return err
 		}
 	}

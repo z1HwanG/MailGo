@@ -8,8 +8,10 @@ import (
 	"io"
 	"log"
 	"net"
+	netmail "net/mail"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/emersion/go-sasl"
@@ -65,19 +67,36 @@ func (w *Worker) tick(ctx context.Context) {
 		return
 	}
 	for _, it := range items {
-		err := w.deliver(ctx, it)
+		itemCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		err := w.deliver(itemCtx, it)
+		cancel()
 		if err == nil {
 			_ = os.Remove(it.SpoolPath)
 			_ = w.db.MarkResult(ctx, it.ID, it.Attempts+1, "", true, 0)
 			continue
 		}
 		attempts := it.Attempts + 1
-		backoff := 60 << min(attempts, 6)
+		backoff := retryDelay(attempts)
 		if attempts >= 10 {
 			_ = w.db.MarkResult(ctx, it.ID, attempts, err.Error(), true, 0)
 		} else {
 			_ = w.db.MarkResult(ctx, it.ID, attempts, err.Error(), false, backoff)
 		}
+	}
+}
+
+func retryDelay(attempts int) int {
+	switch {
+	case attempts <= 1:
+		return 60
+	case attempts == 2:
+		return 5 * 60
+	case attempts == 3:
+		return 15 * 60
+	case attempts == 4:
+		return 30 * 60
+	default:
+		return 60 * 60
 	}
 }
 
@@ -88,8 +107,12 @@ func (w *Worker) deliver(ctx context.Context, it store.QueueItem) error {
 	// Group recipients by domain so each domain's MX records are resolved once.
 	byDomain := map[string][]string{}
 	for _, rcpt := range it.Recipients {
-		d := domainOf(rcpt)
-		byDomain[d] = append(byDomain[d], rcpt)
+		addr, perr := normalizeAddress(rcpt)
+		if perr != nil {
+			return perr
+		}
+		d := domainOf(addr)
+		byDomain[d] = append(byDomain[d], addr)
 	}
 	var errs []error
 	for domain, rcpts := range byDomain {
@@ -126,6 +149,9 @@ func (w *Worker) deliverBatch(ctx context.Context, it store.QueueItem, recipient
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
 	}
 	var c *smtpclient.Client
 	if relay {
@@ -178,6 +204,18 @@ func domainOf(addr string) string {
 		}
 	}
 	return addr
+}
+
+func normalizeAddress(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if addr, err := netmail.ParseAddress(raw); err == nil {
+		raw = addr.Address
+	}
+	raw = strings.ToLower(raw)
+	if !strings.Contains(raw, "@") || strings.ContainsAny(raw, " \t\r\n<>") {
+		return "", errors.New("收件人地址无效: " + raw)
+	}
+	return raw, nil
 }
 
 func itoa(n int) string {
