@@ -53,6 +53,14 @@ func (s *Server) listen(addr string, submission bool) {
 		log.Printf("smtp listen %s failed: %v", addr, err)
 		return
 	}
+	srv := s.newSMTPServer(submission)
+	log.Printf("smtp listening on %s (submission=%v)", addr, submission)
+	if err := srv.Serve(ln); err != nil {
+		log.Printf("smtp serve %s stopped: %v", addr, err)
+	}
+}
+
+func (s *Server) newSMTPServer(submission bool) *smtp.Server {
 	srv := smtp.NewServer(&backend{s: s, submission: submission})
 	srv.Domain = s.cfg.Hostname
 	srv.MaxRecipients = 50
@@ -60,13 +68,10 @@ func (s *Server) listen(addr string, submission bool) {
 	srv.ReadTimeout = 2 * time.Minute
 	srv.WriteTimeout = 2 * time.Minute
 	srv.TLSConfig = s.tlsCfg
-	if s.tlsCfg == nil {
-		srv.AllowInsecureAuth = !submission
-	}
-	log.Printf("smtp listening on %s (submission=%v)", addr, submission)
-	if err := srv.Serve(ln); err != nil {
-		log.Printf("smtp serve %s stopped: %v", addr, err)
-	}
+	// AUTH is only offered by session.AuthMechanisms on TLS submission sessions.
+	// Never allow plaintext AUTH on port 25 or before STARTTLS.
+	srv.AllowInsecureAuth = false
+	return srv
 }
 
 type backend struct {
@@ -77,6 +82,8 @@ type backend struct {
 func (b *backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	s := &session{b: b, authed: "", conn: c}
 	if c != nil {
+		// go-smtp starts a fresh session after STARTTLS with the upgraded connection.
+		_, s.isTLS = c.TLSConnectionState()
 		if addr := c.Conn().RemoteAddr(); addr != nil {
 			host, _, err := net.SplitHostPort(addr.String())
 			if err != nil {
@@ -89,28 +96,55 @@ func (b *backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 }
 
 type session struct {
-	b        *backend
-	conn     *smtp.Conn
-	from     string
-	rcpts    []string
-	authed   string
-	remoteIP net.IP
+	b             *backend
+	conn          *smtp.Conn
+	isTLS         bool
+	from          string
+	rcpts         []string
+	authed        string
+	remoteIP      net.IP
+	checkPassword func(ctx context.Context, email, password string) bool
 }
+
+var _ smtp.AuthSession = (*session)(nil)
 
 func (s *session) Reset()        { s.from = ""; s.rcpts = nil }
 func (s *session) Logout() error { return nil }
 
-func (s *session) AuthMechanisms() []string { return []string{sasl.Plain} }
+func (s *session) authAllowed() bool {
+	return s.b != nil && s.b.submission && s.isTLS
+}
 
-func (s *session) Auth(mechanism string, ir []byte) (sasl.Server, error) {
-	if mechanism != sasl.Plain {
+func (s *session) AuthMechanisms() []string {
+	if !s.authAllowed() {
+		return nil
+	}
+	return []string{sasl.Plain}
+}
+
+func (s *session) Auth(mechanism string) (sasl.Server, error) {
+	if !s.authAllowed() {
+		return nil, smtp.ErrAuthUnsupported
+	}
+	if !strings.EqualFold(mechanism, sasl.Plain) {
 		return nil, smtp.ErrAuthUnknownMechanism
 	}
+
 	return sasl.NewPlainServer(func(identity, username, password string) error {
-		if !s.b.s.db.CheckPassword(context.Background(), username, password) {
+		email := strings.ToLower(strings.TrimSpace(username))
+		if identity != "" && !strings.EqualFold(identity, email) {
 			return smtp.ErrAuthFailed
 		}
-		s.authed = strings.ToLower(username)
+		ok := false
+		if s.checkPassword != nil {
+			ok = s.checkPassword(context.Background(), email, password)
+		} else if s.b != nil && s.b.s != nil && s.b.s.db != nil {
+			ok = s.b.s.db.CheckPassword(context.Background(), email, password)
+		}
+		if !ok {
+			return smtp.ErrAuthFailed
+		}
+		s.authed = email
 		return nil
 	}), nil
 }
