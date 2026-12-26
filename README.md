@@ -1,120 +1,189 @@
-# Mail Server (Go)
+# MailGO
+
+MailGO is a compact self-hosted mail server written in Go: SMTP inbound and authenticated submission, IMAP4rev1, DKIM signing, SPF/DKIM/DMARC verification, a PostgreSQL-backed outbound queue, scheduled Maildir backups, and an embedded Webmail + admin console with no Node build step.
+
+- Latest release: [GitHub Releases](https://github.com/z1HwanG/MailGo/releases/latest) · [All releases](https://github.com/z1HwanG/MailGo/releases) · [v0.0.7 release notes](https://github.com/z1HwanG/MailGo/releases/tag/v0.0.7)
+- Note: authenticated submission on `:587` is fixed in `v0.0.8` (see [SMTP, IMAP and delivery](#smtp-imap-and-delivery)); all other features below describe `v0.0.7`.
+- Release history: [CHANGELOG.md](CHANGELOG.md)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) · Security: [SECURITY.md](SECURITY.md)
 
 ## Architecture
 
-- **Go single static binary** (`CGO_ENABLED=0`, `pgx` pure-Go driver).
-- **Maildir on disk** holds message bodies and attachments; directories and Maildir filename flags (`:2,S` on Linux) carry folder and flag state. Streamed end to end, never buffered whole in memory.
-- **PostgreSQL** is authoritative for accounts, domains, message index metadata and the persistent outbound queue. Connection pool is capped at 8.
-- **Redis** is optional and treated as disposable coordination/cache infrastructure.
-- **Outbound queue** persists spool files on disk and retries with exponential backoff; supports `RELAY_HOST` smarthost with STARTTLS and PLAIN auth.
+- **Go single static binary** (`CGO_ENABLED=0`, `pgx` pure-Go driver). `cmd/server` starts SMTP, IMAP, the backup scheduler, the outbound worker and one HTTP server (`internal/webapi`) that serves both the API and the embedded UI.
+- **Maildir on disk** holds message bodies and attachments; directories and Maildir filename flags (`:2,S` on Linux) carry folder and flag state. Message bodies are streamed end to end and never buffered whole in memory.
+- **PostgreSQL** is authoritative for accounts, domains, message index metadata, settings and the persistent outbound queue. The connection pool is capped at 8.
+- **Redis** is optional and treated as disposable coordination/cache infrastructure (`REDIS_URL`).
+- **Outbound queue** persists spool files on disk and retries with exponential backoff. Up to 4 deliveries run concurrently, with at most 2 concurrent connections per destination domain or relay key. Delivery goes directly to priority-ordered MX hosts with failover, or through `RELAY_HOST` with STARTTLS and PLAIN auth.
 
-## Current milestone (step 1)
+## Features (v0.0.7)
 
-Implemented and verified (`go test ./...`, Linux cross-compile):
+### Webmail and workspace
 
-- Env config (`DATABASE_URL` and `ADMIN_TOKEN` required).
-- Maildir atomic `tmp -> fsync -> new` delivery, path traversal checks, seen-flag filename rename, unit tests.
-- SMTP `:25` (local recipients only — never an open relay) and `:587` (AUTH PLAIN required, local or remote recipients). Messages stream to spool files, fan out to Maildir locally, and enqueue external recipients in PostgreSQL.
-- Outbound worker (MX lookup or `RELAY_HOST` STARTTLS relay).
-- Admin HTTP API (Bearer `ADMIN_TOKEN`): create user, create backup, list backups, download backup, verify SHA-256 checksums.
-  - Backups are a single `.zip` written incrementally to `BACKUP_DIR`, containing `maildir/`, `database/core.json` (domains/users exported via SQL, no `pg_dump` dependency) and `manifest.json`.
+- **Embedded UI**: a single static web UI at `http://host:8080/` (`internal/webapi/static/`, no Node build step) with light/dark themes, a responsive mobile layout, modal dialogs, toasts fixed at the bottom-right (mobile safe-area aware) and keyboard shortcuts (`C` compose, `/` search, `R` refresh, `J`/`K` next/previous, `Esc` back/close).
+- **Login and sessions**: cookie session login (`/api/login`) backed by Argon2id user records; state-changing `/api/*` requests require the `X-Requested-With: XMLHttpRequest` header (CSRF protection). The login page keeps only the MailGO brand mark; login and registration cards share one height and scroll naturally on short screens.
+- **Workspace switch**: admins get a 「邮箱 / 管理」 segmented switch with icons below the MailGO brand row; non-admins stay in the mailbox workspace. Only the mailbox workspace shows the mailbox selector and storage card.
+- **Mailbox selector**: a custom lightweight dropdown at the bottom of the sidebar above the mailbox storage card (replaces the native `<select>`). It lists your own mailbox and any managed mailboxes with initial avatars, a 「我的」 badge, current check mark, keyboard arrow/`Esc`/outside-click handling and a 「代管中」 badge with one-click return to your own mailbox. Switching aborts in-flight list requests and clears selection, detail and search results.
+- **Admin console layout**: the six tabs (系统概览, 用户与注册, 域名与 DNS, 投递队列, 消息通知, 备份与恢复) move into the left sidebar on desktop; on mobile the same tabs scroll horizontally inside the admin page and are reachable from the sidebar drawer. The same DOM is relocated between layouts, so fast tab switches or actions cannot render the wrong page; admin pages show loading progress and retry on failure, and non-notification/backup tables become labelled cards on small screens. Mailbox storage and account cards sit at the bottom-left on both workspaces; the storage bar names the managed mailbox when switching mailboxes and the avatar color follows the login account.
+- **Mail list**: folder navigation (INBOX/Sent/Drafts/Trash plus custom folders), pagination, unread/starred quick views, folder unread/total badges, keyword search over subject and sender with plain-text previews, and disk-to-PostgreSQL reconciliation (`syncMaildir` registers unindexed Maildir files so restored or dropped-in mail appears). Star and read/unread actions update the list and counters in place without a full reload; removing a star under the starred filter removes the row and updates paging. Context menus are available for messages, multi-selection, folders and admin tables.
+- **Reading**: sandboxed HTML view with a plain-text switch. Scripts, forms, frames, event handlers and remote resources are blocked; safe embedded `<style>` blocks are kept (with `@import`, `url()`, `expression()` and `javascript:` stripped) and remote images load only after explicit confirmation. Plain-text-only mail and mail with an empty HTML part render as formatted text, and the body area adapts to the remaining height. The `Authentication-Results` verdict is shown in the detail view.
+- **Attachments**: compose supports multiple attachments via multipart upload (16 MiB total per message); received attachments are listed with full size (read from the parsed summary without decoding attachment bodies) and downloaded as a streamed complete file, aborting the record on error instead of truncating at 64 MiB.
+- **Composing**: rich-text (`multipart/alternative` HTML + plain text) with a formatting toolbar, Cc and Bcc (Bcc is stripped from delivered mail and kept only in the sender's Sent copy), Reply / Reply-all / Forward with quoted headers and `In-Reply-To`, and inline quick reply. Drafts save manually or automatically every 45 s and reopen from `Drafts`. Deleting moves mail to `Trash` first; a second delete or deleting from `Trash` removes it permanently.
+
+### Accounts, registration and admin console
+
+- **User management** (用户与注册): create users (normal/admin), reset password, toggle admin, adjust quota, disable/enable, approve pending accounts and delete with self-protection. Users can change their own password and see storage usage/quota. Disabled or pending accounts cannot log in over IMAP or SMTP; revoking admin, resetting a password or changing it invalidates the affected sessions. When managing another mailbox, changing the password changes the login account's password.
+- **Admin mailbox switching**: an admin session can switch the active mailbox from the sidebar without logging out, keeps admin console access, and returns to the login account with one click. Mail read or sent after switching acts on the selected mailbox.
+- **Registration availability**: self-registration is controlled solely by the per-domain 「允许」 switch in 域名与 DNS. The login page's registration form asks only for the local part and picks the domain from a dropdown of configured domains showing which are open; when registration is closed the domains are still listed with a notice that eligibility is checked on submit. 用户与注册 only groups bulk domain open/close with the restriction settings below.
+- **Layered restrictions**: invite code, optional admin approval (`pending` accounts cannot log in until approved), total user cap (`0` = unlimited), reserved local parts (`admin`, `postmaster`, `abuse`, `root`, `hostmaster`, `webmaster`, `security`, `noreply`, `mailer-daemon`, `support`, …), local-part format (3–32 lowercase letters, digits or `. _ -`, starting and ending with a letter/digit, no `..`), password policy (8–128 characters with both letters and digits, not equal to the local part), and in-memory per-IP rate limits (10 registration attempts / 10 minutes, 3 created accounts / hour, 20 failed logins / 10 minutes).
+- **Invite code**: one optional active invite code (up to 64 characters). 「单码可用次数」 sets how many registrations the code allows (`0` = unlimited, range 0–100000). 「随机生成」 creates a 12-character code and immediately saves it, replacing the active code; the new code is guaranteed to differ from the current one, and generation plus reset run inside a transaction with conflict checking, so an old code's used count is never reset by mistake. The used counter accumulates successful registrations for the active code even when the code is unlimited (the UI shows 「已用 N 人，当前不限可用次数」; with a limit it shows used / limit and remaining). Saving settings with the same code keeps its counter; changing or clearing the code resets it. Registration consumes one use only after the account insert succeeds, all in one transaction.
+- **Domains & DNS**: add/delete domains, toggle per-domain registration, generate or rotate a 2048-bit RSA DKIM key per domain (stored in PostgreSQL and used automatically for that sender's domain, `relaxed/relaxed`, RSA-SHA256), and copy MX/SPF/DKIM/DMARC records. 「检测解析」 performs live MX, A/AAAA, SPF, DKIM and DMARC lookups and reports pass / warning / failure with expected versus actual values.
+
+### SMTP, IMAP and delivery
+
+- **SMTP `:25` inbound**: local recipients only — never an open relay. Inbound messages are checked with SPF, DKIM (RSA-SHA256) and DMARC alignment; an `Authentication-Results` header is prepended before local delivery. DMARC failures are annotated, not rejected, so operators can tune DNS first.
+- **SMTP `:587` submission**: AUTH PLAIN is required and only offered over TLS (set `TLS_CERT_PATH`/`TLS_KEY_PATH` to enable STARTTLS). The envelope sender must match the authenticated account. Local and remote recipients are accepted, and a copy is saved to the sender's `Sent` folder. **Known issue fixed in `v0.0.8`**: in `v0.0.7` the session's `Auth` method did not match the `go-smtp` `AuthSession` interface, so `AUTH` was not offered on `:587` and clients could not authenticate; use `v0.0.8` or later for submission.
+- **Recipient and transaction handling**: display-name recipients are normalized to bare addresses and duplicates are removed for both local delivery and queueing. Messages stream to spool files; local Maildir deliveries and outbound queue rows are committed in one PostgreSQL transaction after files are written, and files are cleaned up if the commit fails. Recipient lookup or local storage failures return temporary `451`. Limits: 50 recipients per transaction, 25 MiB per message.
+- **Outbound queue**: webmail and SMTP submissions enqueue outbound work in PostgreSQL; the worker also delivers local recipients straight into Maildir. Each recipient has an explicit outcome (queued, delivering, waiting retry, delivered, partial, failed, legacy unknown); queue claims use leases so only the current worker can commit a result, results are persisted in a single update before spool cleanup, and idle workers refill immediately after a delivery instead of waiting for the next 15-second poll. Permanent rejections fail only that recipient; temporary failures retry with backoff while retaining the original spool file, so manual 「重投」 in 投递队列 still works after the retry limit. Delivered jobs cannot be retried, and in-flight jobs cannot be retried or deleted. The admin view shows the full original recipient list, live status, retry time and last error.
+- **IMAP4rev1** on `:143` (STARTTLS) and `:993` (implicit TLS once certificates are configured): LOGIN / AUTH PLAIN, SELECT, LIST, STATUS, APPEND, FETCH, STORE, SEARCH, EXPUNGE, COPY, MOVE and IDLE (5-second polling). SEARCH evaluates sequence/UID sets and flag criteria only — it is not a full-text search. Folder counts, IDLE polling and sequence/UID range FETCH use database range queries and aggregates instead of loading every message in a folder. UIDs map to PostgreSQL message row IDs, and Maildir filename flags and database flags stay in sync across Web and IMAP.
+- **DKIM fallback**: `DKIM_PRIVATE_KEY_PATH` with optional `DKIM_DOMAIN` / `DKIM_SELECTOR` still works when no per-domain key is stored.
+
+### New-mail notifications
+
+- The 「消息通知」 admin tab renders one card per channel. Six channels are supported: **Bark**, **企业微信 (WeCom)**, **钉钉 (DingTalk)**, **飞书 (Feishu)**, **Telegram** and **Webhook**.
+- Each channel has its own enabled switch, display name and connection fields (Bark URL; WeCom webhook URL; DingTalk webhook URL plus optional sign secret; Feishu webhook URL plus optional sign secret; Telegram bot token and chat ID; generic JSON webhook URL) with a dynamic connection hint.
+- Any number of enabled channels push in parallel for each new-mail event. 「保存全部」 saves all channels, channels can be tested individually or all enabled channels at once, and deleting a channel clears only that channel's configuration while keeping the others.
+- Settings live in PostgreSQL and apply without a restart. Single-channel configuration saved by older versions (enabled flag, provider, name) is migrated automatically: only the legacy active provider is enabled under the new per-channel keys.
+- Notifications fire on new local mail delivery: inbound SMTP and queue local delivery (including webmail-to-local).
+
+### Data, cache and migrations
+
+- **Migrations**: forward-only DDL embedded in the binary (`001_init.sql` … `005_message_cache_stats.sql`) runs at startup. `005_message_cache_stats.sql` is idempotent and expand-only: it records itself in `schema_migrations`, adds `summary`, `has_attachment`, `summary_cached_at` and `header_cached_at` to `messages` plus `used_bytes` and `message_count` to `users` (all with defaults), creates indexes, trigger functions and triggers, and performs a one-time backfill of user usage/message totals and cached headers for existing mail. An older binary can still run against the new schema and simply ignores the new columns and triggers.
+- **Message cache and stats**: list previews, attachment badges, user quota and message counts are maintained by database cache columns and triggers; the list API lazily backfills the summary cache for old messages and avoids re-parsing bodies. Invalidating a message clears its cached summary so stale previews are not shown.
+- **Search**: wildcards in search terms are escaped and internal paths no longer match. At startup the migration tries to enable the optional `pg_trgm` extension and create GIN trigram indexes on `messages.subject` and `messages.sender`; if the extension is unavailable or the database user lacks permission, MailGO keeps the plain SQL `ILIKE` query as a fallback.
+
+### Backups and restore
+
+- **Archive format**: one `.zip` streamed incrementally to `BACKUP_DIR`, containing `maildir/`, `database/core.json` (users, domains and settings exported via SQL — no `pg_dump` dependency) and `manifest.json` with SHA-256 hashes for every entry. The message index is intentionally excluded and rebuilt after restore.
+- **Serialization**: manual and scheduled backups are serialized by a mutex, and archive filenames are allocated uniquely so concurrent or repeated runs never overwrite an existing archive.
+- **Schedule**: stored in PostgreSQL and editable from both 「系统概览」 and 「备份与恢复」 with the same compact controls (both pages read the latest persisted values and block duplicate submits). **Auto-backup interval** accepts seconds, minutes, hours or days — `0` disables automatic backups. **Retention count** is how many newest completed archives to keep — `0` keeps the full history. Inputs are validated as non-negative integers (interval up to 10 years, retention 0–100000). Defaults come from `BACKUP_INTERVAL` (`24h`) and `BACKUP_KEEP` (`7`). Saving wakes the scheduler immediately: the next run is recalculated without a restart, and retention pruning runs after each automatic backup.
+- **Restore safety**: only one restore runs at a time. Before changing anything, the archive is verified against its manifest in both directions (missing or unlisted entries, duplicate entries, corrupt entries and unsafe paths are rejected; SHA-256 is checked). Maildir files are staged, users/domains/settings are restored in one database transaction, the staged files are swapped in, and only the files actually restored are reindexed (title, sender, size, folder and flags are recomputed and stale cached summaries cleared) with restored / indexed / failed counts reported. Restored settings may change the backup schedule; the scheduler is woken after the restore settles.
+
+## Configuration
+
+Runtime configuration is read from environment variables (`internal/config/config.go`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | — (required) | PostgreSQL connection string |
+| `ADMIN_TOKEN` | — (required) | Bearer token for non-browser admin API clients |
+| `MAIL_HOSTNAME` | `mail.localhost` | SMTP greeting hostname |
+| `DATA_DIR` | `/data` | Data root; the spool directory is `$DATA_DIR/spool` |
+| `MAILDIR_ROOT` | `/data/maildir` | Maildir root |
+| `BACKUP_DIR` | `/data/backups` | Backup archive directory |
+| `REDIS_URL` | empty | Optional Redis URL |
+| `HTTP_ADDR` | `:8080` | HTTP API + Web UI listen address |
+| `SMTP_ADDR` | `:25` | Inbound SMTP |
+| `SUBMISSION_ADDR` | `:587` | Authenticated submission |
+| `IMAP_ADDR` | `:143` | IMAP with STARTTLS |
+| `IMAPS_ADDR` | `:993` | IMAP over TLS |
+| `TLS_CERT_PATH`, `TLS_KEY_PATH` | empty | Certificate and key enabling STARTTLS on SMTP/IMAP and TLS on port 993 |
+| `DKIM_PRIVATE_KEY_PATH` | empty | Fallback DKIM private key |
+| `DKIM_DOMAIN`, `DKIM_SELECTOR` | empty, `default` | Fallback DKIM domain and selector |
+| `RELAY_HOST`, `RELAY_PORT` | empty, `587` | Optional smarthost |
+| `RELAY_USERNAME`, `RELAY_PASSWORD` | empty | Smarthost PLAIN credentials |
+| `BACKUP_INTERVAL` | `24h` | Default auto-backup interval (`0` disables); the admin setting overrides it once saved |
+| `BACKUP_KEEP` | `7` | Default retention count (`0` keeps all); the admin setting overrides it once saved |
+| `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | empty | Creates the admin account on startup if missing; never resets an existing password |
 
 ## API quick reference
 
-```bash
-# Create a user
-curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
-  -d '{"email":"alice@example.com","password":"secret"}' http://127.0.0.1:8080/api/admin/users
+`cmd/server` exposes the Web UI, session API and admin API through the single `webapi` handler on `HTTP_ADDR`; there is no separate admin listener. `GET /healthz` returns `ok`.
 
-# Trigger and list backups
+Authentication:
+
+- **Browser / session**: log in at `/` (cookie `session`). State-changing `/api/*` requests must send `X-Requested-With: XMLHttpRequest` for CSRF protection.
+- **Non-browser clients**: send `Authorization: Bearer $ADMIN_TOKEN`. The token bypasses the CSRF header requirement and grants admin access to `/api/admin/*`. On user-scoped `/api/*` routes (messages, folders, send, drafts) the token acts on the mailbox named by `X-User-Email`.
+
+```bash
+# Health
+curl http://127.0.0.1:8080/healthz
+
+# Create a user (admin)
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"email":"alice@example.com","password":"secret123","is_admin":false}' \
+  http://127.0.0.1:8080/api/admin/users
+
+# Trigger, list and verify backups (BACKUP_NAME is the archive name returned by the list endpoint)
+BACKUP_NAME="backup-20261227-000000-1a2b3c4d.zip"
 curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/api/admin/backups
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/api/admin/backups
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "http://127.0.0.1:8080/api/admin/backups/${BACKUP_NAME}/verify"
+
+# Read or change the backup schedule (interval in seconds; 0 disables, keep 0 keeps all)
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/api/admin/backup-settings
+curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"interval_seconds":86400,"keep":7}' http://127.0.0.1:8080/api/admin/backup-settings
+
+# Registration limits and invite code
+curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"invite_code":"WELCOME2026","invite_limit":10,"approval_required":true,"max_users":100}' \
+  http://127.0.0.1:8080/api/admin/registration
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"uses":20}' http://127.0.0.1:8080/api/admin/registration/invite
+
+# Notification channels: list, save multiple channels, test all enabled (or one via {"channel":{...}})
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/api/admin/notify
+curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"channels":[{"provider":"bark","enabled":true,"name":"Bark","bark_url":"https://api.day.app/KEY"},{"provider":"wecom","enabled":true,"name":"企业微信","wecom_url":"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=KEY"}]}' \
+  http://127.0.0.1:8080/api/admin/notify
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/api/admin/notify/test
 ```
 
-## Not yet implemented (next milestones)
+Admin routes (Bearer token or admin session): `GET /api/admin/stats`; `GET|POST /api/admin/users`, `PATCH|DELETE /api/admin/users/{email}`; `GET|POST /api/admin/domains`, `PATCH|DELETE /api/admin/domains/{domain}`, `POST /api/admin/domains/{domain}/dkim`; `GET /api/admin/dns`, `GET /api/admin/dns/check`; `GET|PUT /api/admin/registration`, `POST /api/admin/registration/invite`; `GET|PUT|DELETE /api/admin/notify`, `POST /api/admin/notify/test`; `GET /api/admin/queue`, `POST /api/admin/queue/{id}/retry`, `DELETE /api/admin/queue/{id}`; `GET|POST /api/admin/backups`, `GET|PUT /api/admin/backup-settings`, `DELETE /api/admin/backups/{name}`, `POST /api/admin/backups/{name}/verify`, `POST /api/admin/backups/{name}/restore`, `GET /api/admin/backups/{name}/download`.
 
-Already added in milestone 2 (send/receive loop):
+## Release, deployment and rollback
 
-- **IMAP4rev1** on `:143` (STARTTLS) and `:993` (implicit TLS once certs are set), implementing LOGIN/AUTH PLAIN, SELECT, LIST, STATUS, APPEND, FETCH, STORE, SEARCH, EXPUNGE, COPY, MOVE and IDLE (polling every 5s). Message bodies stream from Maildir; UIDs map to PostgreSQL message row IDs.
-- **Argon2id** password hashing (`internal/store/db.go`); password parameters are `t=1, m=64MiB, p=2` — note that on 2-core hosts keep login concurrency modest.
-- **TLS**: set `TLS_CERT_PATH` and `TLS_KEY_PATH` to enable SMTP STARTTLS and IMAPS 993.
-- **DKIM**: per-domain keys are generated in the admin console (Domains & DNS → 生成 DKIM), stored in PostgreSQL and used automatically for the sender's domain (`relaxed/relaxed`, RSA-SHA256). A static key via `DKIM_PRIVATE_KEY_PATH` (+ optional `DKIM_DOMAIN` / `DKIM_SELECTOR`) still works as a fallback.
-- Authenticated submissions on `:587` now save a copy to the sender's `Sent` folder.
+### Releases and CI
 
-Remaining next milestones:
+MailGO uses trunk-based development: short-lived topic branches, GitHub PRs gated by CI (`test` and `build`), Squash Merge into `main`, a mirror push to Gitea, and immutable `vX.Y.Z` GitHub Releases. The full contributor workflow and quality gates live in [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Done in milestone 3 (browser UI and management):
+- Pushing a `v*` tag runs the release job, which validates the SemVer tag, reads the matching section of [CHANGELOG.md](CHANGELOG.md), and publishes an immutable GitHub Release with `mail-server-linux-amd64` and `checksums.txt`. Existing tags and releases are never recreated or overwritten.
+- Pushes to `main` and pull requests run tests and the Linux amd64 build and upload a per-commit artifact; they do not publish a release.
 
-- Single embedded static web UI at `http://host:8080/` (`internal/webapi/static/`, no Node build step).
-- Cookie session login (`/api/login`) backed by Argon2id user records.
-- Webmail: folder navigation (INBOX/Sent/Drafts/Trash plus custom folders), message list with disk-to-PG reconciliation (`syncMaildir` scans Maildir and registers unindexed files so restored or dropped-in mail appears), plain-text reading (auto-marks `\Seen`), delete, and composing/sending (`/api/send` delivers locally, saves to `Sent`, queues remote recipients with DKIM signing if configured).
-- Admin console tab (visible to admin accounts): create users (normal/admin), add domains, create/list/download/restore backups with one click. Restore verifies SHA-256 manifest first, restores accounts/domains and `maildir/` files, then rebuilds the message index from disk.
-- First admin bootstrap: set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in environment (wired into `deploy/docker-compose.yml`); on startup the user is created as admin if missing.
+### Server update and rollback
 
-Done in milestone 4 (operations and deliverability):
-
-- Scheduled backups: `BACKUP_INTERVAL` (default `24h`, `0` disables) runs an automatic backup at startup when the newest archive is older than the interval, and `BACKUP_KEEP` (default `7`, `0` keeps all) removes the oldest completed archives after each run.
-- Inbound authentication: SMTP port 25 messages are checked with SPF, DKIM (RSA-SHA256) and DMARC alignment; an `Authentication-Results` header is prepended before local delivery and the verdict is logged and shown in the Webmail detail view. DMARC failures are annotated, not rejected, so operators can tune DNS first.
-- Web attachments: compose supports multiple attachments via multipart upload (16 MiB total), received attachments are listed and downloadable from the Webmail detail view, and outbound MIME messages preserve filenames and binary content.
-
-Done in milestone 5 (safe reading and repeatable deployment):
-
-- HTML mail bodies are parsed alongside plain text. Webmail defaults to a sandboxed HTML view with a plain-text switch; scripts, forms, frames, event handlers and remote resources are blocked, so message content cannot access the MailGO session or load tracking pixels.
-- Every push to `main` runs tests and a Linux amd64 build in GitHub Actions, uploads the workflow artifact, and refreshes the public `latest` GitHub Release binary.
-- `deploy/update.sh` downloads the latest GitHub Release binary, checks its ELF header, atomically replaces the deployed binary, rebuilds the Compose service and waits for `/healthz`. It needs no GitHub token on the server.
-
-Done in milestone 6 (full Webmail workbench and modern UI):
-
-- Rich Webmail workflow: rich-text (`multipart/alternative` HTML + plain text) compose with formatting toolbar, Cc and Bcc (Bcc is stripped from delivered mail and kept only on the sender's Sent copy), Reply / Reply-all / Forward with quoted headers and `In-Reply-To`, and quick reply inline in the reader.
-- Drafts and lifecycle: save drafts manually or automatically every 45s, reopen drafts from `Drafts`, soft-delete into `Trash` first and permanently delete on second delete or from `Trash`.
-- Organization and search: star (`\Flagged`), read/unread toggles, move to folder, custom folder create/delete, batch actions, pagination, folder unread/total badges, unread/starred quick views, and keyword search over subject/sender with plain-text previews and attachment badges.
-- Consistency and safety: Maildir filename flags (`:2,S`, `F`) and database `relpath`/flags stay in sync across Web and IMAP; `AddUser` fails on duplicates instead of silently ignoring; `BOOTSTRAP_ADMIN_*` never resets an existing password; CSRF header protection on `/api/*` state-changing requests (with Bearer `ADMIN_TOKEN` bypass for non-browser clients).
-- Account and admin console: users can change their own password and see storage usage/quota. The admin console has five tabs — Overview (stats, TLS/DKIM/relay/backup status, client ports), Users (create, reset password, toggle admin, adjust quota, delete with self-protection), Domains & DNS (add/delete domains plus copyable MX/SPF/DKIM/DMARC records), Outbound Queue (pending/failed/delivered counters, retry, delete), and Backups (create, download, SHA-256 verify, restore, delete).
-- Outbound delivery: new queue entries wake the worker immediately via `Notify()`; remote delivery groups recipients by domain, sorts MX records by priority and fails over across MX hosts with dial timeouts.
-- Redesigned frontend: no build step, embedded `static/` assets, light/dark theme toggle, SVG icon set, Toast notifications and modal dialogs instead of `alert()`/`confirm()`, drag-and-drop attachments, remote-image privacy toggle for HTML mail, keyboard shortcuts (`C` compose, `/` search, `R` refresh, `J`/`K` next/prev, `Esc` back/close) and a responsive mobile layout.
-
-Done in milestone 7 (accounts, deliverability and queue reliability):
-
-- **Registration & accounts**: the login page opens self-registration as soon as at least one domain is enabled in Domains & DNS (the single switch controlling whether registration is available; Users & Registration only manages bulk open/close and limits). Restrictions are layered: per-domain switch, invite code, optional admin approval (`pending` accounts cannot log in), total user cap, reserved local parts (`admin`, `postmaster`, `abuse`, …), local-part format (3–32 chars, lowercase letters/digits/`. _ -`), password policy (8+ chars with letters and digits, not equal to the local part), and per-IP rate limits (10 attempts / 10 min, 3 created accounts / hour). Admins can approve, disable or re-enable accounts in the Users tab.
-- **Admin mailbox switching**: an admin session can switch the active mailbox from the sidebar without logging out, keeps admin console access, and can switch back to the login account. Mail sent or read after switching acts on the selected mailbox.
-- **Per-domain DKIM & DNS check**: generate/rotate a 2048-bit RSA DKIM key per domain from the Domains & DNS tab; the DNS guide shows the matching `<selector>._domainkey` TXT record. “检测解析” performs live MX, A/AAAA, SPF, DKIM and DMARC lookups and reports pass / warning / failure with expected vs. actual values.
-- **Outbound queue fixes**: recipients with display names (`Name <user@domain>`) are normalized to bare addresses before local delivery and queueing (this was why quick replies stayed queued); SMTP sessions have a 2-minute deadline; queue claims use an atomic lease so a stuck worker cannot block later mail forever; retry backoff is shorter and the queue view shows “等待重试”, next retry time and the last error.
-
-Done in milestone 8 (reading, registration and notifications):
-
-- **HTML / plain-text reading**: plain-text-only messages are rendered into the HTML view as formatted text, and messages whose HTML part is empty fall back to the plain-text body, so both view tabs always show content. The HTML sandbox keeps embedded `<style>` blocks (with `@import`, `url()`, `expression()` and `javascript:` stripped) so real HTML newsletters render properly while remote images remain blocked until explicitly loaded.
-- **Registration form**: users only type the local part and pick one of the admin-enabled domains from checkbox-style options.
-- **New-mail notifications**: admin console → 消息通知 configures Bark, Feishu bot, Telegram bot or a generic JSON webhook; notifications fire on new local mail delivery (inbound SMTP and webmail-to-local), with a “保存并发送测试” button. Settings live in PostgreSQL and never require a restart.
-- **HTML compose WAF fix**: reverse-proxy WAF must whitelist `/api/send` and `/api/drafts` from request-body XSS scanning (server-side 1Panel WAF configuration; not stored in this repository).
-
-## Release & deployment workflow
-
-MailGO uses trunk-based development (no permanent `dev` branch): short-lived `feat/*` / `fix/*` branches, GitHub PRs gated by CI (`test` and `build`), Squash Merge into `main`, dual push to GitHub and Gitea (`stoke-2cpu` Actions runner), and immutable `vX.Y.Z` GitHub Releases for production deployment.
-
-The full workflow, branch protection rules, release gates and rollback policy live in `AGENTS.md`.
-
-## Server update & rollback
-
-On the production host (`1panel`), from the deployment directory `/opt/1panel/apps/mailgo/mailgo`:
+`deploy/update.sh` is the versioned deployment and rollback script for a Docker Compose deployment (`deploy/docker-compose.yml` builds `deploy/Dockerfile.runtime` from the verified `mail-server-linux-amd64` binary, reads runtime configuration from `.env`, and mounts the Maildir, backups and spool volumes). Run it from the deployment directory:
 
 ```bash
-# Deploy the latest stable GitHub Release (ignores -rc prereleases)
+# Deploy the latest stable GitHub Release (GitHub's releases/latest skips -rc prereleases)
 ./update.sh
 
 # Deploy a specific immutable release tag
-./update.sh v0.0.1
+./update.sh v0.0.7
 
-# Roll back to a previously deployed version (or pre-tags snapshot)
-./update.sh pre-tags
-
-# Show current active release and downloaded local versions
+# Show the active release, locally cached versions and active binary SHA-256
 ./update.sh status
 
-# Run post-deploy health / port / log smoke checks (read-only)
+# Roll back to a previously deployed version, or to the pre-versioning snapshot
+./update.sh pre-tags
+
+# Read-only post-deploy health, container, port and log checks
 ./smoke-check.sh
 ```
 
-`update.sh` downloads the binary and `checksums.txt` from the GitHub Release, verifies SHA-256, caches versions under `releases/<tag>/`, atomically replaces `mail-server-linux-amd64`, rebuilds the Compose service, waits for `/healthz`, and records the active tag in `current-release`. Set `MAILGO_AUTO_ROLLBACK=1` only when you also want automatic rollback to the previous release if health checks fail.
+What `update.sh` does:
+
+- Resolves the target tag, downloads `mail-server-linux-amd64` and `checksums.txt` from the GitHub Release, verifies SHA-256 and the ELF header, and caches them under `releases/<tag>/`. Cached versions are re-verified before reuse. Set `GITHUB_TOKEN` only if GitHub API rate limits require it.
+- On the first versioned run it saves the previous binary once under `releases/pre-tags/`.
+- Atomically replaces `mail-server-linux-amd64`, rebuilds the Compose service (`docker compose up -d --build`) and polls `/healthz` up to 25 times at 2-second intervals. On success it records the tag in `current-release` and prunes old `releases/v*` directories beyond `MAILGO_KEEP_RELEASES` (default 5), always keeping the active and previous release.
+- If health checks fail, it prints the manual rollback command. With `MAILGO_AUTO_ROLLBACK=1` it rolls back automatically only when the previous binary exists in `releases/` and differs from the target, and disables the auto-rollback flag during the rollback so two versions cannot bounce in a loop.
+
+Rollback notes:
+
+- Database migrations are forward-only and expand-only (new tables, columns with defaults, indexes and triggers). Rolling the binary back to a previous release is safe; keep the new table, columns, indexes and triggers in place. Do not drop or rename them in the same release that stops using them.
+- To roll back, deploy the previous version (`./update.sh vX.Y.Z`, or `pre-tags` for the pre-versioning snapshot), run `./smoke-check.sh`, then fix forward with a new patch tag. Never rewrite an existing tag or release.
+- After deployment, verify with `smoke-check.sh`, check the admin console (queue, backups, notification channels), and send/receive a test message locally and externally to confirm Inbox/Sent delivery and that the outbound queue drains.
 
 ## License
 
