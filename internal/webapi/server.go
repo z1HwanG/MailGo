@@ -2,11 +2,12 @@
 package webapi
 
 import (
-	"bufio"
-	"bytes"
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -17,12 +18,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	gomessage "github.com/emersion/go-message"
 	"github.com/emersion/go-message/mail"
-	"github.com/emersion/go-message/textproto"
 	"github.com/z1HwanG/MailGo/internal/backup"
 	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/dkim"
 	"github.com/z1HwanG/MailGo/internal/maildir"
 	"github.com/z1HwanG/MailGo/internal/smtpsrv"
 	"github.com/z1HwanG/MailGo/internal/store"
@@ -53,50 +54,95 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.logout)
 	mux.HandleFunc("GET /api/me", s.me)
+	mux.HandleFunc("POST /api/password", s.changePassword)
+	mux.HandleFunc("GET /api/folders", s.listFolders)
+	mux.HandleFunc("POST /api/folders", s.createFolder)
+	mux.HandleFunc("DELETE /api/folders", s.deleteFolder)
 	mux.HandleFunc("GET /api/messages", s.listMessages)
+	mux.HandleFunc("POST /api/messages/batch", s.batchMessages)
 	mux.HandleFunc("GET /api/messages/{id}", s.getMessage)
+	mux.HandleFunc("PATCH /api/messages/{id}", s.updateMessage)
+	mux.HandleFunc("POST /api/messages/{id}/move", s.moveMessage)
+	mux.HandleFunc("POST /api/messages/{id}/replied", s.markReplied)
 	mux.HandleFunc("GET /api/messages/{id}/attachments/{index}", s.downloadAttachment)
 	mux.HandleFunc("DELETE /api/messages/{id}", s.deleteMessage)
 	mux.HandleFunc("POST /api/send", s.send)
+	mux.HandleFunc("POST /api/drafts", s.saveDraft)
+	mux.HandleFunc("DELETE /api/drafts/{id}", s.discardDraft)
+
+	mux.HandleFunc("GET /api/admin/stats", s.admin(s.adminStats))
 	mux.HandleFunc("GET /api/admin/users", s.admin(s.adminUsers))
 	mux.HandleFunc("POST /api/admin/users", s.admin(s.adminCreateUser))
+	mux.HandleFunc("PATCH /api/admin/users/{email}", s.admin(s.adminUpdateUser))
+	mux.HandleFunc("DELETE /api/admin/users/{email}", s.admin(s.adminDeleteUser))
+	mux.HandleFunc("GET /api/admin/domains", s.admin(s.adminListDomains))
 	mux.HandleFunc("POST /api/admin/domains", s.admin(s.adminCreateDomain))
+	mux.HandleFunc("DELETE /api/admin/domains/{domain}", s.admin(s.adminDeleteDomain))
+	mux.HandleFunc("GET /api/admin/dns", s.admin(s.adminDNSGuide))
+	mux.HandleFunc("GET /api/admin/queue", s.admin(s.adminListQueue))
+	mux.HandleFunc("POST /api/admin/queue/{id}/retry", s.admin(s.adminRetryQueue))
+	mux.HandleFunc("DELETE /api/admin/queue/{id}", s.admin(s.adminDeleteQueue))
 	mux.HandleFunc("GET /api/admin/backups", s.admin(s.adminListBackups))
 	mux.HandleFunc("POST /api/admin/backups", s.admin(s.adminCreateBackup))
+	mux.HandleFunc("DELETE /api/admin/backups/{name}", s.admin(s.adminDeleteBackup))
+	mux.HandleFunc("POST /api/admin/backups/{name}/verify", s.admin(s.adminVerifyBackup))
 	mux.HandleFunc("POST /api/admin/backups/{name}/restore", s.admin(s.adminRestore))
 	mux.HandleFunc("GET /api/admin/backups/{name}/download", s.admin(s.adminDownloadBackup))
+
 	sub, _ := fs.Sub(staticFS, "static")
-	mux.Handle("/", http.FileServer(http.FS(sub)))
-	return mux
+	fileServer := http.FileServer(http.FS(sub))
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Cache-Control", "no-cache")
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		}
+		fileServer.ServeHTTP(w, r)
+	}))
+	return s.csrfProtect(mux)
 }
 
-const maxWebAttachmentBytes = 16 << 20
-
-type outAttachment struct {
-	Filename    string
-	ContentType string
-	Data        []byte
+// csrfProtect rejects cross-site browser state-changing requests.
+func (s *Server) csrfProtect(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if strings.HasPrefix(r.URL.Path, "/api/") && r.Header.Get("X-Requested-With") != "XMLHttpRequest" {
+				// Allow non-browser API clients that present Authorization: Bearer <ADMIN_TOKEN>.
+				if !s.hasAdminToken(r) {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "请求缺少 X-Requested-With 头（跨站保护）"})
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
-type attachmentInfo struct {
-	Index       int    `json:"index"`
-	Filename    string `json:"filename"`
-	ContentType string `json:"content_type"`
-}
-
-type parsedMessage struct {
-	Subject     string
-	From        string
-	Body        string
-	HTML        string
-	Auth        string
-	Attachments []attachmentInfo
+func (s *Server) hasAdminToken(r *http.Request) bool {
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminToken)) == 1
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+func injectHeaderLine(raw []byte, line string) ([]byte, error) {
+	norm := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\n", "\r\n")
+	sep := strings.Index(norm, "\r\n\r\n")
+	if sep < 0 {
+		return raw, errors.New("邮件头格式无效")
+	}
+	return []byte(norm[:sep] + "\r\n" + line + norm[sep:]), nil
 }
 
 func (s *Server) cookieSession(r *http.Request) (sessionEntry, string, bool) {
@@ -109,6 +155,10 @@ func (s *Server) cookieSession(r *http.Request) (sessionEntry, string, bool) {
 }
 
 func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (sessionEntry, bool) {
+	if s.hasAdminToken(r) {
+		email := r.Header.Get("X-User-Email")
+		return sessionEntry{email: strings.ToLower(email), isAdmin: true}, true
+	}
 	e, _, ok := s.cookieSession(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "请先登录"})
@@ -119,6 +169,10 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (sessionEnt
 
 func (s *Server) admin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s.hasAdminToken(r) {
+			next(w, r)
+			return
+		}
 		e, ok := s.requireAuth(w, r)
 		if !ok {
 			return
@@ -136,7 +190,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		Email    string `json:"email"`
 		Password string `json:"password"`
 	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil || body.Email == "" || body.Password == "" {
+	if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body) != nil || body.Email == "" || body.Password == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "邮箱和密码不能为空"})
 		return
 	}
@@ -149,11 +203,15 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := s.sess.create(email, isAdmin)
+	secure := s.cfg.TLSCertPath != "" && r.TLS != nil
 	http.SetCookie(w, &http.Cookie{
 		Name: "session", Value: token, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600,
+		Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600,
 	})
 	_, _ = s.db.EnsureMailbox(ctx, email, "INBOX")
+	_, _ = s.db.EnsureMailbox(ctx, email, "Sent")
+	_, _ = s.db.EnsureMailbox(ctx, email, "Drafts")
+	_, _ = s.db.EnsureMailbox(ctx, email, "Trash")
 	writeJSON(w, http.StatusOK, map[string]any{"email": email, "is_admin": isAdmin})
 }
 
@@ -170,7 +228,128 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"email": e.email, "is_admin": e.isAdmin})
+	used, count, _ := s.db.UserUsage(r.Context(), e.email)
+	quota, _ := s.db.UserQuota(r.Context(), e.email)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"email": e.email, "is_admin": e.isAdmin,
+		"used_bytes": used, "message_count": count, "quota_bytes": quota,
+	})
+}
+
+func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		OldPassword string `json:"old_password"`
+		NewPassword string `json:"new_password"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := s.db.ChangeUserPassword(ctx, e.email, body.OldPassword, body.NewPassword); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+var protectedFolders = map[string]bool{"inbox": true, "sent": true, "drafts": true, "trash": true}
+
+func validFolderName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if strings.EqualFold(name, "INBOX") {
+		return "INBOX", nil
+	}
+	if name == "" {
+		return "", errors.New("文件夹名称不能为空")
+	}
+	if _, err := maildir.SanitizeFolder(name); err != nil || len([]rune(name)) > 60 || strings.ContainsAny(name, "/\\") {
+		return "", errors.New("文件夹名称无效（最多 60 个字符，不能包含斜杠）")
+	}
+	return strings.TrimPrefix(name, "."), nil
+}
+
+func (s *Server) listFolders(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	folders, _ := s.db.DistinctFolders(ctx, e.email)
+	stats, _ := s.db.FolderStats(ctx, e.email)
+	seen := map[string]bool{}
+	type folderOut struct {
+		Name   string `json:"name"`
+		Total  int    `json:"total"`
+		Unseen int    `json:"unseen"`
+	}
+	out := []folderOut{}
+	for _, f := range append([]string{"INBOX", "Sent", "Drafts", "Trash"}, folders...) {
+		if seen[f] {
+			continue
+		}
+		seen[f] = true
+		st := stats[f]
+		out = append(out, folderOut{Name: f, Total: st.Total, Unseen: st.Unseen})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"folders": out})
+}
+
+func (s *Server) createFolder(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body) != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("请求格式错误"))
+		return
+	}
+	name, err := validFolderName(body.Name)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := s.db.EnsureMailbox(ctx, e.email, name); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	_ = s.mail.EnsureFolder(e.email, name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
+}
+
+func (s *Server) deleteFolder(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	name, err := validFolderName(r.URL.Query().Get("name"))
+	if err != nil || protectedFolders[strings.ToLower(name)] {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "系统文件夹不能删除"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	rels, err := s.db.DeleteFolderMailbox(ctx, e.email, name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	for _, rel := range rels {
+		_ = s.mail.Remove(e.email, rel)
+	}
+	_ = s.mail.RemoveFolder(e.email, name)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) syncMaildir(ctx context.Context, email string) {
@@ -178,13 +357,13 @@ func (s *Server) syncMaildir(ctx context.Context, email string) {
 	if err != nil {
 		return
 	}
-	known := map[string]bool{}
+	known := map[string]store.MessageMeta{}
 	for _, r := range rows {
-		known[r.RelPath] = true
+		known[r.RelPath] = r
 	}
 	root := s.mail.UserDir(email)
 	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil || info == nil || info.IsDir() {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)
@@ -192,17 +371,65 @@ func (s *Server) syncMaildir(ctx context.Context, email string) {
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
-		if known[relSlash] || strings.Contains(relSlash, "/tmp/") || strings.HasSuffix(relSlash, "tmp") {
+		if strings.Contains(relSlash, "/tmp/") || strings.HasSuffix(relSlash, "/tmp") || strings.Contains(filepath.Base(relSlash), "tmp") {
 			return nil
 		}
-		parts := strings.Split(relSlash, "/")
-		folder := "INBOX"
-		if len(parts) >= 3 {
-			folder = strings.TrimPrefix(parts[len(parts)-3], ".")
+		folder := inferFolderFromRel(relSlash)
+		if existing, ok := known[relSlash]; ok {
+			flags := maildir.FlagsFromRelPath(relSlash)
+			// Merge database-only flags (such as \Answered) with filename flags.
+			merged := mergeFlags(existing.Flags, flags)
+			if len(merged) != len(existing.Flags) {
+				_ = s.db.UpdateFlags(ctx, email, relSlash, existing.Flags, merged)
+			}
+			return nil
 		}
-		_, _ = s.db.InsertMessageAt(ctx, email, folder, relSlash, []string{}, info.Size())
+		flags := maildir.FlagsFromRelPath(relSlash)
+		uid, err := s.db.InsertMessageAt(ctx, email, folder, relSlash, flags, info.Size())
+		if err == nil {
+			if rc, oerr := s.mail.Open(email, relSlash); oerr == nil {
+				view, perr := parseMessageParts(io.LimitReader(rc, 4<<20))
+				_ = rc.Close()
+				if perr == nil {
+					_ = s.db.UpdateMessageHeaderIndex(ctx, email, relSlash, view.From, view.Subject)
+					_ = uid
+				}
+			}
+		}
 		return nil
 	})
+}
+
+func inferFolderFromRel(relSlash string) string {
+	parts := strings.Split(relSlash, "/")
+	if len(parts) >= 3 && strings.HasPrefix(parts[len(parts)-3], ".") {
+		return strings.TrimPrefix(parts[len(parts)-3], ".")
+	}
+	if len(parts) >= 3 {
+		return strings.TrimPrefix(parts[len(parts)-3], ".")
+	}
+	return "INBOX"
+}
+
+func mergeFlags(a, b []string) []string {
+	out := append([]string{}, a...)
+	for _, f := range b {
+		if !hasFlag(out, f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+type messageListItem struct {
+	ID         uint32   `json:"id"`
+	Subject    string   `json:"subject"`
+	From       string   `json:"from"`
+	Preview    string   `json:"preview"`
+	Flags      []string `json:"flags"`
+	Size       int64    `json:"size"`
+	Date       string   `json:"date"`
+	Attachment bool     `json:"has_attachment"`
 }
 
 func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
@@ -210,51 +437,84 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	folder := r.URL.Query().Get("folder")
+	q := r.URL.Query()
+	folder := q.Get("folder")
 	if folder == "" {
 		folder = "INBOX"
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	s.syncMaildir(ctx, e.email)
-	msgs, err := s.db.ListFolderMessages(ctx, e.email, folder)
+	msgs, total, err := s.db.QueryFolderMessages(ctx, e.email, folder, store.MessageFilter{
+		Query:   q.Get("q"),
+		Unread:  q.Get("unread") == "1",
+		Starred: q.Get("starred") == "1",
+		Offset:  offset,
+		Limit:   limit,
+	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	type item struct {
-		ID      uint32   `json:"id"`
-		Subject string   `json:"subject"`
-		From    string   `json:"from"`
-		Flags   []string `json:"flags"`
-		Size    int64    `json:"size"`
-		Date    string   `json:"date"`
-	}
-	out := []item{}
+	out := make([]messageListItem, 0, len(msgs))
 	for _, m := range msgs {
-		subj, from := previewHeaders(s.mail, e.email, m.RelPath)
-		out = append(out, item{ID: uint32(m.ID), Subject: subj, From: from, Flags: m.Flags, Size: m.SizeBytes, Date: m.InternalDate.Format(time.RFC3339)})
+		subj := m.Subject
+		from := m.Sender
+		preview := ""
+		s2, f2, p2, hasAtt := s.readSummary(e.email, m.RelPath)
+		if subj == "" {
+			subj = s2
+		}
+		if from == "" {
+			from = f2
+		}
+		preview = p2
+		if m.Subject == "" || m.Sender == "" {
+			_ = s.db.UpdateMessageHeaderIndex(ctx, e.email, m.RelPath, from, subj)
+		}
+		if subj == "" {
+			subj = "(无主题)"
+		}
+		out = append(out, messageListItem{
+			ID: uint32(m.ID), Subject: subj, From: from, Preview: preview,
+			Flags: m.Flags, Size: m.SizeBytes, Date: m.InternalDate.UTC().Format(time.RFC3339),
+			Attachment: hasAtt,
+		})
 	}
-	folders, _ := s.db.DistinctFolders(ctx, e.email)
-	writeJSON(w, http.StatusOK, map[string]any{"messages": out, "folders": folders})
+	stats, _ := s.db.FolderStats(ctx, e.email)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": out, "total": total, "limit": limit, "offset": offset, "stats": stats,
+	})
 }
 
-func previewHeaders(m *maildir.Store, email, rel string) (string, string) {
-	rc, err := m.Open(email, rel)
+func (s *Server) readSummary(email, rel string) (subj, from, preview string, hasAttachment bool) {
+	rc, err := s.mail.Open(email, rel)
 	if err != nil {
-		return "(读取失败)", ""
+		return "(读取失败)", "", "", false
 	}
 	defer rc.Close()
-	tpHdr, err := textproto.ReadHeader(bufio.NewReader(io.LimitReader(rc, 32<<10)))
+	view, err := parseMessageParts(io.LimitReader(rc, 2<<20))
 	if err != nil {
-		return "(无主题)", ""
+		return "(解析失败)", "", "", false
 	}
-	mh := mail.Header{Header: gomessage.Header{Header: tpHdr}}
-	subj, _ := mh.Subject()
-	if subj == "" {
-		subj = "(无主题)"
+	body := view.Body
+	if body == "" && view.HTML != "" {
+		body = htmlToPlainText(view.HTML)
 	}
-	return subj, tpHdr.Get("From")
+	body = strings.Join(strings.Fields(body), " ")
+	runes := []rune(body)
+	if len(runes) > 110 {
+		body = string(runes[:110]) + "…"
+	}
+	return view.Subject, view.From, body, len(view.Attachments) > 0
 }
 
 func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
@@ -283,12 +543,20 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	flags := m.Flags
 	if !flagSeen(flags) {
-		flags = append(append([]string{}, flags...), `\Seen`)
-		_ = s.db.UpdateFlags(ctx, e.email, m.RelPath, m.Flags, flags)
+		flags = toggleFlag(flags, `\Seen`, true)
+		if newRel, ferr := s.mail.SyncFlags(e.email, m.RelPath, flags, true); ferr == nil {
+			m.RelPath = newRel
+		}
+		_ = s.db.UpdateMessageRelAndFlags(ctx, e.email, m.ID, m.RelPath, flags)
+	}
+	date := m.InternalDate.UTC().Format(time.RFC3339)
+	if view.Date != "" {
+		date = view.Date
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id": m.ID, "subject": view.Subject, "from": view.From, "body": view.Body,
-		"html": view.HTML,
+		"id": m.ID, "subject": view.Subject, "from": view.From, "to": view.To, "cc": view.Cc,
+		"reply_to": view.ReplyTo, "bcc": view.Bcc, "message_id": view.MessageID, "date": date,
+		"body": view.Body, "html": view.HTML, "folder": m.Folder,
 		"auth": view.Auth, "attachments": view.Attachments, "flags": flags, "size": m.SizeBytes,
 	})
 }
@@ -343,7 +611,7 @@ func (s *Server) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", contentType)
 				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
 				w.Header().Set("X-Content-Type-Options", "nosniff")
-				_, _ = io.Copy(w, p.Body)
+				_, _ = io.Copy(w, io.LimitReader(p.Body, 64<<20))
 				return
 			}
 			current++
@@ -353,84 +621,90 @@ func (s *Server) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "附件不存在"})
 }
 
-func parseMessageParts(r io.Reader) (parsedMessage, error) {
-	mr, err := mail.CreateReader(r)
+func (s *Server) loadOwnedMessage(ctx context.Context, email, idStr string) (store.MessageMeta, error) {
+	id, _ := strconv.ParseInt(idStr, 10, 64)
+	return s.db.GetMessageByUID(ctx, email, id)
+}
+
+func (s *Server) updateMessage(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	m, err := s.loadOwnedMessage(r.Context(), e.email, r.PathValue("id"))
 	if err != nil {
-		return parsedMessage{}, err
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "邮件不存在"})
+		return
 	}
-	view := parsedMessage{Attachments: []attachmentInfo{}}
-	view.Subject, _ = mr.Header.Subject()
-	if fromAddrs, _ := mr.Header.AddressList("From"); len(fromAddrs) > 0 {
-		view.From = fromAddrs[0].String()
+	var body struct {
+		Seen    *bool `json:"seen"`
+		Flagged *bool `json:"flagged"`
 	}
-	view.Auth = mr.Header.Get("Authentication-Results")
-	attachmentIndex := 0
-	for {
-		p, err := mr.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			if view.Body == "" && len(view.Attachments) == 0 {
-				return view, err
-			}
-			break
-		}
-		if h, ok := p.Header.(*mail.InlineHeader); ok {
-			ct, _, _ := h.ContentType()
-			if (strings.HasPrefix(ct, "text/plain") || ct == "text") && view.Body == "" {
-				b, _ := io.ReadAll(io.LimitReader(p.Body, 2<<20))
-				view.Body = string(b)
-				continue
-			}
-			if ct == "text/html" && view.HTML == "" {
-				b, _ := io.ReadAll(io.LimitReader(p.Body, 2<<20))
-				view.HTML = string(b)
-				continue
-			}
-		}
-		if filename, contentType, ok := attachmentMeta(p); ok {
-			if filename == "" {
-				filename = "attachment"
-			}
-			view.Attachments = append(view.Attachments, attachmentInfo{
-				Index: attachmentIndex, Filename: filename, ContentType: contentType,
-			})
-			attachmentIndex++
-		}
-		_, _ = io.Copy(io.Discard, p.Body)
+	if json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body) != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("请求格式错误"))
+		return
 	}
-	return view, nil
+	flags := append([]string{}, m.Flags...)
+	if body.Seen != nil {
+		flags = toggleFlag(flags, `\Seen`, *body.Seen)
+	}
+	if body.Flagged != nil {
+		flags = toggleFlag(flags, `\Flagged`, *body.Flagged)
+	}
+	rel := m.RelPath
+	if newRel, ferr := s.mail.SyncFlags(e.email, rel, flags, true); ferr == nil {
+		rel = newRel
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := s.db.UpdateMessageRelAndFlags(ctx, e.email, m.ID, rel, flags); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "flags": flags})
 }
 
-func attachmentMeta(p *mail.Part) (filename, contentType string, ok bool) {
-	switch h := p.Header.(type) {
-	case *mail.AttachmentHeader:
-		filename, _ = h.Filename()
-		contentType, _, _ = h.ContentType()
-		return filename, contentType, true
-	case *mail.InlineHeader:
-		disposition, params, _ := h.ContentDisposition()
-		filename = params["filename"]
-		if filename == "" {
-			_, contentTypeParams, _ := h.ContentType()
-			filename = contentTypeParams["name"]
-		}
-		if disposition == "attachment" || filename != "" {
-			contentType, _, _ = h.ContentType()
-			return filename, contentType, true
-		}
+func (s *Server) moveOneMessage(ctx context.Context, email string, m store.MessageMeta, dest string) error {
+	rel, err := s.mail.MoveFile(email, m.RelPath, dest)
+	if err != nil {
+		return err
 	}
-	return "", "", false
+	return s.db.MoveMessageRel(ctx, email, m.ID, dest, rel)
 }
 
-func flagSeen(flags []string) bool {
-	for _, f := range flags {
-		if strings.EqualFold(f, `\Seen`) {
-			return true
-		}
+func (s *Server) moveMessage(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
 	}
-	return false
+	var body struct {
+		Folder string `json:"folder"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body) != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("请求格式错误"))
+		return
+	}
+	dest, err := validFolderName(body.Folder)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	m, err := s.loadOwnedMessage(ctx, e.email, r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "邮件不存在"})
+		return
+	}
+	if m.Folder == dest {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if err := s.moveOneMessage(ctx, e.email, m, dest); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request) {
@@ -438,16 +712,229 @@ func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	rel, err := s.db.DeleteMessageByUID(ctx, e.email, id)
+	m, err := s.loadOwnedMessage(ctx, e.email, r.PathValue("id"))
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "邮件不存在"})
 		return
 	}
-	_ = s.mail.Remove(e.email, rel)
+	permanent := r.URL.Query().Get("permanent") == "1" || m.Folder == "Trash"
+	if permanent {
+		rel, err := s.db.DeleteMessageByUID(ctx, e.email, m.ID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "邮件不存在"})
+			return
+		}
+		_ = s.mail.Remove(e.email, rel)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "permanent": true})
+		return
+	}
+	if err := s.moveOneMessage(ctx, e.email, m, "Trash"); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "permanent": false})
+}
+
+func (s *Server) batchMessages(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		IDs    []int64 `json:"ids"`
+		Action string  `json:"action"`
+		Value  string  `json:"value"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&body) != nil || len(body.IDs) == 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("未选择邮件或请求格式错误"))
+		return
+	}
+	if len(body.IDs) > 200 {
+		body.IDs = body.IDs[:200]
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	switch body.Action {
+	case "read", "unread":
+		op := "add"
+		if body.Action == "unread" {
+			op = "del"
+		}
+		if err := s.db.UpdateFlagsForIDs(ctx, e.email, body.IDs, op, `\Seen`); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		s.refreshFilenameFlags(ctx, e.email, body.IDs)
+	case "star", "unstar":
+		op := "add"
+		if body.Action == "unstar" {
+			op = "del"
+		}
+		if err := s.db.UpdateFlagsForIDs(ctx, e.email, body.IDs, op, `\Flagged`); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		s.refreshFilenameFlags(ctx, e.email, body.IDs)
+	case "move":
+		dest, err := validFolderName(body.Value)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		for _, id := range body.IDs {
+			m, err := s.db.GetMessageByUID(ctx, e.email, id)
+			if err == nil && m.Folder != dest {
+				_ = s.moveOneMessage(ctx, e.email, m, dest)
+			}
+		}
+	case "delete":
+		for _, id := range body.IDs {
+			m, err := s.db.GetMessageByUID(ctx, e.email, id)
+			if err != nil {
+				continue
+			}
+			if m.Folder == "Trash" {
+				if rel, err := s.db.DeleteMessageByUID(ctx, e.email, m.ID); err == nil {
+					_ = s.mail.Remove(e.email, rel)
+				}
+			} else {
+				_ = s.moveOneMessage(ctx, e.email, m, "Trash")
+			}
+		}
+	default:
+		writeErr(w, http.StatusBadRequest, errors.New("不支持的批量操作"))
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) refreshFilenameFlags(ctx context.Context, email string, ids []int64) {
+	for _, id := range ids {
+		m, err := s.db.GetMessageByUID(ctx, email, id)
+		if err != nil {
+			continue
+		}
+		if newRel, ferr := s.mail.SyncFlags(email, m.RelPath, m.Flags, true); ferr == nil && newRel != m.RelPath {
+			_ = s.db.UpdateMessageRelAndFlags(ctx, email, m.ID, newRel, m.Flags)
+		}
+	}
+}
+
+func (s *Server) markReplied(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	m, err := s.loadOwnedMessage(r.Context(), e.email, r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "邮件不存在"})
+		return
+	}
+	flags := toggleFlag(m.Flags, `\Answered`, true)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	_ = s.db.UpdateFlags(ctx, e.email, m.RelPath, m.Flags, flags)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type sendFormInput struct {
+	To        []string
+	Cc        []string
+	Bcc       []string
+	Subject   string
+	Text      string
+	HTML      string
+	InReplyTo string
+	ReplyID   int64
+	DraftID   int64
+	HTMLRich  bool
+}
+
+func (s *Server) parseSendForm(w http.ResponseWriter, r *http.Request) (sendFormInput, []outAttachment, error) {
+	in := sendFormInput{}
+	var attachments []outAttachment
+	contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(strings.ToLower(contentType), "multipart/") {
+		r.Body = http.MaxBytesReader(w, r.Body, 24<<20)
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			return in, nil, errors.New("表单解析失败或附件过大")
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		in.To = splitRecipients(r.FormValue("to"))
+		in.Cc = splitRecipients(r.FormValue("cc"))
+		in.Bcc = splitRecipients(r.FormValue("bcc"))
+		in.Subject = strings.TrimSpace(r.FormValue("subject"))
+		in.Text = r.FormValue("text")
+		in.HTML = r.FormValue("html")
+		in.InReplyTo = r.FormValue("in_reply_to")
+		in.ReplyID, _ = strconv.ParseInt(r.FormValue("reply_id"), 10, 64)
+		in.DraftID, _ = strconv.ParseInt(r.FormValue("draft_id"), 10, 64)
+		in.HTMLRich = r.FormValue("is_html") == "1" || in.HTML != ""
+		for _, fh := range r.MultipartForm.File["attachments"] {
+			f, err := fh.Open()
+			if err != nil {
+				return in, nil, errors.New("读取附件失败: " + err.Error())
+			}
+			data, err := io.ReadAll(io.LimitReader(f, maxWebAttachmentBytes+1))
+			_ = f.Close()
+			if err != nil {
+				return in, nil, errors.New("读取附件失败: " + err.Error())
+			}
+			attachments = append(attachments, outAttachment{
+				Filename:    sanitizeAttachmentFilename(fh.Filename),
+				ContentType: attachmentContentType(fh.Header.Get("Content-Type"), fh.Filename),
+				Data:        data,
+			})
+		}
+	} else {
+		var body struct {
+			To        []string `json:"to"`
+			Cc        []string `json:"cc"`
+			Bcc       []string `json:"bcc"`
+			Subject   string   `json:"subject"`
+			Text      string   `json:"text"`
+			HTML      string   `json:"html"`
+			InReplyTo string   `json:"in_reply_to"`
+			ReplyID   int64    `json:"reply_id"`
+			DraftID   int64    `json:"draft_id"`
+			IsHTML    bool     `json:"is_html"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body) != nil {
+			return in, nil, errors.New("请求格式错误")
+		}
+		for _, v := range body.To {
+			in.To = append(in.To, splitRecipients(v)...)
+		}
+		for _, v := range body.Cc {
+			in.Cc = append(in.Cc, splitRecipients(v)...)
+		}
+		for _, v := range body.Bcc {
+			in.Bcc = append(in.Bcc, splitRecipients(v)...)
+		}
+		in.Subject = strings.TrimSpace(body.Subject)
+		in.Text = body.Text
+		in.HTML = body.HTML
+		in.InReplyTo = body.InReplyTo
+		in.ReplyID = body.ReplyID
+		in.DraftID = body.DraftID
+		in.HTMLRich = body.IsHTML || body.HTML != ""
+	}
+	return in, attachments, validateAttachments(attachments)
+}
+
+func validateAttachments(attachments []outAttachment) error {
+	var total int64
+	for _, a := range attachments {
+		total += int64(len(a.Data))
+		if len(a.Data) > maxWebAttachmentBytes || total > maxWebAttachmentBytes {
+			return errors.New("附件总大小不能超过 16MB")
+		}
+	}
+	return nil
 }
 
 func (s *Server) send(w http.ResponseWriter, r *http.Request) {
@@ -455,82 +942,136 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var to []string
-	var subject, text string
-	var attachments []outAttachment
-	contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if strings.HasPrefix(strings.ToLower(contentType), "multipart/") {
-		r.Body = http.MaxBytesReader(w, r.Body, 24<<20)
-		if err := r.ParseMultipartForm(8 << 20); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "表单解析失败或附件过大"})
-			return
-		}
-		if r.MultipartForm != nil {
-			defer r.MultipartForm.RemoveAll()
-		}
-		to = splitRecipients(r.FormValue("to"))
-		subject = strings.TrimSpace(r.FormValue("subject"))
-		text = r.FormValue("text")
-		var total int64
-		for _, fh := range r.MultipartForm.File["attachments"] {
-			if fh.Size > maxWebAttachmentBytes || total+fh.Size > maxWebAttachmentBytes {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "附件总大小不能超过 16MB"})
-				return
-			}
-			f, err := fh.Open()
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取附件失败: " + err.Error()})
-				return
-			}
-			data, err := io.ReadAll(io.LimitReader(f, maxWebAttachmentBytes+1))
-			_ = f.Close()
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取附件失败: " + err.Error()})
-				return
-			}
-			if int64(len(data)) > maxWebAttachmentBytes || total+int64(len(data)) > maxWebAttachmentBytes {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "附件总大小不能超过 16MB"})
-				return
-			}
-			total += int64(len(data))
-			filename := sanitizeAttachmentFilename(fh.Filename)
-			attachments = append(attachments, outAttachment{
-				Filename:    filename,
-				ContentType: attachmentContentType(fh.Header.Get("Content-Type"), filename),
-				Data:        data,
-			})
-		}
-	} else {
-		var body struct {
-			To      []string `json:"to"`
-			Subject string   `json:"subject"`
-			Text    string   `json:"text"`
-		}
-		if json.NewDecoder(r.Body).Decode(&body) != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
-			return
-		}
-		for _, value := range body.To {
-			to = append(to, splitRecipients(value)...)
-		}
-		subject = strings.TrimSpace(body.Subject)
-		text = body.Text
-	}
-	if len(to) == 0 || subject == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "收件人和主题不能为空"})
+	in, attachments, err := s.parseSendForm(w, r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	raw, err := buildOutboundMessage(e.email, to, subject, text, attachments)
+	if len(in.To) == 0 && len(in.Cc) == 0 && len(in.Bcc) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请至少填写一个收件人、抄送或密送地址"})
+		return
+	}
+	if utf8.RuneCountInString(in.Subject) == 0 {
+		in.Subject = "(无主题)"
+	}
+	// Strip Bcc header (never written) while delivering to Bcc recipients.
+	allRecipients := append(append([]string{}, in.To...), in.Cc...)
+	allRecipients = append(allRecipients, in.Bcc...)
+
+	// Draft ID in Drafts folder: remove draft once the message is sent.
+	if in.DraftID > 0 {
+		defer s.deleteDraftByID(e.email, in.DraftID)
+	}
+	bccLine := ""
+	if len(in.Bcc) > 0 {
+		bccLine = strings.Join(in.Bcc, ", ")
+	}
+
+	raw, err := buildRichOutboundMessage(e.email, outboundOptions{
+		To: in.To, Cc: in.Cc, Subject: in.Subject, Text: in.Text, HTML: in.HTML, InReplyTo: in.InReplyTo,
+	}, attachments)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "组装邮件失败: " + err.Error()})
+		writeErr(w, http.StatusInternalServerError, errors.New("组装邮件失败: "+err.Error()))
+		return
+	}
+	// Keep Bcc out of delivered copies, but retain it in the sender's Sent copy for record-keeping.
+	sentRaw := raw
+	if bccLine != "" {
+		sentRaw, _ = injectHeaderLine(raw, "Bcc: "+bccLine)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	// Deliver without Bcc header, then save Sent copy separately so Bcc is visible to the sender only.
+	if err := s.inject.DeliverFromWeb(ctx, e.email, allRecipients, "Sent", true, false, raw); err != nil {
+		log.Printf("web send failed: %v", err)
+		writeErr(w, http.StatusInternalServerError, errors.New("投递失败: "+err.Error()))
+		return
+	}
+	if rel, size, ferr := s.mail.Deliver(e.email, "Sent", strings.NewReader(string(sentRaw))); ferr == nil {
+		_, _ = s.db.InsertMessageAt(ctx, e.email, "Sent", rel, []string{`\Seen`}, size)
+	}
+	if in.ReplyID > 0 {
+		if m, merr := s.db.GetMessageByUID(ctx, e.email, in.ReplyID); merr == nil {
+			flags := toggleFlag(m.Flags, `\Answered`, true)
+			_ = s.db.UpdateFlags(ctx, e.email, m.RelPath, m.Flags, flags)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	in, attachments, err := s.parseSendForm(w, r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	if err := s.inject.SubmitFromWeb(ctx, e.email, to, raw); err != nil {
-		log.Printf("web send failed: %v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "投递失败: " + err.Error()})
+	if in.DraftID > 0 {
+		if old, err := s.db.GetMessageByUID(ctx, e.email, in.DraftID); err == nil && old.Folder == "Drafts" {
+			rel, err := s.db.DeleteMessageByUID(ctx, e.email, in.DraftID)
+			if err == nil {
+				_ = s.mail.Remove(e.email, rel)
+			}
+		}
+	}
+	raw, err := buildRichOutboundMessage(e.email, outboundOptions{
+		To: in.To, Cc: in.Cc, Subject: in.Subject, Text: in.Text, HTML: in.HTML, InReplyTo: in.InReplyTo,
+	}, attachments)
+	if err == nil && len(in.Bcc) > 0 {
+		raw, err = injectHeaderLine(raw, "Bcc: "+strings.Join(in.Bcc, ", "))
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	rel, size, err := s.mail.Deliver(e.email, "Drafts", strings.NewReader(string(raw)))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	id, err := s.db.InsertMessageAt(ctx, e.email, "Drafts", rel, []string{`\Seen`, `\Draft`}, size)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	_ = s.db.UpdateMessageHeaderIndex(ctx, e.email, rel, e.email, in.Subject)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+}
+
+func (s *Server) deleteDraftByID(email string, id int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	m, err := s.db.GetMessageByUID(ctx, email, id)
+	if err != nil || m.Folder != "Drafts" {
+		return
+	}
+	rel, err := s.db.DeleteMessageByUID(ctx, email, id)
+	if err == nil {
+		_ = s.mail.Remove(email, rel)
+	}
+}
+
+func (s *Server) discardDraft(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	m, err := s.db.GetMessageByUID(ctx, e.email, id)
+	if err != nil || m.Folder != "Drafts" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "草稿不存在"})
+		return
+	}
+	rel, err := s.db.DeleteMessageByUID(ctx, e.email, id)
+	if err == nil {
+		_ = s.mail.Remove(e.email, rel)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -540,119 +1081,40 @@ func splitRecipients(raw string) []string {
 		return r == ',' || r == ';' || r == '\n' || r == '\r'
 	})
 	out := make([]string, 0, len(parts))
+	seen := map[string]bool{}
 	for _, part := range parts {
-		if value := strings.TrimSpace(part); value != "" {
+		value := strings.ToLower(strings.TrimSpace(part))
+		if value != "" && strings.Contains(value, "@") && !seen[value] {
+			seen[value] = true
 			out = append(out, value)
 		}
 	}
 	return out
 }
 
-func buildOutboundMessage(from string, to []string, subject, text string, attachments []outAttachment) ([]byte, error) {
-	var raw bytes.Buffer
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "\n")
-	h := mail.Header{}
-	h.SetAddressList("From", []*mail.Address{{Address: from}})
-	toAddrs := make([]*mail.Address, 0, len(to))
-	for _, t := range to {
-		t = strings.TrimSpace(t)
-		if t != "" {
-			toAddrs = append(toAddrs, &mail.Address{Address: t})
-		}
+func (s *Server) adminStats(w http.ResponseWriter, r *http.Request) {
+	stats, err := s.db.ServerStats(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
 	}
-	h.SetAddressList("To", toAddrs)
-	h.SetSubject(subject)
-	h.SetDate(time.Now())
-	h.SetMessageID(strconv.FormatInt(time.Now().UnixNano(), 10) + "@mailgo")
-	if len(attachments) > 0 {
-		mw, err := mail.CreateWriter(&raw, h)
-		if err != nil {
-			return nil, err
-		}
-		textWriter, err := mw.CreateSingleInline(mail.InlineHeader{})
-		if err != nil {
-			return nil, err
-		}
-		if _, err := io.WriteString(textWriter, text); err != nil {
-			return nil, err
-		}
-		if err := textWriter.Close(); err != nil {
-			return nil, err
-		}
-		for _, attachment := range attachments {
-			header := mail.AttachmentHeader{}
-			header.SetContentType(attachment.ContentType, map[string]string{"name": attachment.Filename})
-			header.SetFilename(attachment.Filename)
-			part, err := mw.CreateAttachment(header)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := part.Write(attachment.Data); err != nil {
-				return nil, err
-			}
-			if err := part.Close(); err != nil {
-				return nil, err
-			}
-		}
-		if err := mw.Close(); err != nil {
-			return nil, err
-		}
-		return raw.Bytes(), nil
+	stats["hostname"] = s.cfg.Hostname
+	stats["dkim_enabled"] = s.cfg.DKIMKeyPath != ""
+	stats["tls_enabled"] = s.cfg.TLSCertPath != "" && s.cfg.TLSKeyPath != ""
+	stats["relay_host"] = s.cfg.RelayHost
+	stats["backup_keep"] = s.cfg.BackupKeep
+	if s.cfg.BackupInterval > 0 {
+		stats["backup_interval"] = s.cfg.BackupInterval.String()
+	} else {
+		stats["backup_interval"] = "已禁用"
 	}
-	h.Set("MIME-Version", "1.0")
-	h.Set("Content-Type", "text/plain; charset=utf-8")
-	h.Set("Content-Transfer-Encoding", "8bit")
-	var hdrBuf bytes.Buffer
-	if err := textproto.WriteHeader(&hdrBuf, h.Header.Header); err != nil {
-		return nil, err
-	}
-	raw.Write(hdrBuf.Bytes())
-	raw.WriteString("\r\n")
-	raw.WriteString(strings.ReplaceAll(text, "\n", "\r\n"))
-	return raw.Bytes(), nil
-}
-
-func sanitizeAttachmentFilename(name string) string {
-	name = strings.ReplaceAll(name, "\\", "/")
-	if idx := strings.LastIndex(name, "/"); idx >= 0 {
-		name = name[idx+1:]
-	}
-	name = strings.Map(func(r rune) rune {
-		if r < 32 || r == 127 || r == '"' || r == '/' || r == '\\' {
-			return -1
-		}
-		return r
-	}, name)
-	name = strings.TrimSpace(name)
-	if name == "" || name == "." || name == ".." {
-		return "attachment"
-	}
-	runes := []rune(name)
-	if len(runes) > 180 {
-		name = string(runes[:180])
-	}
-	return name
-}
-
-func attachmentContentType(raw, filename string) string {
-	if raw != "" {
-		if mediaType, _, err := mime.ParseMediaType(raw); err == nil && mediaType != "" {
-			return mediaType
-		}
-	}
-	if inferred := mime.TypeByExtension(strings.ToLower(filepath.Ext(filename))); inferred != "" {
-		if mediaType, _, err := mime.ParseMediaType(inferred); err == nil && mediaType != "" {
-			return mediaType
-		}
-	}
-	return "application/octet-stream"
+	writeJSON(w, http.StatusOK, stats)
 }
 
 func (s *Server) adminUsers(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.ListUsers(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, rows)
@@ -664,29 +1126,209 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		IsAdmin  bool   `json:"is_admin"`
 	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil || body.Email == "" || body.Password == "" {
+	if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body) != nil || body.Email == "" || body.Password == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "邮箱和密码不能为空"})
 		return
 	}
-	if err := s.db.AddUser(r.Context(), strings.ToLower(strings.TrimSpace(body.Email)), body.Password, body.IsAdmin); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	email := strings.ToLower(strings.TrimSpace(body.Email))
+	if !strings.Contains(email, "@") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "邮箱格式不正确"})
 		return
 	}
+	if len(body.Password) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "密码长度至少为 8 位"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := s.db.AddUser(ctx, email, body.Password, body.IsAdmin); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	_, _ = s.db.EnsureMailbox(ctx, email, "INBOX")
+	_ = s.mail.EnsureFolder(email, "INBOX")
+	_ = s.mail.EnsureFolder(email, "Sent")
+	_ = s.mail.EnsureFolder(email, "Drafts")
+	_ = s.mail.EnsureFolder(email, "Trash")
+	domain := email[strings.LastIndex(email, "@")+1:]
+	_ = s.db.AddDomain(ctx, domain)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	email := strings.ToLower(r.PathValue("email"))
+	var body struct {
+		IsAdmin  *bool  `json:"is_admin"`
+		Password string `json:"password"`
+		QuotaMB  *int64 `json:"quota_mb"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body) != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("请求格式错误"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if body.IsAdmin != nil {
+		if email == e.email && !*body.IsAdmin {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能取消自己的管理员权限"})
+			return
+		}
+		if !*body.IsAdmin {
+			admins, _ := s.db.CountAdmins(ctx)
+			if admins <= 1 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "至少需要保留一个管理员账号"})
+				return
+			}
+		}
+		if err := s.db.SetUserAdmin(ctx, email, *body.IsAdmin); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	if body.Password != "" {
+		if err := s.db.AdminResetPassword(ctx, email, body.Password); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	if body.QuotaMB != nil && *body.QuotaMB > 0 {
+		if err := s.db.UpdateUserQuota(ctx, email, *body.QuotaMB*1024*1024); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) adminDeleteUser(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	email := strings.ToLower(r.PathValue("email"))
+	if email == e.email {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能删除当前登录的账号"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	if err := s.db.DeleteUser(ctx, email); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	_ = os.RemoveAll(s.mail.UserDir(email))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) adminListDomains(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.ListDomains(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rows)
 }
 
 func (s *Server) adminCreateDomain(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Domain string `json:"domain"`
 	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil || body.Domain == "" {
+	if json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body) != nil || strings.TrimSpace(body.Domain) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "域名不能为空"})
 		return
 	}
-	_, err := s.db.Pool.Exec(r.Context(), `INSERT INTO domains (name) VALUES ($1) ON CONFLICT (name) DO NOTHING`, strings.ToLower(strings.TrimSpace(body.Domain)))
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	domain := strings.ToLower(strings.TrimSpace(body.Domain))
+	if strings.ContainsAny(domain, " @/") || !strings.Contains(domain, ".") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "域名格式不正确"})
 		return
+	}
+	if err := s.db.AddDomain(r.Context(), domain); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) adminDeleteDomain(w http.ResponseWriter, r *http.Request) {
+	if err := s.db.DeleteDomain(r.Context(), r.PathValue("domain")); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) adminDNSGuide(w http.ResponseWriter, r *http.Request) {
+	domain := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("domain")))
+	if domain == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少 domain 参数"})
+		return
+	}
+	dkimTXT, dkimErr := dkim.PublicKeyTXT(s.cfg.DKIMKeyPath)
+	selector := s.cfg.DKIMSelector
+	if selector == "" {
+		selector = "default"
+	}
+	dkimHost := selector + "._domainkey"
+	if dkimErr != nil {
+		dkimTXT = "（服务器未配置 DKIM_PRIVATE_KEY_PATH，设置后此处会显示公钥）"
+	}
+	hostname := strings.TrimSuffix(s.cfg.Hostname, ".")
+	mxTarget := "mail." + domain + "."
+	if strings.HasSuffix(strings.ToLower(hostname), "."+strings.ToLower(domain)) || strings.EqualFold(hostname, strings.ToLower(domain)) {
+		mxTarget = hostname + "."
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domain": domain,
+		"records": []map[string]string{
+			{"type": "A", "host": "mail", "value": hostname, "note": "若 mail." + domain + " 尚未指向本机公网 IP，请将本记录值改为服务器公网 IPv4 地址"},
+			{"type": "MX", "host": "@", "value": mxTarget, "note": "优先级建议 10；指向接收邮件的服务器主机名"},
+			{"type": "TXT", "host": "@", "value": "v=spf1 mx ~all", "note": "允许本机 MX 发送邮件（SPF）"},
+			{"type": "TXT", "host": "_dmarc", "value": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + domain, "note": "建议先 p=none 观察邮件通过率，稳定后再改为 quarantine"},
+			{"type": "TXT", "host": dkimHost, "value": dkimTXT, "note": "DKIM 公钥记录（DKIM_DOMAIN=" + domain + "）"},
+		},
+	})
+}
+
+func (s *Server) adminListQueue(w http.ResponseWriter, r *http.Request) {
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	items, stats, err := s.db.ListQueue(r.Context(), offset, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "stats": stats})
+}
+
+func (s *Server) adminRetryQueue(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := s.db.RetryQueueItem(r.Context(), id); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if s.inject != nil && s.inject.Notify != nil {
+		s.inject.Notify()
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) adminDeleteQueue(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	spool, err := s.db.DeleteQueueItem(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	// Only remove spool files inside the configured data directory.
+	spoolDir := s.cfg.DataDir + string(os.PathSeparator) + "spool"
+	cleanSpool := filepath.Clean(spool)
+	cleanDir := filepath.Clean(spoolDir)
+	if strings.HasPrefix(cleanSpool, cleanDir+string(os.PathSeparator)) {
+		_ = os.Remove(cleanSpool)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -694,7 +1336,7 @@ func (s *Server) adminCreateDomain(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminListBackups(w http.ResponseWriter, r *http.Request) {
 	items, err := s.backups.List()
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	if items == nil {
@@ -706,10 +1348,27 @@ func (s *Server) adminListBackups(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminCreateBackup(w http.ResponseWriter, r *http.Request) {
 	info, err := s.backups.Create(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "备份失败: " + err.Error()})
+		writeErr(w, http.StatusInternalServerError, errors.New("备份失败: "+err.Error()))
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) adminDeleteBackup(w http.ResponseWriter, r *http.Request) {
+	if err := s.backups.Remove(r.PathValue("name")); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) adminVerifyBackup(w http.ResponseWriter, r *http.Request) {
+	m, err := s.backups.Verify(r.PathValue("name"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "files": len(m.Files), "created_at": m.CreatedAt})
 }
 
 func (s *Server) adminDownloadBackup(w http.ResponseWriter, r *http.Request) {
@@ -721,6 +1380,7 @@ func (s *Server) adminDownloadBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, strings.ReplaceAll(name, `"`, "")))
 	http.ServeContent(w, r, name, time.Time{}, f)
 }
 

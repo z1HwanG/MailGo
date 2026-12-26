@@ -51,6 +51,37 @@ func LoadSigner(path, domain, selector string) (*Signer, error) {
 	return &Signer{key: k, Domain: domain, Selector: selector}, nil
 }
 
+// PublicKeyTXT extracts the DKIM TXT public key value (v=DKIM1; k=rsa; p=...) for a PEM private key file.
+func PublicKeyTXT(path string) (string, error) {
+	if path == "" {
+		return "", fmt.Errorf("DKIM 未配置")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return "", fmt.Errorf("invalid PEM private key")
+	}
+	var key *rsa.PrivateKey
+	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		key = k
+	} else {
+		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return "", err
+		}
+		var ok bool
+		key, ok = parsed.(*rsa.PrivateKey)
+		if !ok {
+			return "", fmt.Errorf("private key is not RSA")
+		}
+	}
+	der := x509.MarshalPKCS1PublicKey(&key.PublicKey)
+	return "v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(der), nil
+}
+
 // Sign returns raw RFC 5322 bytes with a DKIM-Signature header prepended.
 // Canonicalization is relaxed for both header and body per RFC 6376 §3.4.
 func (s *Signer) Sign(raw []byte, fromDomain string) ([]byte, error) {

@@ -14,6 +14,8 @@ type MessageMeta struct {
 	OwnerEmail   string
 	Folder       string
 	RelPath      string
+	Sender       string
+	Subject      string
 	Flags        []string
 	SizeBytes    int64
 	InternalDate time.Time
@@ -48,7 +50,7 @@ func (d *DB) InsertMessageAt(ctx context.Context, owner, folder, relpath string,
 	}
 	var uid int64
 	err := d.Pool.QueryRow(ctx, `INSERT INTO messages (owner_email, folder, relpath, flags, size_bytes)
-		VALUES ($1,$2,$3,$4,$5) ON CONFLICT (owner_email, relpath) DO UPDATE SET flags=EXCLUDED.flags
+		VALUES ($1,$2,$3,$4,$5) ON CONFLICT (owner_email, relpath) DO UPDATE SET size_bytes=EXCLUDED.size_bytes
 		RETURNING id`, owner, folder, relpath, flags, size).Scan(&uid)
 	return uint32(uid), err
 }

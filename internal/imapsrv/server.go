@@ -155,6 +155,17 @@ func (se *session) Delete(mailbox string) error {
 	if normalizeFolder(mailbox) == "INBOX" {
 		return fmt.Errorf("cannot delete INBOX")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	name := normalizeFolder(mailbox)
+	rels, err := se.s.db.DeleteFolderMailbox(ctx, se.email, name)
+	if err != nil {
+		return err
+	}
+	for _, rel := range rels {
+		_ = se.s.mail.Remove(se.email, rel)
+	}
+	_ = se.s.mail.RemoveFolder(se.email, name)
 	return nil
 }
 
@@ -231,6 +242,14 @@ func (se *session) Status(mailbox string, options *imap.StatusOptions) (*imap.St
 }
 
 func u32ptr(v uint32) *uint32 { return &v }
+
+func (s *Server) persistFlags(ctx context.Context, email string, m store.MessageMeta, flags []string) error {
+	rel := m.RelPath
+	if newRel, err := s.mail.SyncFlags(email, m.RelPath, flags, true); err == nil && newRel != "" {
+		rel = newRel
+	}
+	return s.db.UpdateMessageRelAndFlags(ctx, email, m.ID, rel, flags)
+}
 
 func (se *session) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -424,7 +443,7 @@ func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWri
 	}
 	if markSeen && !containsFlag(flags, imap.FlagSeen) {
 		flags = append(flags, string(imap.FlagSeen))
-		_ = se.s.db.UpdateFlags(ctx, se.email, m.RelPath, m.Flags, flags)
+		se.s.persistFlags(ctx, se.email, m, flags)
 	}
 	if o.Flags {
 		imf := make([]imap.Flag, len(flags))
@@ -495,7 +514,7 @@ func (se *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *i
 			continue
 		}
 		next := applyStoreFlags(m.Flags, flags)
-		if err := se.s.db.UpdateFlags(ctx, se.email, m.RelPath, m.Flags, next); err != nil {
+		if err := se.s.persistFlags(ctx, se.email, m, next); err != nil {
 			return err
 		}
 		changedSeqs = append(changedSeqs, seq)

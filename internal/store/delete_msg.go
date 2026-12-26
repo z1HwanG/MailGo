@@ -35,22 +35,3 @@ func (d *DB) ListAllUserMessages(ctx context.Context, owner string) ([]MessageMe
 	return out, rows.Err()
 }
 
-// ListUsers returns all local accounts for the admin page.
-func (d *DB) ListUsers(ctx context.Context) ([]map[string]any, error) {
-	rows, err := d.Pool.Query(ctx, `SELECT email, is_admin, quota_bytes FROM users ORDER BY email`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []map[string]any{}
-	for rows.Next() {
-		var email string
-		var isAdmin bool
-		var quota int64
-		if err := rows.Scan(&email, &isAdmin, &quota); err != nil {
-			return nil, err
-		}
-		out = append(out, map[string]any{"email": email, "is_admin": isAdmin, "quota_bytes": quota})
-	}
-	return out, rows.Err()
-}

@@ -294,6 +294,14 @@ func (s *Service) Open(name string) (*os.File, error) {
 	return os.Open(filepath.Join(s.Dir, name))
 }
 
+// Remove deletes a completed backup archive by name.
+func (s *Service) Remove(name string) error {
+	if strings.Contains(name, "/") || strings.Contains(name, `\`) || strings.Contains(name, "..") || !strings.HasSuffix(name, ".zip") {
+		return fmt.Errorf("invalid backup name")
+	}
+	return os.Remove(filepath.Join(s.Dir, name))
+}
+
 // CoreRows extracts database/core.json and maildir files from a verified archive for restore.
 func (s *Service) CoreRows(name string) (map[string][]map[string]any, map[string][]byte, error) {
 	f, err := s.Open(name)

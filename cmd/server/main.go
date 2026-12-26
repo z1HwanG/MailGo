@@ -61,7 +61,6 @@ func main() {
 	}
 	smtpsrv.New(cfg, db, mail, tlsCfg, signer).Start()
 	imapsrv.New(cfg, db, mail, tlsCfg).Start()
-	go outbound.New(cfg, db).Run(ctx)
 
 	backups := &backup.Service{Dir: cfg.BackupDir, Maildir: cfg.MaildirRoot, Export: db}
 	if cfg.BackupInterval > 0 {
@@ -70,10 +69,13 @@ func main() {
 	}
 	spoolDir := cfg.DataDir + string(os.PathSeparator) + "spool"
 	inject := &smtpsrv.Injector{Mail: mail, DB: db, SpoolDir: spoolDir, DKIM: signer}
+	worker := outbound.New(cfg, db)
+	go worker.Run(ctx)
+	inject.Notify = worker.Notify
 	webHandler := webapi.New(cfg, db, mail, backups, inject).Handler()
 	if bootEmail := os.Getenv("BOOTSTRAP_ADMIN_EMAIL"); bootEmail != "" {
 		if bootPass := os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"); bootPass != "" {
-			if err := db.AddUser(ctx, bootEmail, bootPass, true); err != nil {
+			if err := db.EnsureBootstrapAdmin(ctx, bootEmail, bootPass); err != nil {
 				log.Printf("bootstrap admin: %v", err)
 			} else {
 				log.Printf("bootstrap admin ensured for %s", bootEmail)

@@ -3,106 +3,302 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>MailGO 邮件</title>
+  <meta name="color-scheme" content="light dark">
+  <title>MailGO · 邮件工作台</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <div id="loginView" class="login-wrap">
-    <div class="login-card">
-      <h1>MailGO</h1>
-      <p class="muted">登录你的邮箱</p>
-      <label>邮箱地址<input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="username"></label>
-      <label>密码<input id="loginPass" type="password" placeholder="••••••••" autocomplete="current-password"></label>
-      <button id="loginBtn" class="primary full">登录</button>
-      <div id="loginErr" class="error"></div>
+  <div id="loginView" class="login-page">
+    <div class="login-aurora"></div>
+    <div class="login-shell">
+      <section class="login-hero">
+        <div class="brand-mark large"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg></div>
+        <h1>MailGO</h1>
+        <p class="hero-subtitle">简洁、安全、自主可控的自托管邮件系统</p>
+        <ul class="hero-features">
+          <li><span class="feat-icon">✦</span><div><strong>安全沙箱阅读</strong><span>自动隔离脚本与跟踪像素，保护隐私</span></div></li>
+          <li><span class="feat-icon">✓</span><div><strong>SPF / DKIM / DMARC</strong><span>内置发件签名与收件来源验证</span></div></li>
+          <li><span class="feat-icon">↗</span><div><strong>IMAP / SMTP 全协议</strong><span>兼容主流桌面与移动端邮件客户端</span></div></li>
+        </ul>
+      </section>
+      <section class="login-card">
+        <h2>欢迎回来</h2>
+        <p class="muted">登录你的 MailGO 邮箱账户</p>
+        <form id="loginForm" autocomplete="on">
+          <label class="field">邮箱地址
+            <div class="input-wrap">
+              <input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="username" required>
+            </div>
+          </label>
+          <label class="field">密码
+            <div class="input-wrap">
+              <input id="loginPass" type="password" placeholder="请输入密码" autocomplete="current-password" required>
+              <button type="button" id="toggleLoginPass" class="input-suffix" title="显示密码">👁</button>
+            </div>
+          </label>
+          <button id="loginBtn" type="submit" class="btn primary full lg">登录邮箱</button>
+          <div id="loginErr" class="error-msg" role="alert"></div>
+        </form>
+        <div class="login-foot muted small">会话有效期 7 天 · 受 HttpOnly Cookie 保护</div>
+      </section>
     </div>
   </div>
+
   <div id="appView" class="app hidden">
-    <aside class="sidebar">
-      <div class="brand">MailGO</div>
-      <button id="composeBtn" class="primary full">写邮件</button>
-      <div class="section-title">文件夹</div>
-      <nav id="folderNav"></nav>
-      <div id="adminNavWrap" class="hidden">
-        <div class="section-title">管理</div>
-        <button id="adminTabBtn" class="nav-btn">管理后台</button>
+    <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg></div>
+        <span>MailGO</span>
+        <button id="closeMobileSidebar" class="icon-btn mobile-only" title="关闭侧栏">✕</button>
       </div>
-      <div class="user-box">
-        <div id="currentUser" class="muted small"></div>
-        <button id="logoutBtn" class="ghost small-btn">退出登录</button>
-      </div>
-    </aside>
-    <main id="mailView" class="main">
-      <div class="list-pane">
-        <div class="pane-head">
-          <strong id="folderTitle">收件箱</strong>
-          <button id="refreshBtn" class="ghost small-btn">刷新</button>
+      <button id="composeBtn" class="compose-btn"><span class="compose-plus">＋</span> 写邮件</button>
+
+      <div class="nav-scroll">
+        <div class="nav-section-head">
+          <span>邮箱文件夹</span>
+          <button id="newFolderBtn" class="icon-btn tiny" title="新建文件夹">＋</button>
         </div>
-        <div id="msgList" class="msg-list"></div>
+        <nav id="folderNav" class="folder-nav"></nav>
+
+        <div class="nav-section-head"><span>视图</span></div>
+        <nav class="folder-nav">
+          <button class="nav-item" data-quickview="unread"><span class="nav-ico" data-icon="mail-open"></span><span class="nav-label">未读邮件</span></button>
+          <button class="nav-item" data-quickview="starred"><span class="nav-ico" data-icon="star"></span><span class="nav-label">星标邮件</span></button>
+        </nav>
+
+        <div id="adminNavWrap" class="hidden">
+          <div class="nav-section-head"><span>服务器管理</span></div>
+          <nav class="folder-nav">
+            <button id="adminTabBtn" class="nav-item"><span class="nav-ico" data-icon="shield"></span><span class="nav-label">管理后台</span></button>
+          </nav>
+        </div>
       </div>
-      <div class="read-pane">
-        <div id="emptyRead" class="empty">选择一封邮件开始阅读</div>
-        <div id="msgDetail" class="detail hidden">
-          <div class="detail-head">
-            <h2 id="dSubject"></h2>
-            <div class="muted small" id="dFrom"></div>
-            <div class="muted small auth-line" id="dAuth"></div>
-            <div class="detail-actions">
-              <button id="deleteMsgBtn" class="danger small-btn">删除</button>
+
+      <div class="sidebar-bottom">
+        <div class="storage-card">
+          <div class="storage-head"><span>邮箱空间</span><span id="storageText">0 MB</span></div>
+          <div class="storage-bar"><div id="storageBarFill" class="storage-bar-fill"></div></div>
+        </div>
+        <div class="user-card">
+          <div id="userAvatar" class="avatar">M</div>
+          <div class="user-meta">
+            <div id="currentUser" class="user-email" title="">...</div>
+            <div class="user-actions">
+              <button id="changePassBtn" class="link-btn">修改密码</button>
+              <button id="logoutBtn" class="link-btn">退出</button>
             </div>
           </div>
-          <div id="viewSwitch" class="view-switch hidden">
-            <button id="htmlViewBtn" class="small-btn">HTML</button>
-            <button id="plainViewBtn" class="small-btn">纯文本</button>
-          </div>
-          <iframe id="dHtml" class="body-html hidden" sandbox="" referrerpolicy="no-referrer" title="邮件正文"></iframe>
-          <pre id="dBody" class="body-text"></pre>
-          <div id="dAttachments" class="attachments"></div>
+          <button id="themeToggleBtn" class="icon-btn" title="切换深浅色主题">🌙</button>
         </div>
       </div>
+    </aside>
+
+    <main id="mailView" class="mail-workspace">
+      <section id="listPane" class="list-pane">
+        <div class="list-header">
+          <div class="list-title-row">
+            <button id="openSidebarBtn" class="icon-btn mobile-only" title="菜单">☰</button>
+            <h2 id="folderTitle">收件箱</h2>
+            <span id="folderCountBadge" class="count-badge">0</span>
+            <div class="spacer"></div>
+            <button id="refreshBtn" class="icon-btn" title="刷新 (R)"><span data-icon="refresh"></span></button>
+          </div>
+          <div class="search-box">
+            <span class="search-ico" data-icon="search"></span>
+            <input id="searchInput" type="search" placeholder="搜索主题、发件人…  (按 / 聚焦)">
+            <button id="clearSearchBtn" class="icon-btn tiny hidden" title="清除">✕</button>
+          </div>
+          <div class="filter-row">
+            <button class="filter-chip active" data-filter="all">全部</button>
+            <button class="filter-chip" data-filter="unread">未读</button>
+            <button class="filter-chip" data-filter="starred">星标</button>
+          </div>
+        </div>
+
+        <div id="batchBar" class="batch-bar hidden">
+          <label class="check-label"><input type="checkbox" id="batchCheckAll"> <span id="selectedCount">0</span></label>
+          <div class="batch-actions">
+            <button class="icon-btn" data-batch="read" title="标为已读"><span data-icon="mail-open"></span></button>
+            <button class="icon-btn" data-batch="unread" title="标为未读"><span data-icon="mail"></span></button>
+            <button class="icon-btn" data-batch="star" title="加星标"><span data-icon="star"></span></button>
+            <button id="batchMoveBtn" class="icon-btn" title="移动到文件夹"><span data-icon="folder-input"></span></button>
+            <button class="icon-btn danger-text" data-batch="delete" title="删除"><span data-icon="trash"></span></button>
+          </div>
+          <button id="clearSelectionBtn" class="link-btn small">取消</button>
+        </div>
+
+        <div class="select-toolbar">
+          <label class="check-label"><input type="checkbox" id="selectAllCheck" title="全选本页"></label>
+          <span class="muted small" id="listRangeText">0 封邮件</span>
+          <div class="spacer"></div>
+          <button id="prevPageBtn" class="icon-btn tiny" title="上一页" disabled>‹</button>
+          <span id="pageIndicator" class="muted small">1</span>
+          <button id="nextPageBtn" class="icon-btn tiny" title="下一页" disabled>›</button>
+        </div>
+
+        <div id="msgList" class="msg-list"></div>
+      </section>
+
+      <section id="readPane" class="read-pane">
+        <div id="emptyRead" class="empty-state">
+          <div class="empty-art"><span data-icon="inbox"></span></div>
+          <h3>选择一封邮件开始阅读</h3>
+          <p class="muted">使用快捷键更高效：</p>
+          <div class="shortcut-hints">
+            <span><kbd>C</kbd> 写邮件</span>
+            <span><kbd>/</kbd> 搜索</span>
+            <span><kbd>R</kbd> 刷新</span>
+            <span><kbd>J</kbd>/<kbd>K</kbd> 上下封</span>
+            <span><kbd>Esc</kbd> 返回列表</span>
+          </div>
+        </div>
+
+        <article id="msgDetail" class="detail hidden">
+          <div class="detail-toolbar">
+            <button id="backToListBtn" class="btn ghost sm mobile-back">← 返回</button>
+            <button id="replyBtn" class="btn subtle sm"><span data-icon="reply"></span> 回复</button>
+            <button id="replyAllBtn" class="btn ghost sm">回复全部</button>
+            <button id="forwardBtn" class="btn ghost sm"><span data-icon="forward"></span> 转发</button>
+            <div class="spacer"></div>
+            <button id="starMsgBtn" class="icon-btn" title="加星标 / 取消星标">☆</button>
+            <button id="markUnreadBtn" class="icon-btn" title="标为未读"><span data-icon="mail"></span></button>
+            <button id="moveMsgBtn" class="icon-btn" title="移动到"><span data-icon="folder-input"></span></button>
+            <button id="deleteMsgBtn" class="icon-btn danger-text" title="删除"><span data-icon="trash"></span></button>
+          </div>
+
+          <div class="detail-scroll">
+            <div class="detail-header-card">
+              <h1 id="dSubject" class="detail-subject"></h1>
+              <div class="sender-row">
+                <div id="dAvatar" class="avatar lg">?</div>
+                <div class="sender-info">
+                  <div class="sender-line"><strong id="dFromName"></strong> <span id="dFromAddr" class="muted"></span></div>
+                  <div id="dRecipients" class="recipient-line muted small"></div>
+                </div>
+                <div class="detail-date muted small" id="dDate"></div>
+              </div>
+              <div id="dAuthBadges" class="auth-badges"></div>
+            </div>
+
+            <div class="body-card">
+              <div class="view-bar">
+                <div class="seg-group" id="viewSwitch">
+                  <button id="htmlViewBtn" class="seg-btn">HTML 视图</button>
+                  <button id="plainViewBtn" class="seg-btn">纯文本</button>
+                </div>
+                <button id="loadRemoteImagesBtn" class="link-btn small hidden">加载远程图片（可能有隐私跟踪）</button>
+                <span id="bodyViewModeHint" class="muted small"></span>
+              </div>
+              <iframe id="dHtml" class="body-html hidden" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件 HTML 正文"></iframe>
+              <pre id="dBody" class="body-text"></pre>
+            </div>
+
+            <div id="dAttachmentsWrap" class="attachments-wrap hidden">
+              <div class="attachments-title muted small" id="dAttachmentsTitle">附件</div>
+              <div id="dAttachments" class="attachments-grid"></div>
+            </div>
+          </div>
+
+          <div class="quick-reply-bar">
+            <input id="quickReplyInput" placeholder="点击此处快速回复…（Enter 直接发送）" autocomplete="off">
+            <button id="quickReplySendBtn" class="btn primary sm">发送</button>
+          </div>
+        </article>
+      </section>
     </main>
-    <main id="adminView" class="main admin hidden">
-      <section class="card">
-        <h3>创建用户</h3>
-        <div class="row">
-          <input id="newUserEmail" placeholder="user@domain.com">
-          <input id="newUserPass" type="password" placeholder="密码">
-          <label class="inline"><input type="checkbox" id="newUserAdmin"> 管理员</label>
-          <button id="createUserBtn" class="primary">创建</button>
+
+    <main id="adminView" class="admin-view hidden">
+      <header class="admin-topbar">
+        <div>
+          <h2>管理后台</h2>
+          <p class="muted small">账户、域名解析、投递队列与数据备份</p>
         </div>
-        <h3>现有用户</h3>
-        <div id="userList" class="table-list"></div>
-        <h3>添加域名</h3>
-        <div class="row">
-          <input id="newDomain" placeholder="example.com">
-          <button id="createDomainBtn" class="primary">添加</button>
-        </div>
-      </section>
-      <section class="card">
-        <div class="row space-between">
-          <h3>备份与恢复</h3>
-          <button id="createBackupBtn" class="primary">立即备份</button>
-        </div>
-        <p class="muted small">备份包包含全部 Maildir 邮件文件及账号配置，可直接下载保存到本地。</p>
-        <div id="backupList" class="table-list"></div>
-      </section>
+        <button id="adminRefreshBtn" class="btn subtle sm"><span data-icon="refresh"></span> 刷新当前页</button>
+      </header>
+      <nav class="admin-tabs">
+        <button class="admin-tab active" data-atab="overview">概览</button>
+        <button class="admin-tab" data-atab="users">用户管理</button>
+        <button class="admin-tab" data-atab="domains">域名与 DNS</button>
+        <button class="admin-tab" data-atab="queue">投递队列</button>
+        <button class="admin-tab" data-atab="backups">备份与恢复</button>
+      </nav>
+      <div id="adminContent" class="admin-content"></div>
     </main>
   </div>
+
   <div id="composeModal" class="modal hidden">
-    <div class="modal-card">
-      <div class="row space-between">
-        <h3>写邮件</h3>
-        <button id="closeCompose" class="ghost">×</button>
+    <div class="modal-card compose-card" id="composeCard">
+      <div class="compose-header">
+        <h3 id="composeTitle">写邮件</h3>
+        <div class="compose-head-actions">
+          <span id="draftStatus" class="muted small"></span>
+          <button id="closeCompose" class="icon-btn" title="保存草稿并关闭 (Esc)">✕</button>
+        </div>
       </div>
-      <label>收件人（多个用逗号分隔）<input id="toInput" placeholder="friend@example.com"></label>
-      <label>主题<input id="subjectInput"></label>
-      <label>正文<textarea id="bodyInput" rows="10"></textarea></label>
-      <label>附件<input id="attachInput" type="file" multiple></label>
-      <div id="attachList" class="attach-list muted small"></div>
-      <button id="sendBtn" class="primary full">发送</button>
-      <div id="sendMsg" class="muted small"></div>
+      <div class="compose-body">
+        <div class="recipient-field">
+          <label>收件人</label>
+          <input id="toInput" placeholder="多个地址用逗号分隔" autocomplete="off">
+          <div class="cc-toggles">
+            <button id="toggleCcBtn" type="button" class="link-btn small">抄送</button>
+            <button id="toggleBccBtn" type="button" class="link-btn small">密送</button>
+          </div>
+        </div>
+        <div id="ccRow" class="recipient-field hidden">
+          <label>抄送</label>
+          <input id="ccInput" placeholder="抄送地址" autocomplete="off">
+        </div>
+        <div id="bccRow" class="recipient-field hidden">
+          <label>密送</label>
+          <input id="bccInput" placeholder="密送地址（不会在邮件头中暴露）" autocomplete="off">
+        </div>
+        <div class="subject-field">
+          <input id="subjectInput" placeholder="邮件主题" autocomplete="off">
+        </div>
+        <div class="editor-toolbar">
+          <button type="button" class="tool-btn" data-cmd="bold" title="加粗"><b>B</b></button>
+          <button type="button" class="tool-btn" data-cmd="italic" title="斜体"><i>I</i></button>
+          <button type="button" class="tool-btn" data-cmd="underline" title="下划线"><u>U</u></button>
+          <span class="tool-sep"></span>
+          <button type="button" class="tool-btn" data-cmd="insertUnorderedList" title="无序列表">• 列表</button>
+          <button type="button" class="tool-btn" data-cmd="insertOrderedList" title="有序列表">1. 列表</button>
+          <button type="button" class="tool-btn" data-cmd="formatBlock" data-val="blockquote" title="引用">引用</button>
+          <button type="button" class="tool-btn" id="insertLinkBtn" title="插入链接">链接</button>
+          <button type="button" class="tool-btn" data-cmd="removeFormat" title="清除格式">清除格式</button>
+          <div class="spacer"></div>
+          <button type="button" id="togglePlainCompose" class="link-btn small">纯文本</button>
+        </div>
+        <div id="bodyRichInput" class="body-rich-input" contenteditable="true" data-placeholder="正文内容…"></div>
+        <textarea id="bodyInput" class="body-plain-input hidden" rows="10" placeholder="纯文本正文…"></textarea>
+
+        <div id="composeDropzone" class="dropzone hidden">松开鼠标将文件添加为附件（总大小不超过 16MB）</div>
+        <div id="attachList" class="compose-attach-list"></div>
+      </div>
+      <div class="compose-footer">
+        <label class="btn ghost sm file-btn">📎 添加附件<input id="attachInput" type="file" multiple hidden></label>
+        <button id="saveDraftBtn" type="button" class="btn ghost sm">存草稿</button>
+        <span class="muted small" id="sendMsg"></span>
+        <div class="spacer"></div>
+        <button id="discardDraftBtn" type="button" class="btn ghost sm danger-text">丢弃</button>
+        <button id="sendBtn" type="button" class="btn primary">发送</button>
+      </div>
     </div>
   </div>
+
+  <div id="dialogModal" class="modal hidden">
+    <div class="modal-card dialog-card">
+      <h3 id="dialogTitle">提示</h3>
+      <p id="dialogText" class="dialog-text"></p>
+      <div id="dialogFields" class="dialog-fields"></div>
+      <div class="dialog-actions">
+        <button id="dialogCancelBtn" class="btn ghost">取消</button>
+        <button id="dialogOkBtn" class="btn primary">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
   <script src="/app.js"></script>
 </body>
 </html>

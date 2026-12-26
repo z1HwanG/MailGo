@@ -102,6 +102,15 @@ func (s *Store) Open(email, relpath string) (io.ReadCloser, error) {
 
 // EnsureFlagsSync mirrors \Seen (\S) etc. onto the Maildir filename suffix (:2,S).
 func (s *Store) SetSeen(email, relpath string, seen bool) (string, error) {
+	flags := []string{}
+	if seen {
+		flags = append(flags, `\Seen`)
+	}
+	return s.SyncFlags(email, relpath, flags, true)
+}
+
+// SyncFlags updates the Maildir info suffix to reflect \Seen and \Flagged while preserving relpath folder.
+func (s *Store) SyncFlags(email, relpath string, flags []string, syncSeen bool) (string, error) {
 	clean := filepath.Clean(filepath.FromSlash(relpath))
 	if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
 		return "", fmt.Errorf("invalid relative path")
@@ -113,18 +122,83 @@ func (s *Store) SetSeen(email, relpath string, seen bool) (string, error) {
 	if runtime.GOOS == "windows" {
 		sep = ";"
 	}
-	stem := strings.SplitN(name, sep+"2,", 2)[0]
-	flags := ""
-	if seen {
-		flags = sep + "2,S"
+	parts := strings.SplitN(name, sep+"2,", 2)
+	stem := parts[0]
+	existing := ""
+	if len(parts) == 2 {
+		existing = parts[1]
 	}
-	newName := stem + flags
+	wantSeen := false
+	for _, f := range flags {
+		switch strings.ToLower(f) {
+		case `\seen`:
+			wantSeen = true
+		case `\flagged`:
+			if !strings.Contains(existing, "F") {
+				existing += "F"
+			}
+		}
+	}
+	if !hasFlagStr(flags, `\Flagged`) {
+		existing = strings.ReplaceAll(existing, "F", "")
+	}
+	if syncSeen {
+		existing = strings.ReplaceAll(existing, "S", "")
+		if wantSeen {
+			existing += "S"
+		}
+	}
+	var suffix string
+	if existing != "" {
+		chars := []rune(existing)
+		sortRunes(chars)
+		suffix = sep + "2," + string(chars)
+	}
+	newName := stem + suffix
 	if newName == name {
-		return relpath, nil
+		return filepath.ToSlash(relpath), nil
 	}
 	if err := os.Rename(full, filepath.Join(dir, newName)); err != nil {
 		return "", err
 	}
 	newRel, err := filepath.Rel(s.UserDir(email), filepath.Join(dir, newName))
 	return filepath.ToSlash(newRel), err
+}
+
+func hasFlagStr(flags []string, target string) bool {
+	for _, f := range flags {
+		if strings.EqualFold(f, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func sortRunes(r []rune) {
+	for i := 1; i < len(r); i++ {
+		for j := i; j > 0 && r[j] < r[j-1]; j-- {
+			r[j], r[j-1] = r[j-1], r[j]
+		}
+	}
+}
+
+// FlagsFromRelPath extracts Maildir info flags (S -> \Seen, F -> \Flagged) from a filename.
+func FlagsFromRelPath(relpath string) []string {
+	name := filepath.Base(relpath)
+	idx := strings.LastIndex(name, ":2,")
+	if idx < 0 {
+		idx = strings.LastIndex(name, ";2,")
+	}
+	if idx < 0 {
+		return []string{}
+	}
+	info := name[idx+3:]
+	out := []string{}
+	if strings.Contains(info, "S") {
+		out = append(out, `\Seen`)
+	}
+	if strings.Contains(info, "F") {
+		out = append(out, `\Flagged`)
+	}
+	return out
 }

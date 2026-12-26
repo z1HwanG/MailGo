@@ -4,10 +4,12 @@ package outbound
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log"
 	"net"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/emersion/go-sasl"
@@ -20,21 +22,36 @@ import (
 type Worker struct {
 	cfg config.Config
 	db  *store.DB
+	wake chan struct{}
 }
 
 // New creates a single-worker outbound loop (gentle on a 2-core host and remote MXs).
 func New(cfg config.Config, db *store.DB) *Worker {
-	return &Worker{cfg: cfg, db: db}
+	return &Worker{cfg: cfg, db: db, wake: make(chan struct{}, 1)}
+}
+
+// Notify wakes the worker so newly queued mail is attempted promptly.
+func (w *Worker) Notify() {
+	if w.wake == nil {
+		return
+	}
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
 }
 
 // Run blocks until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context) {
+	w.tick(ctx)
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-w.wake:
+			w.tick(ctx)
 		case <-ticker.C:
 			w.tick(ctx)
 		}
@@ -65,51 +82,83 @@ func (w *Worker) tick(ctx context.Context) {
 }
 
 func (w *Worker) deliver(ctx context.Context, it store.QueueItem) error {
-	f, err := os.Open(it.SpoolPath)
+	if w.cfg.RelayHost != "" {
+		return w.deliverBatch(ctx, it, it.Recipients, w.cfg.RelayHost, w.cfg.RelayPort, true)
+	}
+	// Group recipients by domain so each domain's MX records are resolved once.
+	byDomain := map[string][]string{}
+	for _, rcpt := range it.Recipients {
+		d := domainOf(rcpt)
+		byDomain[d] = append(byDomain[d], rcpt)
+	}
+	var errs []error
+	for domain, rcpts := range byDomain {
+		mxRecords, err := net.DefaultResolver.LookupMX(ctx, domain)
+		if err != nil || len(mxRecords) == 0 {
+			if err == nil {
+				err = errors.New("no MX records found for " + domain)
+			}
+			errs = append(errs, err)
+			continue
+		}
+		sort.SliceStable(mxRecords, func(i, j int) bool { return mxRecords[i].Pref < mxRecords[j].Pref })
+		var domainErrs []error
+		delivered := false
+		for _, mx := range mxRecords {
+			host := mx.Host
+			err = w.deliverBatch(ctx, it, rcpts, host, 25, false)
+			if err == nil {
+				delivered = true
+				break
+			}
+			domainErrs = append(domainErrs, err)
+		}
+		if !delivered && len(domainErrs) > 0 {
+			errs = append(errs, domainErrs[len(domainErrs)-1])
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (w *Worker) deliverBatch(ctx context.Context, it store.QueueItem, recipients []string, host string, port int, relay bool) error {
+	dialer := &net.Dialer{Timeout: 20 * time.Second}
+	addr := net.JoinHostPort(host, itoa(port))
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	host := w.cfg.RelayHost
-	port := w.cfg.RelayPort
-	if host == "" {
-		domain := domainOf(it.Recipients[0])
-		mxRecords, err := net.LookupMX(domain)
-		if err != nil || len(mxRecords) == 0 {
-			return err
-		}
-		host = mxRecords[0].Host
-		port = 25
-	}
-	addr := net.JoinHostPort(host, itoa(port))
 	var c *smtpclient.Client
-	if w.cfg.RelayHost != "" {
-		c, err = smtpclient.DialStartTLS(addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	if relay {
+		c, err = smtpclient.NewClientStartTLS(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
 	} else {
-		c, err = smtpclient.Dial(addr)
+		c = smtpclient.NewClient(conn)
 	}
 	if err != nil {
+		_ = conn.Close()
 		return err
 	}
 	defer c.Close()
 	if err := c.Hello(w.cfg.Hostname); err != nil {
 		return err
 	}
-	if w.cfg.RelayHost != "" {
-		if w.cfg.RelayUsername != "" {
-			if err := c.Auth(sasl.NewPlainClient("", w.cfg.RelayUsername, w.cfg.RelayPassword)); err != nil {
-				return err
-			}
+	if relay && w.cfg.RelayUsername != "" {
+		if err := c.Auth(sasl.NewPlainClient("", w.cfg.RelayUsername, w.cfg.RelayPassword)); err != nil {
+			return err
 		}
 	}
 	if err := c.Mail(it.Sender, nil); err != nil {
 		return err
 	}
-	for _, rcpt := range it.Recipients {
+	for _, rcpt := range recipients {
 		if err := c.Rcpt(rcpt, nil); err != nil {
 			return err
 		}
 	}
+	f, err := os.Open(it.SpoolPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
 	wc, err := c.Data()
 	if err != nil {
 		return err

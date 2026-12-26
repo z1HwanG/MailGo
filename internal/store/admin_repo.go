@@ -1,0 +1,263 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+)
+
+// EnsureBootstrapAdmin creates the bootstrap admin or ensures an existing account is admin without resetting its password.
+func (d *DB) EnsureBootstrapAdmin(ctx context.Context, email, password string) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" || password == "" {
+		return errors.New("bootstrap email and password are required")
+	}
+	_, err := d.Pool.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin) VALUES ($1,$2,true)
+		ON CONFLICT (email) DO UPDATE SET is_admin=true`, email, HashPassword(password))
+	if err != nil {
+		return err
+	}
+	_, err = d.EnsureMailbox(ctx, email, "INBOX")
+	return err
+}
+
+// DomainInfo summarizes a domain and how many accounts belong to it.
+type DomainInfo struct {
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	UserCount int       `json:"user_count"`
+}
+
+// ListDomains returns configured local domains with account counts.
+func (d *DB) ListDomains(ctx context.Context) ([]DomainInfo, error) {
+	rows, err := d.Pool.Query(ctx, `SELECT d.name, d.created_at,
+		(SELECT COUNT(*) FROM users u WHERE lower(split_part(u.email, '@', 2)) = lower(d.name))
+		FROM domains d ORDER BY d.name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DomainInfo{}
+	for rows.Next() {
+		var di DomainInfo
+		if err := rows.Scan(&di.Name, &di.CreatedAt, &di.UserCount); err != nil {
+			return nil, err
+		}
+		out = append(out, di)
+	}
+	return out, rows.Err()
+}
+
+// DeleteDomain removes a domain when no user accounts still belong to it.
+func (d *DB) DeleteDomain(ctx context.Context, name string) error {
+	name = strings.ToLower(strings.TrimSpace(name))
+	var count int
+	if err := d.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE lower(split_part(email, '@', 2))=$1`, name).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return errors.New("该域名下仍有邮箱用户，无法删除")
+	}
+	_, err := d.Pool.Exec(ctx, `DELETE FROM domains WHERE name=$1`, name)
+	return err
+}
+
+// DeleteUser removes an account and its message/mailbox metadata.
+func (d *DB) DeleteUser(ctx context.Context, email string) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `DELETE FROM users WHERE email=$1`, email)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("用户不存在")
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM messages WHERE owner_email=$1`, email); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM mailboxes WHERE owner_email=$1`, email); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// SetUserAdmin updates admin privileges for a user.
+func (d *DB) SetUserAdmin(ctx context.Context, email string, isAdmin bool) error {
+	tag, err := d.Pool.Exec(ctx, `UPDATE users SET is_admin=$2 WHERE email=$1`, strings.ToLower(strings.TrimSpace(email)), isAdmin)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("用户不存在")
+	}
+	return nil
+}
+
+// UpdateUserQuota updates the mailbox quota in bytes.
+func (d *DB) UpdateUserQuota(ctx context.Context, email string, quotaBytes int64) error {
+	if quotaBytes <= 0 {
+		return errors.New("配额必须大于 0")
+	}
+	tag, err := d.Pool.Exec(ctx, `UPDATE users SET quota_bytes=$2 WHERE email=$1`, strings.ToLower(strings.TrimSpace(email)), quotaBytes)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("用户不存在")
+	}
+	return nil
+}
+
+// CountAdmins returns the number of administrator accounts.
+func (d *DB) CountAdmins(ctx context.Context) (int, error) {
+	var n int
+	err := d.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE is_admin=true`).Scan(&n)
+	return n, err
+}
+
+// ListUsers returns all local accounts with storage and message counts for the admin page.
+func (d *DB) ListUsers(ctx context.Context) ([]map[string]any, error) {
+	rows, err := d.Pool.Query(ctx, `SELECT u.email, u.is_admin, u.quota_bytes, u.created_at,
+		COALESCE(m.used_bytes, 0), COALESCE(m.msg_count, 0)
+		FROM users u LEFT JOIN (
+			SELECT owner_email, SUM(size_bytes) AS used_bytes, COUNT(*) AS msg_count FROM messages GROUP BY owner_email
+		) m ON m.owner_email = u.email ORDER BY u.email`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var email string
+		var isAdmin bool
+		var quota, used int64
+		var count int
+		var createdAt time.Time
+		if err := rows.Scan(&email, &isAdmin, &quota, &createdAt, &used, &count); err != nil {
+			return nil, err
+		}
+		out = append(out, map[string]any{
+			"email": email, "is_admin": isAdmin, "quota_bytes": quota,
+			"used_bytes": used, "message_count": count, "created_at": createdAt,
+		})
+	}
+	return out, rows.Err()
+}
+
+// AddDomain registers a local mail domain idempotently.
+func (d *DB) AddDomain(ctx context.Context, name string) error {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return errors.New("域名不能为空")
+	}
+	_, err := d.Pool.Exec(ctx, `INSERT INTO domains (name) VALUES ($1) ON CONFLICT (name) DO NOTHING`, name)
+	return err
+}
+
+// AdminResetPassword sets a new password for a user without requiring the old one.
+func (d *DB) AdminResetPassword(ctx context.Context, email, newPassword string) error {
+	if len(newPassword) < 8 {
+		return errors.New("新密码长度至少为 8 位")
+	}
+	tag, err := d.Pool.Exec(ctx, `UPDATE users SET password_hash=$2 WHERE email=$1`, strings.ToLower(strings.TrimSpace(email)), HashPassword(newPassword))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("用户不存在")
+	}
+	return nil
+}
+
+// QueueEntry describes an outbound delivery job for the admin queue view.
+type QueueEntry struct {
+	ID            int64     `json:"id"`
+	Sender        string    `json:"sender"`
+	Recipients    []string  `json:"recipients"`
+	Attempts      int       `json:"attempts"`
+	NextAttemptAt time.Time `json:"next_attempt_at"`
+	LastError     string    `json:"last_error"`
+	Done          bool      `json:"done"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// ListQueue returns outbound queue jobs and summary counters.
+func (d *DB) ListQueue(ctx context.Context, offset, limit int) ([]QueueEntry, map[string]int, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := d.Pool.Query(ctx, `SELECT id, sender, recipients, attempts, next_attempt_at, last_error, done, created_at
+		FROM outbound_queue ORDER BY done ASC, next_attempt_at ASC, id DESC LIMIT $1 OFFSET $2`, limit, offset)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	items := []QueueEntry{}
+	for rows.Next() {
+		var q QueueEntry
+		if err := rows.Scan(&q.ID, &q.Sender, &q.Recipients, &q.Attempts, &q.NextAttemptAt, &q.LastError, &q.Done, &q.CreatedAt); err != nil {
+			return nil, nil, err
+		}
+		items = append(items, q)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	var pending, failed, delivered int
+	err = d.Pool.QueryRow(ctx, `SELECT
+		COUNT(*) FILTER (WHERE NOT done),
+		COUNT(*) FILTER (WHERE done AND last_error <> ''),
+		COUNT(*) FILTER (WHERE done AND last_error = '')
+		FROM outbound_queue`).Scan(&pending, &failed, &delivered)
+	if err != nil {
+		return nil, nil, err
+	}
+	return items, map[string]int{"pending": pending, "failed": failed, "delivered": delivered}, nil
+}
+
+// RetryQueueItem re-queues a delivery job immediately.
+func (d *DB) RetryQueueItem(ctx context.Context, id int64) error {
+	tag, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET done=false, next_attempt_at=now(), attempts=0 WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("队列任务不存在")
+	}
+	return nil
+}
+
+// DeleteQueueItem removes a queue row and returns its spool path for cleanup.
+func (d *DB) DeleteQueueItem(ctx context.Context, id int64) (string, error) {
+	var spool string
+	err := d.Pool.QueryRow(ctx, `DELETE FROM outbound_queue WHERE id=$1 RETURNING spool_path`, id).Scan(&spool)
+	return spool, err
+}
+
+// ServerStats returns aggregate counters for the admin dashboard.
+func (d *DB) ServerStats(ctx context.Context) (map[string]any, error) {
+	var users, domains, messages int
+	var queuePending, queueFailed int
+	err := d.Pool.QueryRow(ctx, `SELECT
+		(SELECT COUNT(*) FROM users),
+		(SELECT COUNT(*) FROM domains),
+		(SELECT COUNT(*) FROM messages),
+		(SELECT COUNT(*) FROM outbound_queue WHERE NOT done),
+		(SELECT COUNT(*) FROM outbound_queue WHERE done AND last_error <> '')`).Scan(&users, &domains, &messages, &queuePending, &queueFailed)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"users": users, "domains": domains, "messages": messages,
+		"queue_pending": queuePending, "queue_failed": queueFailed,
+	}, nil
+}

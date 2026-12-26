@@ -5,6 +5,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 
@@ -77,11 +78,17 @@ func verifyPassword(encoded, pw string) bool {
 	return false
 }
 
-// AddUser inserts a local mailbox account.
+// AddUser inserts a local mailbox account, failing when the email already exists.
 func (d *DB) AddUser(ctx context.Context, email, password string, isAdmin bool) error {
-	_, err := d.Pool.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin) VALUES ($1,$2,$3)
+	tag, err := d.Pool.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin) VALUES ($1,$2,$3)
 		ON CONFLICT (email) DO NOTHING`, strings.ToLower(email), HashPassword(password), isAdmin)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("该邮箱用户已存在")
+	}
+	return nil
 }
 
 // CheckPassword verifies login credentials for an existing local user.
@@ -101,7 +108,15 @@ func (d *DB) IsLocalUser(ctx context.Context, email string) bool {
 // RecordMessage registers delivered metadata after the Maildir file is on disk.
 func (d *DB) RecordMessage(ctx context.Context, owner, relpath, from string, to []string, size int64) error {
 	_, err := d.Pool.Exec(ctx, `INSERT INTO messages (owner_email, relpath, sender, recipients, size_bytes)
-		VALUES ($1,$2,$3,$4,$5) ON CONFLICT (owner_email, relpath) DO NOTHING`, owner, relpath, from, to, size)
+		VALUES ($1,$2,$3,$4,$5) ON CONFLICT (owner_email, relpath) DO NOTHING`,
+		strings.ToLower(owner), relpath, from, to, size)
+	return err
+}
+
+// UpdateMessageHeaderIndex stores parsed subject/sender metadata for search.
+func (d *DB) UpdateMessageHeaderIndex(ctx context.Context, owner, relpath, sender, subject string) error {
+	_, err := d.Pool.Exec(ctx, `UPDATE messages SET sender=$3, subject=$4 WHERE owner_email=$1 AND relpath=$2`,
+		owner, relpath, sender, subject)
 	return err
 }
 

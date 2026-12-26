@@ -2,9 +2,7 @@ package smtpsrv
 
 import (
 	"context"
-	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/z1HwanG/MailGo/internal/dkim"
@@ -18,13 +16,25 @@ type Injector struct {
 	DB       *store.DB
 	SpoolDir string
 	DKIM     *dkim.Signer
+	Notify   func()
 }
 
 // SubmitFromWeb delivers local recipients directly, queues remote recipients, and saves a Sent copy.
 func (in *Injector) SubmitFromWeb(ctx context.Context, sender string, recipients []string, raw []byte) error {
+	return in.DeliverFromWeb(ctx, sender, recipients, "Sent", true, true, raw)
+}
+
+// DeliverFromWeb delivers local mail, queues remote recipients and optionally saves a sender copy.
+func (in *Injector) DeliverFromWeb(ctx context.Context, sender string, recipients []string, sentFolder string, seen bool, saveSent bool, raw []byte) error {
 	_ = os.MkdirAll(in.SpoolDir, 0o700)
 	var outbound []string
+	seenLocal := map[string]bool{}
 	for _, rcpt := range recipients {
+		rcpt = strings.ToLower(strings.TrimSpace(rcpt))
+		if rcpt == "" || seenLocal[rcpt] {
+			continue
+		}
+		seenLocal[rcpt] = true
 		if in.DB.IsLocalUser(ctx, rcpt) {
 			rel, size, err := in.Mail.Deliver(rcpt, "INBOX", strings.NewReader(string(raw)))
 			if err != nil {
@@ -37,10 +47,18 @@ func (in *Injector) SubmitFromWeb(ctx context.Context, sender string, recipients
 			outbound = append(outbound, rcpt)
 		}
 	}
-	// Always save to sender's Sent folder with \Seen.
-	rel, size, err := in.Mail.Deliver(sender, "Sent", strings.NewReader(string(raw)))
-	if err == nil {
-		_, _ = in.DB.InsertMessageAt(ctx, sender, "Sent", rel, []string{`\Seen`}, size)
+	if saveSent && sentFolder != "" {
+		rel, size, err := in.Mail.Deliver(sender, sentFolder, strings.NewReader(string(raw)))
+		if err != nil {
+			return err
+		}
+		var flags []string
+		if seen {
+			flags = append(flags, `\Seen`)
+		}
+		if _, err := in.DB.InsertMessageAt(ctx, sender, sentFolder, rel, flags, size); err != nil {
+			return err
+		}
 	}
 	if len(outbound) > 0 {
 		if in.DKIM != nil {
@@ -62,8 +80,9 @@ func (in *Injector) SubmitFromWeb(ctx context.Context, sender string, recipients
 			_ = os.Remove(f.Name())
 			return err
 		}
+		if in.Notify != nil {
+			in.Notify()
+		}
 	}
-	_ = fmt.Sprintf
-	_ = filepath.Base
 	return nil
 }

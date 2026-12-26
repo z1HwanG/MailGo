@@ -63,6 +63,16 @@ Done in milestone 5 (safe reading and repeatable deployment):
 - Every push to `main` runs tests and a Linux amd64 build in GitHub Actions, uploads the workflow artifact, and refreshes the public `latest` GitHub Release binary.
 - `deploy/update.sh` downloads the latest GitHub Release binary, checks its ELF header, atomically replaces the deployed binary, rebuilds the Compose service and waits for `/healthz`. It needs no GitHub token on the server.
 
+Done in milestone 6 (full Webmail workbench and modern UI):
+
+- Rich Webmail workflow: rich-text (`multipart/alternative` HTML + plain text) compose with formatting toolbar, Cc and Bcc (Bcc is stripped from delivered mail and kept only on the sender's Sent copy), Reply / Reply-all / Forward with quoted headers and `In-Reply-To`, and quick reply inline in the reader.
+- Drafts and lifecycle: save drafts manually or automatically every 45s, reopen drafts from `Drafts`, soft-delete into `Trash` first and permanently delete on second delete or from `Trash`.
+- Organization and search: star (`\Flagged`), read/unread toggles, move to folder, custom folder create/delete, batch actions, pagination, folder unread/total badges, unread/starred quick views, and keyword search over subject/sender with plain-text previews and attachment badges.
+- Consistency and safety: Maildir filename flags (`:2,S`, `F`) and database `relpath`/flags stay in sync across Web and IMAP; `AddUser` fails on duplicates instead of silently ignoring; `BOOTSTRAP_ADMIN_*` never resets an existing password; CSRF header protection on `/api/*` state-changing requests (with Bearer `ADMIN_TOKEN` bypass for non-browser clients).
+- Account and admin console: users can change their own password and see storage usage/quota. The admin console has five tabs — Overview (stats, TLS/DKIM/relay/backup status, client ports), Users (create, reset password, toggle admin, adjust quota, delete with self-protection), Domains & DNS (add/delete domains plus copyable MX/SPF/DKIM/DMARC records), Outbound Queue (pending/failed/delivered counters, retry, delete), and Backups (create, download, SHA-256 verify, restore, delete).
+- Outbound delivery: new queue entries wake the worker immediately via `Notify()`; remote delivery groups recipients by domain, sorts MX records by priority and fails over across MX hosts with dial timeouts.
+- Redesigned frontend: no build step, embedded `static/` assets, light/dark theme toggle, SVG icon set, Toast notifications and modal dialogs instead of `alert()`/`confirm()`, drag-and-drop attachments, remote-image privacy toggle for HTML mail, keyboard shortcuts (`C` compose, `/` search, `R` refresh, `J`/`K` next/prev, `Esc` back/close) and a responsive mobile layout.
+
 ## Server update
 
 Run the checked-out script from the deployment directory:
