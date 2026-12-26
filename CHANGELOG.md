@@ -5,7 +5,7 @@ GitHub Release 页面会由 Actions 根据自上一个 Tag 以来的 Squash 提�
 
 ## [Unreleased]
 
-## [0.6.1] - 2026-12-26
+## [0.0.1] - 2026-12-26
 
 ### 里程碑 5–6：安全阅读、Webmail 工作台与现代化前端
 

@@ -88,10 +88,10 @@ On the production host (`1panel`), from the deployment directory `/opt/1panel/ap
 ./update.sh
 
 # Deploy a specific immutable release tag
-./update.sh v0.7.0
+./update.sh v0.0.1
 
 # Roll back to a previously deployed version (or pre-tags snapshot)
-./update.sh v0.6.3
+./update.sh pre-tags
 
 # Show current active release and downloaded local versions
 ./update.sh status
