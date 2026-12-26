@@ -1,0 +1,56 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: stoke-2cpu
+    steps:
+      - name: Checkout repository
+        run: |
+          set -eu
+          git init .
+          git remote add origin "https://git.z1hwang.cn/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Setup Go toolchain
+        run: |
+          set -eu
+          GO_VERSION="1.26.0"
+          GO_DIR="$HOME/.cache/mailgo-toolchain/go${GO_VERSION}"
+          if [ ! -x "$GO_DIR/bin/go" ]; then
+            mkdir -p "$HOME/.cache/mailgo-toolchain"
+            tmp_tar="$(mktemp /tmp/go-toolchain-XXXX.tar.gz)"
+            curl -fL --retry 3 "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz" -o "$tmp_tar"
+            rm -rf "${GO_DIR}.tmp"
+            mkdir -p "${GO_DIR}.tmp"
+            tar -C "${GO_DIR}.tmp" --strip-components=1 -xzf "$tmp_tar"
+            rm -f "$tmp_tar"
+            rm -rf "$GO_DIR"
+            mv "${GO_DIR}.tmp" "$GO_DIR"
+          fi
+          echo "$GO_DIR/bin" >> "$GITHUB_PATH"
+          echo "GOPATH=$HOME/.cache/mailgo-gopath" >> "$GITHUB_ENV"
+          echo "GOCACHE=$HOME/.cache/mailgo-gocache" >> "$GITHUB_ENV"
+
+      - name: Test and vet
+        run: |
+          export PATH="$HOME/.cache/mailgo-toolchain/go1.26.0/bin:$PATH"
+          export GOPATH="$HOME/.cache/mailgo-gopath"
+          export GOCACHE="$HOME/.cache/mailgo-gocache"
+          go version
+          go test ./...
+          go vet ./...
+
+      - name: Build Linux amd64 binary
+        run: |
+          export PATH="$HOME/.cache/mailgo-toolchain/go1.26.0/bin:$PATH"
+          export GOPATH="$HOME/.cache/mailgo-gopath"
+          export GOCACHE="$HOME/.cache/mailgo-gocache"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o mail-server-linux-amd64 ./cmd/server
+          ls -lh mail-server-linux-amd64
