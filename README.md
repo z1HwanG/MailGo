@@ -73,13 +73,31 @@ Done in milestone 6 (full Webmail workbench and modern UI):
 - Outbound delivery: new queue entries wake the worker immediately via `Notify()`; remote delivery groups recipients by domain, sorts MX records by priority and fails over across MX hosts with dial timeouts.
 - Redesigned frontend: no build step, embedded `static/` assets, light/dark theme toggle, SVG icon set, Toast notifications and modal dialogs instead of `alert()`/`confirm()`, drag-and-drop attachments, remote-image privacy toggle for HTML mail, keyboard shortcuts (`C` compose, `/` search, `R` refresh, `J`/`K` next/prev, `Esc` back/close) and a responsive mobile layout.
 
-## Server update
+## Release & deployment workflow
 
-Run the checked-out script from the deployment directory:
+MailGO uses trunk-based development (no permanent `dev` branch): short-lived `feat/*` / `fix/*` branches, GitHub PRs gated by CI (`test` and `build`), Squash Merge into `main`, dual push to GitHub and Gitea (`stoke-2cpu` Actions runner), and immutable `vX.Y.Z` GitHub Releases for production deployment.
+
+The full workflow, branch protection rules, release gates and rollback policy live in `AGENTS.md`.
+
+## Server update & rollback
+
+On the production host (`1panel`), from the deployment directory `/opt/1panel/apps/mailgo/mailgo`:
 
 ```bash
-cd /opt/1panel/apps/mailgo/mailgo
+# Deploy the latest stable GitHub Release (ignores -rc prereleases)
 ./update.sh
+
+# Deploy a specific immutable release tag
+./update.sh v0.7.0
+
+# Roll back to a previously deployed version (or pre-tags snapshot)
+./update.sh v0.6.3
+
+# Show current active release and downloaded local versions
+./update.sh status
+
+# Run post-deploy health / port / log smoke checks (read-only)
+./smoke-check.sh
 ```
 
-The script defaults to `http://127.0.0.1:18080/healthz`. Override `MAILGO_DIR`, `MAILGO_RELEASE_URL`, or `MAILGO_HEALTH_URL` only for a non-standard deployment.
+`update.sh` downloads the binary and `checksums.txt` from the GitHub Release, verifies SHA-256, caches versions under `releases/<tag>/`, atomically replaces `mail-server-linux-amd64`, rebuilds the Compose service, waits for `/healthz`, and records the active tag in `current-release`. Set `MAILGO_AUTO_ROLLBACK=1` only when you also want automatic rollback to the previous release if health checks fail.
