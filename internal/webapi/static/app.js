@@ -223,7 +223,7 @@ function htmlHasVisibleContent(html) {
   return (doc.body.textContent || '').trim().length > 0;
 }
 
-function safeEmailHTML(html, allowRemote = false) {
+function safeEmailHTML(html, allowRemote = false, heightToken = '') {
   const doc = new DOMParser().parseFromString(html || '', 'text/html');
   doc.querySelectorAll('script, iframe, frame, object, embed, form, input, button, textarea, select, option, meta, link, base, audio, video').forEach((el) => el.remove());
   const styleText = [...doc.querySelectorAll('style')].map((el) => sanitizeCSS(el.textContent, allowRemote)).filter((s) => s.trim()).join('\n');
@@ -259,14 +259,18 @@ function safeEmailHTML(html, allowRemote = false) {
     }
   });
   const cspImg = allowRemote ? 'img-src https: http: data:;' : 'img-src data:;';
-  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; ${cspImg} style-src 'unsafe-inline'; font-src data:; form-action 'none'">`;
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; ${cspImg} style-src 'unsafe-inline'; font-src data:; ${heightToken ? `script-src 'nonce-${heightToken}';` : ''} form-action 'none'">`;
   const baseStyle = `<style>
-    body{margin:0;padding:4px 2px;color:#1e293b;background:#fff;font:14.5px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;word-break:break-word;overflow-wrap:anywhere}
+    html{background:#fff}body{margin:0;padding:4px 2px;color:#1e293b;background:#fff;font:14.5px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;word-break:break-word;overflow-wrap:anywhere}
     img{max-width:100%!important;height:auto}a{color:#4f46e5;text-decoration:underline}
     blockquote{border-left:3px solid #c7d2fe;margin:10px 0;padding:4px 12px;color:#475569}
     table{max-width:100%;border-collapse:collapse}pre{white-space:pre-wrap}hr{border:0;border-top:1px solid #e2e8f0}
   </style>`;
-  return `<!doctype html><html><head><meta charset="utf-8">${csp}${baseStyle}${styleText ? `<style>${styleText}</style>` : ''}</head><body>${doc.body.innerHTML}</body></html>`;
+  // Source originates from our own generated document; report intrinsic height to the sandboxed parent frame.
+  // Neutralize viewport-relative root heights so resizing the iframe cannot feed back into scrollHeight.
+  const heightGuardStyle = heightToken ? `<style>html,body{height:auto!important;min-height:0!important;max-height:20000px!important;overflow:visible!important}</style>` : '';
+  const heightScript = heightToken ? `<script nonce="${heightToken}">(function(){var t=${JSON.stringify(heightToken)},last=0,raf=0;function send(){raf=0;var h=Math.min(Math.max(Math.ceil(document.body.getBoundingClientRect().height),document.body.scrollHeight),20000);if(Math.abs(h-last)>1){last=h;parent.postMessage({type:'mailgo-body-height',token:t,height:h},'*')}}function h(){if(!raf)raf=requestAnimationFrame(send)}addEventListener('load',h);if(window.ResizeObserver)new ResizeObserver(h).observe(document.body);h()})();<\/script>` : '';
+  return `<!doctype html><html><head><meta charset="utf-8">${csp}${baseStyle}${styleText ? `<style>${styleText}</style>` : ''}${heightGuardStyle}</head><body>${doc.body.innerHTML}${heightScript}</body></html>`;
 }
 
 function extractTextFromHTML(html) {
@@ -280,28 +284,39 @@ function hasRemoteImages(html) {
   return [...doc.querySelectorAll('img[src]')].some((el) => /^https?:\/\//i.test(el.getAttribute('src') || ''));
 }
 
-function showHTMLBody() {
-  if (!state.htmlBody) return;
-  $('dHtml').srcdoc = safeEmailHTML(state.htmlBody, state.remoteImages);
+const bodyHeightToken = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Math.random()).slice(2);
+let bodyRenderSeq = 0;
+
+window.addEventListener('message', (e) => {
+  const frame = $('dHtml');
+  if (e.source !== frame.contentWindow || !e.data || e.data.token !== bodyHeightToken || e.data.type !== 'mailgo-body-height') return;
+  const height = Math.min(Math.max(Number(e.data.height) || 0, 120), 20000);
+  if (height && frame.style.height !== height + 'px') frame.style.height = height + 'px';
+});
+
+function renderBodyView() {
+  const frame = $('dHtml');
+  const html = state.htmlBody || plainTextToEmailHTML(state.plainBody || '(无正文内容)');
+  const seq = ++bodyRenderSeq;
+  frame.style.height = '380px';
+  frame.onload = () => {
+    if (seq !== bodyRenderSeq) return;
+    try {
+      const h = frame.contentDocument && frame.contentDocument.documentElement.scrollHeight;
+      if (h) frame.style.height = Math.min(Math.max(h + 8, 120), 20000) + 'px';
+    } catch (_) { /* opaque sandbox origin: height arrives via postMessage */ }
+  };
+  frame.srcdoc = safeEmailHTML(html, state.remoteImages, bodyHeightToken);
   $('dHtml').classList.remove('hidden');
   $('dBody').classList.add('hidden');
-  $('htmlViewBtn').classList.add('active');
-  $('plainViewBtn').classList.remove('active');
-  $('bodyViewModeHint').textContent = '';
-  const remote = hasRemoteImages(state.htmlBody);
+  const hints = [];
+  if (state.bodyTruncated) hints.push('邮件正文超过大小上限，已截断显示');
+  const remote = hasRemoteImages(html);
   $('loadRemoteImagesBtn').classList.toggle('hidden', !remote || state.remoteImages);
   if (remote && !state.remoteImages) {
-    $('bodyViewModeHint').textContent = '为保护隐私，已拦截远程图片';
+    hints.push('为保护隐私，已拦截远程图片');
   }
-}
-
-function showPlainBody() {
-  $('dHtml').classList.add('hidden');
-  $('dBody').classList.remove('hidden');
-  $('htmlViewBtn').classList.remove('active');
-  $('plainViewBtn').classList.add('active');
-  $('loadRemoteImagesBtn').classList.add('hidden');
-  $('bodyViewModeHint').textContent = '';
+  $('bodyViewModeHint').textContent = hints.join(' · ');
 }
 
 // --- Auth ---
@@ -327,8 +342,8 @@ function showApp() {
   showMailMode();
 }
 
-async function refreshMe() {
-  const me = await api('/api/me');
+async function refreshMe(knownMe) {
+  const me = knownMe || await api('/api/me');
   state.email = me.email;
   state.account = me.account || me.email;
   state.canSwitch = !!me.can_switch;
@@ -361,19 +376,14 @@ async function loadRegisterOptions() {
   const inviteWrap = $('registerInviteWrap');
   try {
     const o = await api('/api/registration/options');
-    if (!o.enabled) {
-      $('registerTabBtn').disabled = true;
-      hint.textContent = '管理员尚未开放自助注册';
-      $('registerDomains').innerHTML = '';
-      inviteWrap.classList.add('hidden');
-      return;
-    }
     $('registerTabBtn').disabled = false;
-    const domains = o.domains || [];
-    $('registerDomains').innerHTML = domains.map((d, i) => `<label class="domain-check">
-      <input type="checkbox" value="${esc(d)}" ${i === 0 ? 'checked' : ''}>
-      <span>@${esc(d)}</span>
-    </label>`).join('') || '<span class="muted small">暂无可注册域名</span>';
+    const domains = (o.domains || []).map((d) => typeof d === 'string' ? { name: d, registration_enabled: true } : d).filter((d) => d && d.name);
+    const previous = $('registerDomains').querySelector('input[type=checkbox]:checked');
+    const selectedName = previous ? previous.value : (domains[0] ? domains[0].name : '');
+    $('registerDomains').innerHTML = domains.map((d) => `<label class="domain-check">
+      <input type="checkbox" value="${esc(d.name)}" ${d.name === selectedName ? 'checked' : ''}>
+      <span>@${esc(d.name)}${d.registration_enabled === false ? '（暂未开放）' : ''}</span>
+    </label>`).join('') || '<span class="muted small">暂无已配置的邮箱域名</span>';
     $('registerDomains').querySelectorAll('input[type=checkbox]').forEach((cb) => {
       cb.onchange = () => {
         if (!cb.checked) return;
@@ -383,7 +393,8 @@ async function loadRegisterOptions() {
       };
     });
     hint.textContent = (o.approval_required ? '注册后需管理员审核' : '注册后可直接登录')
-      + (o.invite_required ? ' · 需要邀请码' : '');
+      + (o.invite_required ? ' · 需要邀请码' : '')
+      + (!o.enabled ? ' · 所选域名提交时会校验是否开放注册' : '');
     inviteWrap.classList.toggle('hidden', !o.invite_required);
     $('registerInvite').required = !!o.invite_required;
   } catch (_) {
@@ -554,7 +565,7 @@ async function loadFolders() {
 function renderFolderNav() {
   const known = new Set(state.folders.map((f) => f.name));
   ['INBOX', 'Sent', 'Drafts', 'Trash'].forEach((f) => { if (!known.has(f)) state.folders.push({ name: f, total: 0, unseen: 0 }); });
-  $('folderNav').innerHTML = state.folders.map((f) => {
+  const html = state.folders.map((f) => {
     const isCustom = !['INBOX', 'Sent', 'Drafts', 'Trash'].includes(f.name);
     const active = state.mode === 'mail' && !state.quickView && state.folder === f.name;
     return `<button class="nav-item ${active ? 'active' : ''}" data-folder="${esc(f.name)}">
@@ -564,6 +575,16 @@ function renderFolderNav() {
       ${isCustom ? `<span class="nav-del icon-btn tiny" data-del-folder="${esc(f.name)}" title="删除文件夹">✕</span>` : ''}
     </button>`;
   }).join('');
+  document.querySelectorAll('[data-quickview]').forEach((btn) => {
+    btn.classList.toggle('active', state.mode === 'mail' && state.quickView === btn.dataset.quickview);
+  });
+  $('adminTabBtn').classList.toggle('active', state.mode === 'admin');
+  $('mailWorkspaceBtn').classList.toggle('active', state.mode === 'mail');
+  $('composeBtn').classList.toggle('hidden', state.mode === 'admin');
+  $('mailboxSwitchWrap').classList.toggle('admin-dim', state.mode === 'admin');
+  if (html === folderNavHTML) return;
+  folderNavHTML = html;
+  $('folderNav').innerHTML = html;
 
   document.querySelectorAll('#folderNav [data-folder]').forEach((el) => {
     el.onclick = (e) => {
@@ -580,7 +601,7 @@ function renderFolderNav() {
       loadMessages();
     };
   });
-  document.querySelectorAll('[data-del-folder]').forEach((el) => {
+  document.querySelectorAll('#folderNav [data-del-folder]').forEach((el) => {
     el.onclick = async (e) => {
       e.stopPropagation();
       const name = el.dataset.delFolder;
@@ -594,13 +615,6 @@ function renderFolderNav() {
       } catch (err) { toast(err.message, 'error'); }
     };
   });
-  document.querySelectorAll('[data-quickview]').forEach((btn) => {
-    btn.classList.toggle('active', state.mode === 'mail' && state.quickView === btn.dataset.quickview);
-  });
-  $('adminTabBtn').classList.toggle('active', state.mode === 'admin');
-  $('mailWorkspaceBtn').classList.toggle('active', state.mode === 'mail');
-  $('composeBtn').classList.toggle('hidden', state.mode === 'admin');
-  $('mailboxSwitchWrap').classList.toggle('admin-dim', state.mode === 'admin');
 }
 
 $('newFolderBtn').onclick = async () => {
@@ -653,15 +667,23 @@ function updateFolderHeader() {
   document.querySelectorAll('.filter-chip').forEach((b) => b.classList.toggle('active', b.dataset.filter === state.filter));
 }
 
+let messageListRequest = null;
+let folderNavHTML = '';
+let messageListHTML = '';
+
 async function loadMessages(silent = false) {
   if (state.mode !== 'mail') return;
   if (!silent) updateFolderHeader();
+  if (messageListRequest) messageListRequest.abort();
+  const controller = new AbortController();
+  messageListRequest = controller;
   try {
     const params = new URLSearchParams({ folder: state.folder, limit: String(state.limit), offset: String(state.offset) });
     if (state.filter === 'unread') params.set('unread', '1');
     if (state.filter === 'starred') params.set('starred', '1');
     if (state.query) params.set('q', state.query);
-    const data = await api('/api/messages?' + params.toString());
+    const data = await api('/api/messages?' + params.toString(), { signal: controller.signal });
+    if (messageListRequest !== controller) return;
     state.messages = data.messages || [];
     state.total = data.total || 0;
     state.stats = data.stats || {};
@@ -669,7 +691,12 @@ async function loadMessages(silent = false) {
     renderMessageList();
     updateFolderNavCounts();
   } catch (e) {
-    if (!silent) $('msgList').innerHTML = `<div class="list-empty"><strong>加载失败</strong>${esc(e.message)}</div>`;
+    if (e.name !== 'AbortError' && messageListRequest === controller && !silent) {
+      messageListHTML = '';
+      $('msgList').innerHTML = `<div class="list-empty"><strong>加载失败</strong>${esc(e.message)}</div>`;
+    }
+  } finally {
+    if (messageListRequest === controller) messageListRequest = null;
   }
 }
 
@@ -697,11 +724,12 @@ function renderMessageList() {
   $('folderCountBadge').textContent = state.total;
 
   if (!state.messages.length) {
-    list.innerHTML = `<div class="list-empty"><strong>${state.query ? '没有找到匹配的邮件' : '这里空空如也'}</strong>${state.query ? '试试其他关键词' : '新邮件到达后会自动显示在这里'}</div>`;
+    const html = `<div class="list-empty"><strong>${state.query ? '没有找到匹配的邮件' : '这里空空如也'}</strong>${state.query ? '试试其他关键词' : '新邮件到达后会自动显示在这里'}</div>`;
+    if (html !== messageListHTML) { list.innerHTML = html; messageListHTML = html; }
     renderBatchBar();
     return;
   }
-  list.innerHTML = state.messages.map((m) => {
+  const html = state.messages.map((m) => {
     const seen = hasFlag(m.flags, '\\Seen');
     const starred = hasFlag(m.flags, '\\Flagged');
     const active = m.id === state.selectedId;
@@ -725,6 +753,12 @@ function renderMessageList() {
       </div>
     </div>`;
   }).join('');
+  if (html === messageListHTML) {
+    renderBatchBar();
+    return;
+  }
+  messageListHTML = html;
+  list.innerHTML = html;
 
   list.querySelectorAll('[data-open]').forEach((el) => {
     el.onclick = () => openMessage(Number(el.dataset.open));
@@ -854,6 +888,7 @@ async function openMessage(id) {
   $('dSubject').textContent = '加载中…';
   try {
     const m = await api('/api/messages/' + id);
+    if (state.selectedId !== Number(id)) return;
     state.currentMsg = m;
     const posIdx = state.messages.findIndex((item) => item.id === m.id);
     $('msgPositionText').textContent = posIdx >= 0 ? `${posIdx + 1} / ${state.messages.length}` : `${state.messages.length} 封`;
@@ -861,6 +896,8 @@ async function openMessage(id) {
     $('nextMsgBtn').disabled = posIdx === -1 || posIdx >= state.messages.length - 1;
     const rawHtml = (m.html || '').trim();
     const plainText = m.body || (rawHtml ? extractTextFromHTML(rawHtml) : '');
+    state.plainBody = plainText;
+    state.bodyTruncated = !!m.body_truncated;
     state.htmlBody = htmlHasVisibleContent(rawHtml) ? rawHtml : plainTextToEmailHTML(plainText || '(无正文内容)');
     $('dSubject').textContent = m.subject || '(无主题)';
     $('dFromName').textContent = m.from || '未知发件人';
@@ -880,8 +917,7 @@ async function openMessage(id) {
     $('dDate').textContent = formatDateFull(m.date || new Date().toISOString());
     renderAuthBadges(m.auth);
     $('dBody').textContent = plainText || '(无正文内容)';
-    $('viewSwitch').classList.remove('hidden');
-    showHTMLBody();
+    renderBodyView();
     renderAttachments(m);
     updateStarBtn(m);
     $('quickReplyInput').value = '';
@@ -936,9 +972,7 @@ function updateStarBtn(m) {
   $('starMsgBtn').classList.toggle('active-star', on);
 }
 
-$('htmlViewBtn').onclick = showHTMLBody;
-$('plainViewBtn').onclick = showPlainBody;
-$('loadRemoteImagesBtn').onclick = () => { state.remoteImages = true; showHTMLBody(); };
+$('loadRemoteImagesBtn').onclick = () => { state.remoteImages = true; renderBodyView(); };
 
 $('backToListBtn').onclick = () => {
   $('readPane').classList.remove('mobile-open');
@@ -1405,7 +1439,7 @@ async function renderAdminUsers() {
           <button id="admSaveRegBtn" class="btn primary">保存限制条件</button>
         </div>
         <div class="form-row" style="margin-top:10px">
-          <span class="muted small">当前可注册域名：${(allDomains || []).filter((d) => d.registration_enabled).map((d) => esc(d.name)).join('、') || '无（登录页暂不开放注册）'}</span>
+          <span class="muted small">当前开放注册的域名：${(allDomains || []).filter((d) => d.registration_enabled).map((d) => esc(d.name)).join('、') || '无（登录页仍可进入注册，提交时提示未开放）'}</span>
           <div class="spacer"></div>
           <button id="regOpenAllBtn" class="btn ghost sm">全部域名开放注册</button>
           <button id="regCloseAllBtn" class="btn ghost sm">全部关闭</button>
@@ -1459,7 +1493,7 @@ async function renderAdminUsers() {
         for (const d of allDomains) {
           await api('/api/admin/domains/' + encodeURIComponent(d.name), { method: 'PATCH', body: { registration_enabled: open } });
         }
-        toast(open ? '已全部开放域名注册' : '已全部关闭域名注册');
+        toast(open ? '已全部开放域名注册' : '已全部关闭域名注册；登录页仍可进入注册，但提交时会提示该域名未开放');
         renderAdminUsers();
       } catch (e) { toast(e.message, 'error'); }
     }
@@ -1595,7 +1629,7 @@ async function renderAdminDomains() {
           await api('/api/admin/domains/' + encodeURIComponent(el.dataset.regDomain), { method: 'PATCH', body: { registration_enabled: el.checked } });
           toast(el.checked
             ? '已允许该域名注册，登录页已可注册该域名邮箱'
-            : '已关闭该域名注册（如不再有任何域名开放，登录页将隐藏注册入口）');
+            : '已关闭该域名注册（关闭后登录页仍可进入注册，但提交时提示未开放）');
         } catch (e) { toast(e.message, 'error'); el.checked = !el.checked; }
       };
     });
@@ -1648,13 +1682,16 @@ async function showDNSCheck(domain) {
 async function renderAdminQueue() {
   try {
     const data = await api('/api/admin/queue?limit=100');
-    const st = data.stats || { pending: 0, failed: 0, delivered: 0 };
+    const st = Object.assign({ pending: 0, retrying: 0, in_progress: 0, failed: 0, partial: 0, delivered: 0, unknown: 0 }, data.stats || {});
     const items = data.items || [];
     $('adminContent').innerHTML = `
       <div class="stat-grid">
-        <div class="stat-card"><div class="stat-label">等待投递</div><div class="stat-value">${st.pending}</div></div>
-        <div class="stat-card"><div class="stat-label">投递失败（已标记完成）</div><div class="stat-value">${st.failed}</div></div>
+        <div class="stat-card"><div class="stat-label">等待投递 / 重试</div><div class="stat-value">${st.pending + st.retrying}</div></div>
+        <div class="stat-card"><div class="stat-label">正在投递</div><div class="stat-value">${st.in_progress}</div></div>
         <div class="stat-card"><div class="stat-label">投递成功</div><div class="stat-value">${st.delivered}</div></div>
+        <div class="stat-card"><div class="stat-label">部分完成（含拒收）</div><div class="stat-value">${st.partial}</div></div>
+        <div class="stat-card"><div class="stat-label">投递失败</div><div class="stat-value">${st.failed}</div></div>
+        <div class="stat-card"><div class="stat-label">历史结果未知</div><div class="stat-value">${st.unknown}</div></div>
       </div>
       <div class="card">
         <div class="card-head"><h3>外发队列详情</h3><span class="muted small">后台每 15 秒自动轮询，新提交邮件会立即唤醒投递</span></div>
@@ -1662,18 +1699,27 @@ async function renderAdminQueue() {
         <div class="table-wrap"><table class="data-table">
           <thead><tr><th>ID</th><th>发件人 → 收件人</th><th>状态</th><th>重试次数 / 最后错误</th><th style="text-align:right">操作</th></tr></thead>
           <tbody>${items.map((q) => {
-            const statusTag = q.done
-              ? (q.last_error ? '<span class="tag red">失败终止</span>' : '<span class="tag green">已投递</span>')
-              : (q.last_error ? '<span class="tag amber">等待重试</span>' : '<span class="tag amber">排队中</span>');
-            const nextHint = !q.done && q.last_error && q.next_attempt_at ? `<div class="muted small">下次重试：${esc(formatDateFull(q.next_attempt_at))}</div>` : '';
+            const outcome = q.in_progress ? 'processing' : (q.outcome || 'unknown');
+            const statusTags = {
+              pending: '<span class="tag amber">排队中</span>',
+              processing: '<span class="tag blue">投递中</span>',
+              retrying: '<span class="tag amber">等待重试</span>',
+              delivered: '<span class="tag green">已投递</span>',
+              partial: '<span class="tag amber">部分完成</span>',
+              failed: '<span class="tag red">投递失败</span>',
+              unknown: '<span class="tag">历史结果未知</span>',
+            };
+            const statusTag = statusTags[outcome] || statusTags.unknown;
+            const nextHint = (outcome === 'pending' || outcome === 'retrying') && q.last_error && q.next_attempt_at ? `<div class="muted small">下次重试：${esc(formatDateFull(q.next_attempt_at))}</div>` : '';
+            const recipients = (q.original_recipients && q.original_recipients.length) ? q.original_recipients : (q.recipients || []);
             return `<tr>
             <td>#${q.id}</td>
-            <td><div>${esc(q.sender)}</div><div class="muted small">→ ${esc((q.recipients || []).join(', '))}</div></td>
+            <td><div>${esc(q.sender)}</div><div class="muted small">→ ${esc(recipients.join(', '))}</div></td>
             <td>${statusTag}${nextHint}</td>
             <td><div>${q.attempts} 次</div><div class="muted small" style="max-width:300px;word-break:break-all">${esc(q.last_error || '—')}</div></td>
             <td style="text-align:right;white-space:nowrap">
-              <button class="btn ghost sm" data-retry-q="${q.id}">重投</button>
-              <button class="btn danger sm" data-del-q="${q.id}">删除</button>
+              ${q.can_retry ? `<button class="btn ghost sm" data-retry-q="${q.id}">重投</button>` : ''}
+              ${q.in_progress ? '' : `<button class="btn danger sm" data-del-q="${q.id}">删除</button>`}
             </td>
           </tr>`;
           }).join('') || '<tr><td colspan="5" class="muted">外发队列为空</td></tr>'}</tbody>
@@ -1821,7 +1867,7 @@ async function renderAdminBackups() {
         toast('正在恢复备份，请稍候…', 'info', 60000);
         try {
           const r = await api(`/api/admin/backups/${encodeURIComponent(name)}/restore`, { method: 'POST' });
-          toast(`恢复完成：${r.restored_files} 个文件，${r.restored_users} 个邮箱`, 'success', 6000);
+          toast(`恢复完成：恢复 ${r.restored_files} 个文件（新增索引 ${r.indexed_messages}，更新 ${r.updated_messages}，无需更新 ${r.unchanged_messages}，跳过 ${r.skipped_files}，恢复失败 ${r.failed_files}，索引失败 ${r.index_failures}）`, 'success', 8000);
         } catch (e) { toast(e.message, 'error', 6000); }
       };
     });
@@ -1870,7 +1916,7 @@ document.addEventListener('keydown', (e) => {
 
 // Auto refresh folder counts quietly every 45s while in mail view.
 setInterval(() => {
-  if (state.email && state.mode === 'mail' && $('composeModal').classList.contains('hidden') && document.visibilityState === 'visible') {
+  if (state.email && state.mode === 'mail' && !messageListRequest && $('composeModal').classList.contains('hidden') && document.visibilityState === 'visible') {
     loadMessages(true);
   }
 }, 45000);
@@ -1878,8 +1924,7 @@ setInterval(() => {
 hydrateIcons();
 api('/api/me').then(async (me) => {
   Object.assign(state, { email: me.email, isAdmin: me.is_admin });
-  await refreshMe();
+  await refreshMe(me);
   showApp();
   loadMessages();
 }).catch(() => { showLogin(); });
-loadRegisterOptions();

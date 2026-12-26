@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -19,6 +20,30 @@ func TestSplitRecipientsParsesDisplayNames(t *testing.T) {
 	want := []string{"alice@example.com", "bob@example.net", "zhang@example.org"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("splitRecipients = %#v, want %#v", got, want)
+	}
+}
+
+func TestRefreshMaildirFlagsUsesFileFlagsAndKeepsDatabaseFlags(t *testing.T) {
+	got := refreshMaildirFlags(
+		[]string{`\Answered`, `\Seen`, `\Flagged`},
+		[]string{`\Seen`},
+	)
+	want := []string{`\Answered`, `\Seen`}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("refreshMaildirFlags = %v, want %v", got, want)
+	}
+}
+
+func TestSafeSpoolPath(t *testing.T) {
+	dataDir := t.TempDir()
+	server := &Server{cfg: config.Config{DataDir: dataDir}}
+	valid := filepath.Join(dataDir, "spool", "queued.eml")
+	if got, ok := server.safeSpoolPath(valid); !ok || got != filepath.Clean(valid) {
+		t.Fatalf("safeSpoolPath(%q) = %q, %v", valid, got, ok)
+	}
+	outside := filepath.Join(dataDir, "spool", "..", "secret.eml")
+	if _, ok := server.safeSpoolPath(outside); ok {
+		t.Fatalf("safeSpoolPath accepted path outside spool: %q", outside)
 	}
 }
 

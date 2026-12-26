@@ -13,6 +13,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-sasl"
@@ -23,18 +24,30 @@ import (
 	"github.com/z1HwanG/MailGo/internal/store"
 )
 
-// Worker polls the PostgreSQL outbound_queue and sends mail over a single worker loop.
+const (
+	deliveryConcurrency  = 4
+	perDomainConcurrency = 2
+	deliveryPollInterval = 15 * time.Second
+	deliveryItemTimeout  = 2 * time.Minute
+)
+
+// Worker polls the PostgreSQL outbound_queue with a bounded delivery pool.
 type Worker struct {
-	cfg      config.Config
-	db       *store.DB
-	mail     *maildir.Store
-	notifier *notify.Notifier
-	wake     chan struct{}
+	cfg          config.Config
+	db           *store.DB
+	mail         *maildir.Store
+	notifier     *notify.Notifier
+	wake         chan struct{}
+	domainLimits *domainLimiter
+	claim        func(context.Context, int) ([]store.QueueItem, error)
 }
 
-// New creates a single-worker outbound loop (gentle on a 2-core host and remote MXs).
+// New creates a bounded outbound worker pool.
 func New(cfg config.Config, db *store.DB) *Worker {
-	return &Worker{cfg: cfg, db: db, wake: make(chan struct{}, 1)}
+	return &Worker{
+		cfg: cfg, db: db, wake: make(chan struct{}, 1),
+		domainLimits: newDomainLimiter(perDomainConcurrency),
+	}
 }
 
 // EnableLocalDelivery lets the queue deliver local recipients directly so mixed
@@ -57,57 +70,120 @@ func (w *Worker) Notify() {
 
 // Run blocks until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context) {
-	w.tick(ctx)
-	ticker := time.NewTicker(15 * time.Second)
+	jobs := make(chan store.QueueItem)
+	done := make(chan struct{}, deliveryConcurrency)
+	var workers sync.WaitGroup
+	for i := 0; i < deliveryConcurrency; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for it := range jobs {
+				w.process(ctx, it)
+				done <- struct{}{}
+			}
+		}()
+	}
+	w.dispatch(ctx, jobs, done)
+	close(jobs)
+	workers.Wait()
+}
+
+func (w *Worker) dispatch(ctx context.Context, jobs chan<- store.QueueItem, done <-chan struct{}) {
+	available := deliveryConcurrency
+	fill := func() {
+		if available == 0 || ctx.Err() != nil {
+			return
+		}
+		items, err := w.claimJobs(ctx, available)
+		if err != nil {
+			log.Printf("queue claim failed: %v", err)
+			return
+		}
+		for _, it := range items {
+			select {
+			case jobs <- it:
+				available--
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+	fill()
+	ticker := time.NewTicker(deliveryPollInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.wake:
-			w.tick(ctx)
+			fill()
+		case <-done:
+			available++
+			fill()
 		case <-ticker.C:
-			w.tick(ctx)
+			fill()
 		}
 	}
 }
 
-func (w *Worker) tick(ctx context.Context) {
-	items, err := w.db.ClaimPending(ctx, 5)
-	if err != nil {
-		log.Printf("queue claim failed: %v", err)
+func (w *Worker) claimJobs(ctx context.Context, limit int) ([]store.QueueItem, error) {
+	if w.claim != nil {
+		return w.claim(ctx, limit)
+	}
+	return w.db.ClaimPending(ctx, limit)
+}
+
+func (w *Worker) process(ctx context.Context, it store.QueueItem) {
+	itemCtx, cancel := context.WithTimeout(ctx, deliveryItemTimeout)
+	remaining, delivered, permFailed, err := w.deliver(itemCtx, it)
+	cancel()
+	attempts := it.Attempts + 1
+	result := buildQueueResult(it, attempts, remaining, delivered, permFailed, err)
+	cleanupSpool := result.Done && len(result.Recipients) == 0
+	resultCtx, resultCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	merr := w.db.UpdateQueueResult(resultCtx, it.ID, it.ClaimToken, result)
+	resultCancel()
+	if merr != nil {
+		log.Printf("queue result update failed for #%d: %v", it.ID, merr)
 		return
 	}
-	for _, it := range items {
-		itemCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		remaining, permFailed, err := w.deliver(itemCtx, it)
-		cancel()
-		if len(remaining) == 0 {
-			_ = os.Remove(it.SpoolPath)
-			note := combineErrText(err, permFailed)
-			if merr := w.db.MarkResult(ctx, it.ID, it.Attempts+1, note, true, 0); merr != nil {
-				log.Printf("queue mark delivered failed for #%d: %v", it.ID, merr)
-			}
-			continue
-		}
-		attempts := it.Attempts + 1
-		errMsg := combineErrText(err, permFailed)
-		if attempts >= 10 {
-			if merr := w.db.UpdateQueueRecipients(ctx, it.ID, remaining); merr != nil {
-				log.Printf("queue update recipients failed for #%d: %v", it.ID, merr)
-			}
-			if merr := w.db.MarkResult(ctx, it.ID, attempts, errMsg, true, 0); merr != nil {
-				log.Printf("queue mark failed for #%d: %v", it.ID, merr)
-			}
-		} else {
-			if merr := w.db.UpdateQueueRecipients(ctx, it.ID, remaining); merr != nil {
-				log.Printf("queue update recipients failed for #%d: %v", it.ID, merr)
-			}
-			if merr := w.db.MarkResult(ctx, it.ID, attempts, errMsg, false, retryDelay(attempts)); merr != nil {
-				log.Printf("queue reschedule failed for #%d: %v", it.ID, merr)
-			}
+	if cleanupSpool {
+		if rerr := os.Remove(it.SpoolPath); rerr != nil && !os.IsNotExist(rerr) {
+			log.Printf("queue spool cleanup failed for #%d: %v", it.ID, rerr)
 		}
 	}
+}
+
+func buildQueueResult(it store.QueueItem, attempts int, remaining []string, delivered map[string]bool, permFailed map[string]string, deliveryErr error) store.QueueResult {
+	priorPartial := it.Outcome == "partial"
+	hadDelivery := it.HadDelivery || priorPartial || len(delivered) > 0
+	hadPermanentFailure := it.HadPermanentFailure || priorPartial || len(permFailed) > 0
+	done, retrySecs, outcome := queueResult(remaining, attempts, hadDelivery, hadPermanentFailure)
+	return store.QueueResult{
+		Recipients:          remaining,
+		Attempts:            attempts,
+		LastError:           combineErrText(deliveryErr, permFailed),
+		Done:                done,
+		RetrySecs:           retrySecs,
+		Outcome:             outcome,
+		HadDelivery:         hadDelivery,
+		HadPermanentFailure: hadPermanentFailure,
+	}
+}
+
+func queueResult(remaining []string, attempts int, hadDelivery, hadPermanentFailure bool) (done bool, retrySecs int, outcome string) {
+	if len(remaining) > 0 && attempts < 10 {
+		return false, retryDelay(attempts), "retrying"
+	}
+	done = true
+	if !hadDelivery {
+		outcome = "failed"
+	} else if len(remaining) > 0 || hadPermanentFailure {
+		outcome = "partial"
+	} else {
+		outcome = "delivered"
+	}
+	return done, retrySecs, outcome
 }
 
 func combineErrText(err error, permFailed map[string]string) string {
@@ -139,8 +215,9 @@ func retryDelay(attempts int) int {
 
 // deliver returns the recipients that still need retry plus permanently rejected recipients.
 // Already-delivered recipients are never returned, preventing duplicate mail on retries.
-func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []string, permFailed map[string]string, err error) {
+func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []string, delivered map[string]bool, permFailed map[string]string, err error) {
 	permFailed = map[string]string{}
+	delivered = map[string]bool{}
 	normalized := make([]string, 0, len(it.Recipients))
 	for _, rcpt := range it.Recipients {
 		addr, nerr := normalizeAddress(rcpt)
@@ -150,12 +227,12 @@ func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []s
 		}
 		normalized = append(normalized, addr)
 	}
-	delivered := map[string]bool{}
+	allRecipients := normalized
 	if w.mail != nil {
 		rawData, rerr := os.ReadFile(it.SpoolPath)
 		if rerr != nil {
 			// Keep all unprocessed recipients pending; never treat a read error as delivered.
-			return remainingRecipients(normalized, delivered, permFailed), permFailed, rerr
+			return remainingRecipients(normalized, delivered, permFailed), delivered, permFailed, rerr
 		}
 		var remoteList []string
 		var localErrs []error
@@ -163,7 +240,12 @@ func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []s
 			if permFailed[addr] != "" || delivered[addr] {
 				continue
 			}
-			if w.db.IsLocalUser(ctx, addr) {
+			local, localErr := w.db.IsLocalUser(ctx, addr)
+			if localErr != nil {
+				localErrs = append(localErrs, fmt.Errorf("%s: 查询本地用户失败: %w", addr, localErr))
+				continue
+			}
+			if local {
 				if lerr := w.deliverLocal(ctx, it, addr, rawData); lerr != nil {
 					// Transient local delivery failure: keep pending for retry.
 					localErrs = append(localErrs, fmt.Errorf("%s: %w", addr, lerr))
@@ -174,9 +256,8 @@ func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []s
 				remoteList = append(remoteList, addr)
 			}
 		}
-		normalized = remoteList
-		if len(normalized) == 0 {
-			return nil, permFailed, errors.Join(localErrs...)
+		if len(remoteList) == 0 {
+			return remainingRecipients(allRecipients, delivered, permFailed), delivered, permFailed, errors.Join(localErrs...)
 		}
 		if len(localErrs) > 0 {
 			// Keep local errors in err result so last_error reflects them even if remote delivery succeeds.
@@ -184,10 +265,16 @@ func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []s
 				err = errors.Join(err, errors.Join(localErrs...))
 			}()
 		}
+		normalized = remoteList
 	}
+	release, lockErr := w.domainLimits.acquire(ctx, w.deliveryLimitKeys(normalized))
+	if lockErr != nil {
+		return remainingRecipients(allRecipients, delivered, permFailed), delivered, permFailed, lockErr
+	}
+	defer release()
 	if w.cfg.RelayHost != "" {
 		batchErr := w.deliverBatch(ctx, it, normalized, w.cfg.RelayHost, w.cfg.RelayPort, true, delivered, permFailed)
-		return remainingRecipients(normalized, delivered, permFailed), permFailed, batchErr
+		return remainingRecipients(allRecipients, delivered, permFailed), delivered, permFailed, batchErr
 	}
 	byDomain := map[string][]string{}
 	for _, addr := range normalized {
@@ -227,7 +314,24 @@ func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []s
 			errs = append(errs, domainErrs[len(domainErrs)-1])
 		}
 	}
-	return remainingRecipients(normalized, delivered, permFailed), permFailed, errors.Join(errs...)
+	return remainingRecipients(allRecipients, delivered, permFailed), delivered, permFailed, errors.Join(errs...)
+}
+
+func (w *Worker) deliveryLimitKeys(recipients []string) []string {
+	if w.cfg.RelayHost != "" {
+		return []string{"relay:" + strings.ToLower(w.cfg.RelayHost) + ":" + itoa(w.cfg.RelayPort)}
+	}
+	seen := make(map[string]bool, len(recipients))
+	keys := make([]string, 0, len(recipients))
+	for _, addr := range recipients {
+		domain := domainOf(addr)
+		if !seen[domain] {
+			seen[domain] = true
+			keys = append(keys, domain)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (w *Worker) deliverLocal(ctx context.Context, it store.QueueItem, rcpt string, raw []byte) error {

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // EnsureBootstrapAdmin creates the bootstrap admin or ensures an existing account is admin without resetting its password.
@@ -182,15 +184,30 @@ func (d *DB) AdminResetPassword(ctx context.Context, email, newPassword string) 
 
 // QueueEntry describes an outbound delivery job for the admin queue view.
 type QueueEntry struct {
-	ID            int64     `json:"id"`
-	Sender        string    `json:"sender"`
-	Recipients    []string  `json:"recipients"`
-	Attempts      int       `json:"attempts"`
-	NextAttemptAt time.Time `json:"next_attempt_at"`
-	LastError     string    `json:"last_error"`
-	Done          bool      `json:"done"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID                 int64     `json:"id"`
+	Sender             string    `json:"sender"`
+	Recipients         []string  `json:"recipients"`
+	OriginalRecipients []string  `json:"original_recipients"`
+	Attempts           int       `json:"attempts"`
+	NextAttemptAt      time.Time `json:"next_attempt_at"`
+	LastError          string    `json:"last_error"`
+	Done               bool      `json:"done"`
+	InProgress         bool      `json:"in_progress"`
+	Outcome            string    `json:"outcome"`
+	CanRetry           bool      `json:"can_retry"`
+	CreatedAt          time.Time `json:"created_at"`
 }
+
+var (
+	ErrQueueItemNotFound     = errors.New("队列任务不存在")
+	ErrQueueItemActive       = errors.New("队列任务正在投递，请稍后操作")
+	ErrQueueItemNotRetryable = errors.New("该队列任务没有可重投的收件人")
+)
+
+const queueRetryableSQL = `cardinality(recipients) > 0 AND (
+	(NOT done AND (claimed_until IS NULL OR claimed_until <= now()))
+	OR (done AND attempts >= 10 AND outcome IN ('failed', 'partial'))
+)`
 
 // ListQueue returns outbound queue jobs and summary counters.
 func (d *DB) ListQueue(ctx context.Context, offset, limit int) ([]QueueEntry, map[string]int, error) {
@@ -200,7 +217,12 @@ func (d *DB) ListQueue(ctx context.Context, offset, limit int) ([]QueueEntry, ma
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := d.Pool.Query(ctx, `SELECT id, sender, recipients, attempts, next_attempt_at, last_error, done, created_at
+	rows, err := d.Pool.Query(ctx, `SELECT id, sender, recipients,
+		CASE WHEN cardinality(original_recipients)=0 THEN recipients ELSE original_recipients END,
+		attempts, next_attempt_at, last_error, done,
+		CASE WHEN NOT done AND claimed_until IS NOT NULL AND claimed_until > now() THEN 'processing' ELSE outcome END,
+		(NOT done AND claimed_until IS NOT NULL AND claimed_until > now()),
+		(`+queueRetryableSQL+`), created_at
 		FROM outbound_queue ORDER BY done ASC, next_attempt_at ASC, id DESC LIMIT $1 OFFSET $2`, limit, offset)
 	if err != nil {
 		return nil, nil, err
@@ -209,7 +231,9 @@ func (d *DB) ListQueue(ctx context.Context, offset, limit int) ([]QueueEntry, ma
 	items := []QueueEntry{}
 	for rows.Next() {
 		var q QueueEntry
-		if err := rows.Scan(&q.ID, &q.Sender, &q.Recipients, &q.Attempts, &q.NextAttemptAt, &q.LastError, &q.Done, &q.CreatedAt); err != nil {
+		if err := rows.Scan(&q.ID, &q.Sender, &q.Recipients, &q.OriginalRecipients,
+			&q.Attempts, &q.NextAttemptAt, &q.LastError, &q.Done, &q.Outcome,
+			&q.InProgress, &q.CanRetry, &q.CreatedAt); err != nil {
 			return nil, nil, err
 		}
 		items = append(items, q)
@@ -217,35 +241,93 @@ func (d *DB) ListQueue(ctx context.Context, offset, limit int) ([]QueueEntry, ma
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
-	var pending, failed, delivered int
+	var pending, retrying, inProgress, failed, partial, delivered, unknown int
 	err = d.Pool.QueryRow(ctx, `SELECT
-		COUNT(*) FILTER (WHERE NOT done),
-		COUNT(*) FILTER (WHERE done AND last_error <> ''),
-		COUNT(*) FILTER (WHERE done AND last_error = '')
-		FROM outbound_queue`).Scan(&pending, &failed, &delivered)
+		COUNT(*) FILTER (WHERE NOT done AND (claimed_until IS NULL OR claimed_until <= now()) AND outcome = 'pending'),
+		COUNT(*) FILTER (WHERE NOT done AND (claimed_until IS NULL OR claimed_until <= now()) AND outcome = 'retrying'),
+		COUNT(*) FILTER (WHERE NOT done AND claimed_until IS NOT NULL AND claimed_until > now()),
+		COUNT(*) FILTER (WHERE done AND outcome = 'failed'),
+		COUNT(*) FILTER (WHERE done AND outcome = 'partial'),
+		COUNT(*) FILTER (WHERE done AND outcome = 'delivered'),
+		COUNT(*) FILTER (WHERE done AND outcome = 'unknown')
+		FROM outbound_queue`).Scan(&pending, &retrying, &inProgress, &failed, &partial, &delivered, &unknown)
 	if err != nil {
 		return nil, nil, err
 	}
-	return items, map[string]int{"pending": pending, "failed": failed, "delivered": delivered}, nil
+	return items, map[string]int{
+		"pending": pending, "retrying": retrying, "in_progress": inProgress,
+		"failed": failed, "partial": partial, "delivered": delivered, "unknown": unknown,
+	}, nil
 }
 
 // RetryQueueItem re-queues a delivery job immediately.
 func (d *DB) RetryQueueItem(ctx context.Context, id int64) error {
-	tag, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET done=false, next_attempt_at=now(), attempts=0 WHERE id=$1`, id)
+	tag, err := d.Pool.Exec(ctx, `UPDATE outbound_queue
+		SET done=false, next_attempt_at=now(), attempts=0, last_error='', outcome='retrying',
+			claim_token='', claimed_until=NULL
+		WHERE id=$1 AND `+queueRetryableSQL, id)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return errors.New("队列任务不存在")
+		exists, existsErr := d.queueItemExists(ctx, id)
+		if existsErr != nil {
+			return existsErr
+		}
+		if !exists {
+			return ErrQueueItemNotFound
+		}
+		return ErrQueueItemNotRetryable
 	}
 	return nil
+}
+
+// QueueRetrySpool returns the source file path for a task that is eligible for retry.
+func (d *DB) QueueRetrySpool(ctx context.Context, id int64) (string, error) {
+	var spool string
+	err := d.Pool.QueryRow(ctx, `SELECT spool_path FROM outbound_queue WHERE id=$1 AND `+queueRetryableSQL, id).Scan(&spool)
+	if err == nil {
+		return spool, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	exists, existsErr := d.queueItemExists(ctx, id)
+	if existsErr != nil {
+		return "", existsErr
+	}
+	if !exists {
+		return "", ErrQueueItemNotFound
+	}
+	return "", ErrQueueItemNotRetryable
+}
+
+func (d *DB) queueItemExists(ctx context.Context, id int64) (bool, error) {
+	var exists bool
+	err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM outbound_queue WHERE id=$1)`, id).Scan(&exists)
+	return exists, err
 }
 
 // DeleteQueueItem removes a queue row and returns its spool path for cleanup.
 func (d *DB) DeleteQueueItem(ctx context.Context, id int64) (string, error) {
 	var spool string
-	err := d.Pool.QueryRow(ctx, `DELETE FROM outbound_queue WHERE id=$1 RETURNING spool_path`, id).Scan(&spool)
-	return spool, err
+	err := d.Pool.QueryRow(ctx, `DELETE FROM outbound_queue
+		WHERE id=$1 AND NOT (NOT done AND claimed_until IS NOT NULL AND claimed_until > now())
+		RETURNING spool_path`, id).Scan(&spool)
+	if err == nil {
+		return spool, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	exists, existsErr := d.queueItemExists(ctx, id)
+	if existsErr != nil {
+		return "", existsErr
+	}
+	if !exists {
+		return "", ErrQueueItemNotFound
+	}
+	return "", ErrQueueItemActive
 }
 
 // ServerStats returns aggregate counters for the admin dashboard.
@@ -257,7 +339,8 @@ func (d *DB) ServerStats(ctx context.Context) (map[string]any, error) {
 		(SELECT COUNT(*) FROM domains),
 		(SELECT COUNT(*) FROM messages),
 		(SELECT COUNT(*) FROM outbound_queue WHERE NOT done),
-		(SELECT COUNT(*) FROM outbound_queue WHERE done AND last_error <> '')`).Scan(&users, &domains, &messages, &queuePending, &queueFailed)
+		(SELECT COUNT(*) FROM outbound_queue WHERE done AND outcome IN ('failed', 'partial'))`).
+		Scan(&users, &domains, &messages, &queuePending, &queueFailed)
 	if err != nil {
 		return nil, err
 	}

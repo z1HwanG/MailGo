@@ -24,6 +24,10 @@ type regSettings struct {
 	MaxUsers        int
 }
 
+var loadRegistrationSettings = func(ctx context.Context, s *Server) (regSettings, error) {
+	return s.registrationSettings(ctx)
+}
+
 func (s *Server) registrationSettings(ctx context.Context) (regSettings, error) {
 	values, err := s.db.GetSettings(ctx)
 	if err != nil {
@@ -199,20 +203,29 @@ func (l *regLimiter) clearLoginFail(ip string) {
 	delete(l.attempts, "login:"+ip)
 }
 
+var listPublicRegistrationDomains = func(ctx context.Context, s *Server) ([]store.RegistrationDomain, error) {
+	return s.db.ListRegistrationDomains(ctx)
+}
+
 func (s *Server) registrationOptions(w http.ResponseWriter, r *http.Request) {
-	settings, err := s.registrationSettings(r.Context())
+	settings, err := loadRegistrationSettings(r.Context(), s)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	domains := []string{}
-	domains, err = s.db.ListRegistrationDomains(r.Context())
+	domains, err := listPublicRegistrationDomains(r.Context(), s)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	enabledCount := 0
+	for _, d := range domains {
+		if d.RegistrationEnabled {
+			enabledCount++
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":           len(domains) > 0,
+		"enabled":           enabledCount > 0,
 		"domains":           domains,
 		"invite_required":   settings.InviteCode != "",
 		"approval_required": settings.RequireApproval,

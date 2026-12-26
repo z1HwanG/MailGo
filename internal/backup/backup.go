@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -34,6 +36,14 @@ type Info struct {
 	Name      string    `json:"name"`
 	SizeBytes int64     `json:"size_bytes"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// RestoreStats summarizes a streaming Maildir restore.
+type RestoreStats struct {
+	FilesRestored int      `json:"files_restored"`
+	FilesFailed   int      `json:"files_failed"`
+	BytesRestored int64    `json:"bytes_restored"`
+	RestoredPaths []string `json:"-"`
 }
 
 // Service manages backup creation, listing, and verification.
@@ -302,54 +312,147 @@ func (s *Service) Remove(name string) error {
 	return os.Remove(filepath.Join(s.Dir, name))
 }
 
-// CoreRows extracts database/core.json and maildir files from a verified archive for restore.
-func (s *Service) CoreRows(name string) (map[string][]map[string]any, map[string][]byte, error) {
+// ReadCoreRows extracts database/core.json from a verified archive for restore.
+func (s *Service) ReadCoreRows(name string) (map[string][]map[string]any, error) {
 	f, err := s.Open(name)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	zr, err := zip.NewReader(f, st.Size())
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	files := map[string][]byte{}
 	var rows map[string][]map[string]any
 	for _, zf := range zr.File {
+		if zf.Name != "database/core.json" {
+			continue
+		}
 		rc, err := zf.Open()
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		data, rerr := io.ReadAll(rc)
+		err = json.NewDecoder(rc).Decode(&rows)
 		_ = rc.Close()
-		if rerr != nil {
-			return nil, nil, rerr
-		}
-		if zf.Name == "database/core.json" {
-			rows = map[string][]map[string]any{}
-			err = json.Unmarshal(data, &rows)
-			if err != nil {
-				return nil, nil, err
-			}
-		} else if strings.HasPrefix(zf.Name, "maildir/") {
-			rel := strings.TrimPrefix(zf.Name, "maildir/")
-			if strings.Contains(rel, "..") || strings.Contains(rel, `\`) {
-				continue
-			}
-			files[rel] = data
+		if err != nil {
+			return nil, err
 		}
 	}
 	if rows == nil {
 		rows = map[string][]map[string]any{}
 	}
-	return rows, files, nil
+	return rows, nil
 }
 
-// Verify checks all SHA256 entries recorded in manifest.json.
+// RestoreMaildir streams Maildir entries from a verified archive into dest.
+// Each file is written to a temporary file and atomically renamed into place.
+func (s *Service) RestoreMaildir(name, dest string) (RestoreStats, error) {
+	var stats RestoreStats
+	f, err := s.Open(name)
+	if err != nil {
+		return stats, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return stats, err
+	}
+	zr, err := zip.NewReader(f, st.Size())
+	if err != nil {
+		return stats, err
+	}
+	if err := os.MkdirAll(dest, 0o700); err != nil {
+		return stats, err
+	}
+
+	var restoreErrs []error
+	const maxReportedErrors = 5
+	for _, zf := range zr.File {
+		if !strings.HasPrefix(zf.Name, "maildir/") || zf.FileInfo().IsDir() {
+			continue
+		}
+		rel := strings.TrimPrefix(zf.Name, "maildir/")
+		cleanRel, pathErr := cleanRestorePath(rel)
+		if pathErr != nil {
+			stats.FilesFailed++
+			if len(restoreErrs) < maxReportedErrors {
+				restoreErrs = append(restoreErrs, fmt.Errorf("%s: %w", rel, pathErr))
+			}
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			stats.FilesFailed++
+			if len(restoreErrs) < maxReportedErrors {
+				restoreErrs = append(restoreErrs, fmt.Errorf("%s: %w", rel, err))
+			}
+			continue
+		}
+		written, writeErr := writeRestoreFile(filepath.Join(dest, cleanRel), rc)
+		_ = rc.Close()
+		if writeErr != nil {
+			stats.FilesFailed++
+			if len(restoreErrs) < maxReportedErrors {
+				restoreErrs = append(restoreErrs, fmt.Errorf("%s: %w", rel, writeErr))
+			}
+			continue
+		}
+		stats.FilesRestored++
+		stats.BytesRestored += written
+		stats.RestoredPaths = append(stats.RestoredPaths, filepath.ToSlash(cleanRel))
+	}
+	if stats.FilesFailed > len(restoreErrs) {
+		restoreErrs = append(restoreErrs, fmt.Errorf("%d additional files failed", stats.FilesFailed-len(restoreErrs)))
+	}
+	return stats, errors.Join(restoreErrs...)
+}
+
+func cleanRestorePath(rel string) (string, error) {
+	if rel == "" || strings.Contains(rel, `\`) || path.IsAbs(rel) || path.Clean(rel) != rel {
+		return "", fmt.Errorf("invalid restore path")
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", fmt.Errorf("invalid restore path")
+	}
+	return filepath.FromSlash(rel), nil
+}
+
+func writeRestoreFile(dest string, src io.Reader) (int64, error) {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, err
+	}
+	tmp, err := os.CreateTemp(dir, ".restore-*")
+	if err != nil {
+		return 0, err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	written, err := io.Copy(tmp, src)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return written, err
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		return written, err
+	}
+	return written, nil
+}
+
+// Verify checks manifest and archive entries in both directions, then validates SHA256 hashes.
 func (s *Service) Verify(name string) (Manifest, error) {
 	f, err := s.Open(name)
 	if err != nil {
@@ -365,10 +468,17 @@ func (s *Service) Verify(name string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	var m Manifest
+	manifestFound := false
+	archiveFiles := make(map[string]*zip.File, len(zr.File))
 	for _, zf := range zr.File {
+		if _, exists := archiveFiles[zf.Name]; exists {
+			return m, fmt.Errorf("duplicate archive entry %s", zf.Name)
+		}
+		archiveFiles[zf.Name] = zf
 		if zf.Name != "manifest.json" {
 			continue
 		}
+		manifestFound = true
 		rc, err := zf.Open()
 		if err != nil {
 			return m, err
@@ -379,14 +489,33 @@ func (s *Service) Verify(name string) (Manifest, error) {
 			return m, err
 		}
 	}
-	if m.Files == nil {
+	if !manifestFound || m.Files == nil {
 		return m, fmt.Errorf("manifest missing")
 	}
-	for _, zf := range zr.File {
-		want, ok := m.Files[zf.Name]
-		if !ok {
+	if _, ok := m.Files["database/core.json"]; !ok {
+		return m, fmt.Errorf("manifest missing database/core.json")
+	}
+	for name, want := range m.Files {
+		if name == "manifest.json" {
+			return m, fmt.Errorf("manifest cannot list itself")
+		}
+		if _, ok := archiveFiles[name]; !ok {
+			return m, fmt.Errorf("archive missing %s", name)
+		}
+		if want == "" {
+			return m, fmt.Errorf("checksum missing for %s", name)
+		}
+	}
+	for name := range archiveFiles {
+		if name == "manifest.json" {
 			continue
 		}
+		if _, ok := m.Files[name]; !ok {
+			return m, fmt.Errorf("unexpected archive entry %s", name)
+		}
+	}
+	for name, want := range m.Files {
+		zf := archiveFiles[name]
 		rc, err := zf.Open()
 		if err != nil {
 			return m, err
@@ -398,7 +527,7 @@ func (s *Service) Verify(name string) (Manifest, error) {
 			return m, err
 		}
 		if hex.EncodeToString(hw.Sum(nil)) != want {
-			return m, fmt.Errorf("checksum mismatch for %s", zf.Name)
+			return m, fmt.Errorf("checksum mismatch for %s", name)
 		}
 	}
 	return m, nil

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // CheckUserCredentials returns isAdmin, account status and error when credentials do not match.
@@ -27,51 +29,53 @@ func (d *DB) ClearMessages(ctx context.Context) error {
 
 // RestoreCoreRows re-inserts exported domains and users from a backup archive.
 func (d *DB) RestoreCoreRows(ctx context.Context, rows map[string][]map[string]any) error {
-	for _, u := range rows["users"] {
-		email, _ := u["email"].(string)
-		hash, _ := u["password_hash"].(string)
-		isAdmin, _ := u["is_admin"].(bool)
-		status, _ := u["status"].(string)
-		if status == "" {
-			status = "active"
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		for _, u := range rows["users"] {
+			email, _ := u["email"].(string)
+			hash, _ := u["password_hash"].(string)
+			isAdmin, _ := u["is_admin"].(bool)
+			status, _ := u["status"].(string)
+			if status == "" {
+				status = "active"
+			}
+			if email == "" || hash == "" {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin, status) VALUES ($1,$2,$3,$4)
+				ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash, is_admin=EXCLUDED.is_admin, status=EXCLUDED.status`, email, hash, isAdmin, status); err != nil {
+				return err
+			}
 		}
-		if email == "" || hash == "" {
-			continue
+		for _, dom := range rows["domains"] {
+			name, _ := dom["name"].(string)
+			regEnabled, _ := dom["registration_enabled"].(bool)
+			dkimSelector, _ := dom["dkim_selector"].(string)
+			dkimKey, _ := dom["dkim_private_key"].(string)
+			_, hasDKIM := dom["dkim_private_key"]
+			if name == "" {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO domains (name, registration_enabled, dkim_selector, dkim_private_key) VALUES ($1,$2,$3,$4)
+				ON CONFLICT (name) DO UPDATE SET registration_enabled=EXCLUDED.registration_enabled,
+				dkim_selector=CASE WHEN $5 THEN EXCLUDED.dkim_selector ELSE domains.dkim_selector END,
+				dkim_private_key=CASE WHEN $5 THEN EXCLUDED.dkim_private_key ELSE domains.dkim_private_key END`,
+				name, regEnabled, dkimSelector, dkimKey, hasDKIM); err != nil {
+				return err
+			}
 		}
-		if _, err := d.Pool.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin, status) VALUES ($1,$2,$3,$4)
-			ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash, is_admin=EXCLUDED.is_admin, status=EXCLUDED.status`, email, hash, isAdmin, status); err != nil {
-			return err
+		for _, s := range rows["settings"] {
+			key, _ := s["key"].(string)
+			value, _ := s["value"].(string)
+			if key == "" {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1,$2)
+				ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value); err != nil {
+				return err
+			}
 		}
-	}
-	for _, dom := range rows["domains"] {
-		name, _ := dom["name"].(string)
-		regEnabled, _ := dom["registration_enabled"].(bool)
-		dkimSelector, _ := dom["dkim_selector"].(string)
-		dkimKey, _ := dom["dkim_private_key"].(string)
-		_, hasDKIM := dom["dkim_private_key"]
-		if name == "" {
-			continue
-		}
-		if _, err := d.Pool.Exec(ctx, `INSERT INTO domains (name, registration_enabled, dkim_selector, dkim_private_key) VALUES ($1,$2,$3,$4)
-			ON CONFLICT (name) DO UPDATE SET registration_enabled=EXCLUDED.registration_enabled,
-			dkim_selector=CASE WHEN $5 THEN EXCLUDED.dkim_selector ELSE domains.dkim_selector END,
-			dkim_private_key=CASE WHEN $5 THEN EXCLUDED.dkim_private_key ELSE domains.dkim_private_key END`,
-			name, regEnabled, dkimSelector, dkimKey, hasDKIM); err != nil {
-			return err
-		}
-	}
-	for _, s := range rows["settings"] {
-		key, _ := s["key"].(string)
-		value, _ := s["value"].(string)
-		if key == "" {
-			continue
-		}
-		if _, err := d.Pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1,$2)
-			ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // FolderStat summarizes total and unseen message counts for one mailbox.

@@ -3,14 +3,15 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 
-	"crypto/rand"
-	"encoding/base64"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/argon2"
@@ -21,6 +22,12 @@ var initSQL string
 
 //go:embed migrations/002_auth_dkim.sql
 var authDKIMSQL string
+
+//go:embed migrations/003_queue_state.sql
+var queueStateSQL string
+
+//go:embed migrations/004_queue_outcome.sql
+var queueOutcomeSQL string
 
 // DB provides repositories for accounts, metadata, and the outbound queue.
 type DB struct {
@@ -54,7 +61,13 @@ func (d *DB) Migrate(ctx context.Context) error {
 	if _, err := d.Pool.Exec(ctx, initSQL); err != nil {
 		return err
 	}
-	_, err := d.Pool.Exec(ctx, authDKIMSQL)
+	if _, err := d.Pool.Exec(ctx, authDKIMSQL); err != nil {
+		return err
+	}
+	if _, err := d.Pool.Exec(ctx, queueStateSQL); err != nil {
+		return err
+	}
+	_, err := d.Pool.Exec(ctx, queueOutcomeSQL)
 	return err
 }
 
@@ -105,10 +118,16 @@ func (d *DB) CheckPassword(ctx context.Context, email, password string) bool {
 }
 
 // IsLocalUser reports whether an email belongs to a local account.
-func (d *DB) IsLocalUser(ctx context.Context, email string) bool {
+func (d *DB) IsLocalUser(ctx context.Context, email string) (bool, error) {
 	var one int
 	err := d.Pool.QueryRow(ctx, `SELECT 1 FROM users WHERE email=$1`, strings.ToLower(email)).Scan(&one)
-	return err == nil
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RecordMessage registers delivered metadata after the Maildir file is on disk.
@@ -119,6 +138,69 @@ func (d *DB) RecordMessage(ctx context.Context, owner, relpath, from string, to 
 	return err
 }
 
+// DeliveryMessage describes one locally delivered Maildir file committed with an SMTP transaction.
+type DeliveryMessage struct {
+	Owner      string
+	Folder     string
+	RelPath    string
+	Sender     string
+	Recipients []string
+	Flags      []string
+	SizeBytes  int64
+}
+
+// DeliveryEnqueue describes an outbound queue row committed with local SMTP deliveries.
+type DeliveryEnqueue struct {
+	Sender     string
+	Recipients []string
+	SpoolPath  string
+}
+
+// CommitDelivery records all local messages and an optional outbound job atomically.
+func (d *DB) CommitDelivery(ctx context.Context, messages []DeliveryMessage, outbound *DeliveryEnqueue) error {
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	for _, message := range messages {
+		folder := message.Folder
+		if folder == "" {
+			folder = "INBOX"
+		}
+		recipients := message.Recipients
+		if recipients == nil {
+			recipients = []string{}
+		}
+		flags := message.Flags
+		if flags == nil {
+			flags = []string{}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO messages
+			(owner_email, folder, relpath, sender, recipients, flags, size_bytes)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			ON CONFLICT (owner_email, relpath) DO NOTHING`,
+			strings.ToLower(message.Owner), folder, message.RelPath, message.Sender,
+			recipients, flags, message.SizeBytes); err != nil {
+			return err
+		}
+	}
+	if outbound != nil {
+		recipients := outbound.Recipients
+		if recipients == nil {
+			recipients = []string{}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO outbound_queue
+			(sender, recipients, original_recipients, spool_path, outcome)
+			VALUES ($1,$2,$2,$3,'pending')`,
+			outbound.Sender, recipients, outbound.SpoolPath); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 // UpdateMessageHeaderIndex stores parsed subject/sender metadata for search.
 func (d *DB) UpdateMessageHeaderIndex(ctx context.Context, owner, relpath, sender, subject string) error {
 	_, err := d.Pool.Exec(ctx, `UPDATE messages SET sender=$3, subject=$4 WHERE owner_email=$1 AND relpath=$2`,
@@ -126,31 +208,78 @@ func (d *DB) UpdateMessageHeaderIndex(ctx context.Context, owner, relpath, sende
 	return err
 }
 
+// InsertMessageIndex creates a complete message index row in one operation.
+// The boolean reports whether a new row was inserted instead of an existing row being kept.
+func (d *DB) InsertMessageIndex(ctx context.Context, owner, folder, relpath string, flags []string, size int64, sender, subject string) (bool, error) {
+	if flags == nil {
+		flags = []string{}
+	}
+	tag, err := d.Pool.Exec(ctx, `INSERT INTO messages
+		(owner_email, folder, relpath, sender, subject, flags, size_bytes)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (owner_email, relpath) DO NOTHING`,
+		owner, folder, relpath, sender, subject, flags, size)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// UpdateMessageIndex refreshes all rebuildable metadata for an existing Maildir message.
+func (d *DB) UpdateMessageIndex(ctx context.Context, owner, folder, relpath string, flags []string, size int64, sender, subject string) error {
+	if flags == nil {
+		flags = []string{}
+	}
+	tag, err := d.Pool.Exec(ctx, `UPDATE messages SET folder=$3, flags=$4, size_bytes=$5, sender=$6, subject=$7
+		WHERE owner_email=$1 AND relpath=$2`, owner, relpath, folder, flags, size, sender, subject)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("message index %s not found", relpath)
+	}
+	return nil
+}
+
 // Enqueue stores an outbound message file reference for background delivery.
 func (d *DB) Enqueue(ctx context.Context, sender string, recipients []string, spoolPath string) error {
-	_, err := d.Pool.Exec(ctx, `INSERT INTO outbound_queue (sender, recipients, spool_path) VALUES ($1,$2,$3)`, sender, recipients, spoolPath)
+	_, err := d.Pool.Exec(ctx, `INSERT INTO outbound_queue (sender, recipients, original_recipients, spool_path) VALUES ($1,$2,$2,$3)`, sender, recipients, spoolPath)
 	return err
 }
 
 // QueueItem is one pending outbound job.
 type QueueItem struct {
-	ID         int64
-	Sender     string
-	Recipients []string
-	SpoolPath  string
-	Attempts   int
+	ID                  int64
+	Sender              string
+	Recipients          []string
+	SpoolPath           string
+	Attempts            int
+	ClaimToken          string
+	Outcome             string
+	HadDelivery         bool
+	HadPermanentFailure bool
 }
 
-// ClaimPending leases due jobs atomically. The lease moves next_attempt_at forward so a
-// crashed worker's jobs become claimable again instead of being lost or double-sent.
+// ClaimPending leases due jobs atomically. The claim token identifies the worker that owns
+// each delivery, and the lease expires so jobs from a crashed worker become claimable again.
 func (d *DB) ClaimPending(ctx context.Context, limit int) ([]QueueItem, error) {
-	rows, err := d.Pool.Query(ctx, `UPDATE outbound_queue SET next_attempt_at = now() + interval '15 minutes'
+	tokenBytes := make([]byte, 16)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		return nil, err
+	}
+	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
+	rows, err := d.Pool.Query(ctx, `UPDATE outbound_queue
+		SET next_attempt_at = now() + interval '15 minutes',
+			claimed_until = now() + interval '15 minutes',
+			claim_token = $2
 		WHERE id IN (
 			SELECT id FROM outbound_queue
 			WHERE NOT done AND next_attempt_at <= now()
+				AND (claimed_until IS NULL OR claimed_until <= now())
 			ORDER BY next_attempt_at LIMIT $1 FOR UPDATE SKIP LOCKED
 		)
-		RETURNING id, sender, recipients, spool_path, attempts`, limit)
+		RETURNING id, sender, recipients, spool_path, attempts, claim_token,
+			outcome, had_delivery, had_permanent_failure`, limit, token)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +287,8 @@ func (d *DB) ClaimPending(ctx context.Context, limit int) ([]QueueItem, error) {
 	var out []QueueItem
 	for rows.Next() {
 		var it QueueItem
-		if err := rows.Scan(&it.ID, &it.Sender, &it.Recipients, &it.SpoolPath, &it.Attempts); err != nil {
+		if err := rows.Scan(&it.ID, &it.Sender, &it.Recipients, &it.SpoolPath, &it.Attempts,
+			&it.ClaimToken, &it.Outcome, &it.HadDelivery, &it.HadPermanentFailure); err != nil {
 			return nil, err
 		}
 		out = append(out, it)
@@ -166,25 +296,38 @@ func (d *DB) ClaimPending(ctx context.Context, limit int) ([]QueueItem, error) {
 	return out, rows.Err()
 }
 
-// MarkResult records delivery success or schedules a retry with backoff.
-func (d *DB) MarkResult(ctx context.Context, id int64, attempts int, lastErr string, done bool, retrySecs int) error {
-	if done {
-		_, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET done=true, attempts=$2, last_error=$3 WHERE id=$1`, id, attempts, lastErr)
-		return err
-	}
-	_, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET attempts=$2, last_error=$3,
-		next_attempt_at = now() + ($4::int * interval '1 second') WHERE id=$1`, id, attempts, lastErr, retrySecs)
-	return err
+// QueueResult is the durable outcome of one delivery attempt.
+type QueueResult struct {
+	Recipients          []string
+	Attempts            int
+	LastError           string
+	Done                bool
+	RetrySecs           int
+	Outcome             string
+	HadDelivery         bool
+	HadPermanentFailure bool
 }
 
-// UpdateQueueRecipients narrows a pending job's recipients after partial delivery so retries
-// never re-send to recipients that already received the message. Column semantics are unchanged.
-func (d *DB) UpdateQueueRecipients(ctx context.Context, id int64, recipients []string) error {
-	if recipients == nil {
-		recipients = []string{}
+// UpdateQueueResult records a result only while the caller still owns the delivery claim.
+func (d *DB) UpdateQueueResult(ctx context.Context, id int64, claimToken string, result QueueResult) error {
+	if result.Recipients == nil {
+		result.Recipients = []string{}
 	}
-	_, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET recipients=$2 WHERE id=$1`, id, recipients)
-	return err
+	tag, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET recipients=$2, attempts=$3, last_error=$4, done=$5,
+		outcome=$6, had_delivery=$7, had_permanent_failure=$8,
+		next_attempt_at = CASE WHEN $5 THEN next_attempt_at ELSE now() + ($9::int * interval '1 second') END,
+		claim_token='', claimed_until=NULL
+		WHERE id=$1 AND claim_token=$10`,
+		id, result.Recipients, result.Attempts, result.LastError, result.Done,
+		result.Outcome, result.HadDelivery, result.HadPermanentFailure,
+		result.RetrySecs, claimToken)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("queue item %d claim lost", id)
+	}
+	return nil
 }
 
 // ExportCoreTables returns JSON rows for backup; reindexable messages table is intentionally excluded.
