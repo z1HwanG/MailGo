@@ -107,16 +107,20 @@ func retryDelay(attempts int) int {
 }
 
 func (w *Worker) deliver(ctx context.Context, it store.QueueItem) error {
+	recipients := make([]string, 0, len(it.Recipients))
+	for _, rcpt := range it.Recipients {
+		addr, err := normalizeAddress(rcpt)
+		if err != nil {
+			return err
+		}
+		recipients = append(recipients, addr)
+	}
 	if w.cfg.RelayHost != "" {
-		return w.deliverBatch(ctx, it, it.Recipients, w.cfg.RelayHost, w.cfg.RelayPort, true)
+		return w.deliverBatch(ctx, it, recipients, w.cfg.RelayHost, w.cfg.RelayPort, true)
 	}
 	// Group recipients by domain so each domain's MX records are resolved once.
 	byDomain := map[string][]string{}
-	for _, rcpt := range it.Recipients {
-		addr, perr := normalizeAddress(rcpt)
-		if perr != nil {
-			return perr
-		}
+	for _, addr := range recipients {
 		d := domainOf(addr)
 		byDomain[d] = append(byDomain[d], addr)
 	}
