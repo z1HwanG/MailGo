@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sort"
 	"strings"
 	"time"
 
@@ -279,26 +280,25 @@ func (se *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	stats, err := se.s.db.FolderMessageStats(ctx, se.email, se.selected)
 	if err != nil {
 		return err
 	}
-	return w.WriteNumMessages(uint32(len(msgs)))
+	return w.WriteNumMessages(uint32(stats.Count))
 }
 
 func (se *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	ctx := context.Background()
-	var knownMax uint32
+	var knownIDs []int64
+	var knownStats store.FolderMessageStats
 	if se.selected != "" {
-		if msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected); err == nil {
-			for _, m := range msgs {
-				if uint32(m.ID) > knownMax {
-					knownMax = uint32(m.ID)
-				}
-			}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if ids, err := se.s.db.ListFolderMessageIDs(ctx, se.email, se.selected); err == nil {
+			knownIDs = ids
+			knownStats = folderStatsFromIDs(ids)
 		}
+		cancel()
 	}
 	for {
 		select {
@@ -308,24 +308,74 @@ func (se *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error 
 			if se.selected == "" {
 				continue
 			}
-			msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			stats, err := se.s.db.FolderMessageStats(ctx, se.email, se.selected)
+			if err != nil {
+				cancel()
+				continue
+			}
+			if stats == knownStats {
+				cancel()
+				continue
+			}
+			ids, err := se.s.db.ListFolderMessageIDs(ctx, se.email, se.selected)
+			cancel()
 			if err != nil {
 				continue
 			}
-			newMax := uint32(0)
-			for _, m := range msgs {
-				if uint32(m.ID) > newMax {
-					newMax = uint32(m.ID)
-				}
-			}
-			if newMax != knownMax {
-				if err := w.WriteNumMessages(uint32(len(msgs))); err != nil {
+			removed := expungedSeqNumbers(knownIDs, ids)
+			for i := len(removed) - 1; i >= 0; i-- {
+				if err := w.WriteExpunge(removed[i]); err != nil {
 					return err
 				}
-				knownMax = newMax
 			}
+			if hasNewMessageID(knownIDs, ids) {
+				if err := w.WriteNumMessages(uint32(len(ids))); err != nil {
+					return err
+				}
+			}
+			knownIDs = ids
+			knownStats = folderStatsFromIDs(ids)
 		}
 	}
+}
+
+func folderStatsFromIDs(ids []int64) store.FolderMessageStats {
+	stats := store.FolderMessageStats{Count: len(ids)}
+	if len(ids) > 0 {
+		stats.MaxUID = ids[len(ids)-1]
+	}
+	return stats
+}
+
+func expungedSeqNumbers(known, current []int64) []uint32 {
+	present := make(map[int64]bool, len(current))
+	for _, id := range current {
+		present[id] = true
+	}
+	seqs := make([]uint32, 0)
+	for index, id := range known {
+		if !present[id] {
+			seqs = append(seqs, uint32(index+1))
+		}
+	}
+	return seqs
+}
+
+func hasNewMessageID(known, current []int64) bool {
+	if len(current) == 0 {
+		return false
+	}
+	seen := make(map[int64]bool, len(known))
+	for _, id := range known {
+		seen[id] = true
+	}
+	for _, id := range current {
+		if !seen[id] {
+			return true
+		}
+	}
+	return false
 }
 
 func (se *session) Expunge(w *imapserver.ExpungeWriter, uids *imap.UIDSet) error {
@@ -404,27 +454,130 @@ func matchCriteria(m store.MessageMeta, seq uint32, c *imap.SearchCriteria) bool
 func (se *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
-	if err != nil {
-		return err
+	var indexed []store.IndexedMessage
+	switch ns := numSet.(type) {
+	case imap.SeqSet:
+		var maxSeq uint32
+		if ns.Dynamic() {
+			stats, err := se.s.db.FolderMessageStats(ctx, se.email, se.selected)
+			if err != nil {
+				return err
+			}
+			maxSeq = uint32(stats.Count)
+		}
+		ranges := resolveSeqRanges(ns, maxSeq)
+		var err error
+		indexed, err = se.s.db.ListFolderMessagesBySeqRanges(ctx, se.email, se.selected, ranges)
+		if err != nil {
+			return err
+		}
+	case imap.UIDSet:
+		var maxUID uint32
+		if ns.Dynamic() {
+			stats, err := se.s.db.FolderMessageStats(ctx, se.email, se.selected)
+			if err != nil {
+				return err
+			}
+			maxUID = uint32(stats.MaxUID)
+		}
+		ranges := resolveUIDRanges(ns, maxUID)
+		var err error
+		indexed, err = se.s.db.ListFolderMessagesByUIDRanges(ctx, se.email, se.selected, ranges)
+		if err != nil {
+			return err
+		}
 	}
-	for i, m := range msgs {
-		seq := uint32(i + 1)
-		contains := false
-		switch ns := numSet.(type) {
-		case imap.SeqSet:
-			contains = ns.Contains(seq)
-		case imap.UIDSet:
-			contains = ns.Contains(imap.UID(m.ID))
-		}
-		if !contains {
-			continue
-		}
-		if err := se.fetchOne(ctx, w.CreateMessage(seq), m, options); err != nil {
+	for _, message := range indexed {
+		if err := se.fetchOne(ctx, w.CreateMessage(message.SeqNum), message.MessageMeta, options); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func resolveSeqRanges(set imap.SeqSet, max uint32) []store.MessageRange {
+	ranges := make([]store.MessageRange, 0, len(set))
+	for _, r := range set {
+		start, stop := r.Start, r.Stop
+		if start == 0 {
+			start = max
+		}
+		if stop == 0 {
+			stop = max
+		}
+		if start > stop {
+			start, stop = stop, start
+		}
+		if max > 0 {
+			if start > max {
+				continue
+			}
+			if stop > max {
+				stop = max
+			}
+		}
+		if start < 1 || stop < start {
+			continue
+		}
+		ranges = append(ranges, store.MessageRange{Start: int64(start), Stop: int64(stop)})
+	}
+	return normalizeMessageRanges(ranges)
+}
+
+func resolveUIDRanges(set imap.UIDSet, max uint32) []store.MessageRange {
+	ranges := make([]store.MessageRange, 0, len(set))
+	for _, r := range set {
+		start, stop := uint32(r.Start), uint32(r.Stop)
+		if start == 0 {
+			start = max
+		}
+		if stop == 0 {
+			stop = max
+		}
+		if start > stop {
+			start, stop = stop, start
+		}
+		if max > 0 {
+			if start > max {
+				continue
+			}
+			if stop > max {
+				stop = max
+			}
+		}
+		if start < 1 || stop < start {
+			continue
+		}
+		ranges = append(ranges, store.MessageRange{Start: int64(start), Stop: int64(stop)})
+	}
+	return normalizeMessageRanges(ranges)
+}
+
+func normalizeMessageRanges(ranges []store.MessageRange) []store.MessageRange {
+	if len(ranges) == 0 {
+		return nil
+	}
+	if len(ranges) < 2 {
+		return ranges
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].Start == ranges[j].Start {
+			return ranges[i].Stop < ranges[j].Stop
+		}
+		return ranges[i].Start < ranges[j].Start
+	})
+	merged := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &merged[len(merged)-1]
+		if r.Start <= last.Stop+1 {
+			if r.Stop > last.Stop {
+				last.Stop = r.Stop
+			}
+			continue
+		}
+		merged = append(merged, r)
+	}
+	return merged
 }
 
 func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWriter, m store.MessageMeta, o *imap.FetchOptions) (err error) {

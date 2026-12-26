@@ -9,7 +9,9 @@ set -eu
 #   MAILGO_AUTO_ROLLBACK=1 ./update.sh v0.0.2
 #                               Also roll back automatically if health check fails after restart
 
-APP_DIR="${MAILGO_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename -- "$0")"
+APP_DIR="${MAILGO_DIR:-$SCRIPT_DIR}"
 REPO="${MAILGO_GITHUB_REPO:-z1HwanG/MailGo}"
 HEALTH_URL="${MAILGO_HEALTH_URL:-http://127.0.0.1:18080/healthz}"
 KEEP_RELEASES="${MAILGO_KEEP_RELEASES:-5}"
@@ -99,6 +101,20 @@ if [ "$PREV_TAG" = "(unmanaged binary at $ACTIVE_LINK)" ] && [ -f "$ACTIVE_LINK"
   if [ ! -f "$RELEASES_DIR/pre-tags/mail-server-linux-amd64" ]; then
     cp "$ACTIVE_LINK" "$RELEASES_DIR/pre-tags/mail-server-linux-amd64"
   fi
+  if [ ! -f "$RELEASES_DIR/pre-tags/checksums.txt" ]; then
+    (
+      cd "$RELEASES_DIR/pre-tags"
+      sha256sum mail-server-linux-amd64 > checksums.txt
+    )
+  fi
+fi
+
+# Backfill checksums for pre-tags snapshots created by older script versions.
+if [ "$TARGET_TAG" = "pre-tags" ] && [ -f "$REL_BIN" ] && [ ! -f "$REL_SUM" ]; then
+  (
+    cd "$REL_DIR"
+    sha256sum mail-server-linux-amd64 > checksums.txt
+  )
 fi
 
 if [ ! -f "$REL_BIN" ] || [ ! -f "$REL_SUM" ]; then
@@ -143,27 +159,35 @@ docker compose up -d --build
 
 attempt=0
 healthy=0
-until curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; do
-  attempt=$((attempt + 1))
-  if [ "$attempt" -ge 25 ]; then
+while [ "$attempt" -lt 25 ]; do
+  if curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
+    healthy=1
     break
   fi
-  sleep 2
+  attempt=$((attempt + 1))
+  if [ "$attempt" -lt 25 ]; then
+    sleep 2
+  fi
 done
-
-if [ "$attempt" -lt 25 ] && curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
-  healthy=1
-fi
 
 if [ "$healthy" -ne 1 ]; then
   echo "ERROR: MailGO did not become healthy after deploying $TARGET_TAG. Recent logs:" >&2
   docker compose logs --tail=80 mail >&2
+  can_rollback=0
+  case "$PREV_TAG" in
+    v[0-9]*|pre-tags)
+      if [ "$PREV_TAG" != "$TARGET_TAG" ] && [ -f "$RELEASES_DIR/$PREV_TAG/mail-server-linux-amd64" ]; then
+        can_rollback=1
+      fi
+      ;;
+  esac
   if [ "${MAILGO_AUTO_ROLLBACK:-0}" = "1" ]; then
-    echo "MAILGO_AUTO_ROLLBACK=1 set: rolling back to $PREV_TAG" >&2
-    if [ -d "$RELEASES_DIR/$PREV_TAG" ]; then
-      exec "$0" "$PREV_TAG"
+    if [ "$can_rollback" -eq 1 ]; then
+      echo "MAILGO_AUTO_ROLLBACK=1 set: rolling back to $PREV_TAG" >&2
+      export MAILGO_AUTO_ROLLBACK=0
+      exec "$SCRIPT_PATH" "$PREV_TAG"
     else
-      echo "Cannot auto-rollback: previous release '$PREV_TAG' is not in releases/." >&2
+      echo "Cannot auto-rollback: previous release '$PREV_TAG' is not available in releases/." >&2
     fi
   else
     echo "To roll back manually run: $0 $PREV_TAG" >&2

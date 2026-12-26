@@ -6,12 +6,10 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/z1HwanG/MailGo/internal/dkim"
-	"github.com/z1HwanG/MailGo/internal/store"
 )
 
 var dkimSelectorRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
@@ -24,14 +22,28 @@ func (s *Server) adminGetRegistration(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled": settings.Enabled, "invite_code": settings.InviteCode,
+		"invite_limit": settings.InviteLimit, "invite_used": settings.InviteUsed,
+		"invite_remaining":  inviteRemaining(settings.InviteLimit, settings.InviteUsed),
 		"approval_required": settings.RequireApproval, "max_users": settings.MaxUsers,
 	})
+}
+
+func inviteRemaining(limit, used int) any {
+	if limit <= 0 {
+		return nil
+	}
+	remaining := limit - used
+	if remaining < 0 {
+		remaining = 0
+	}
+	return remaining
 }
 
 func (s *Server) adminPutRegistration(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enabled          bool   `json:"enabled"`
 		InviteCode       string `json:"invite_code"`
+		InviteLimit      int    `json:"invite_limit"`
 		ApprovalRequired bool   `json:"approval_required"`
 		MaxUsers         int    `json:"max_users"`
 	}
@@ -44,17 +56,20 @@ func (s *Server) adminPutRegistration(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "邀请码长度不能超过 64 位"})
 		return
 	}
+	if body.InviteLimit < 0 || body.InviteLimit > 100000 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "邀请码份数需在 0-100000 之间"})
+		return
+	}
 	if body.MaxUsers < 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "用户上限不能为负数"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	err := s.db.SetSettings(ctx, map[string]string{
-		store.SettingRegistrationInvite:   invite,
-		store.SettingRegistrationApproval: strconv.FormatBool(body.ApprovalRequired),
-		store.SettingRegistrationMaxUsers: strconv.Itoa(body.MaxUsers),
-	})
+	if invite == "" {
+		body.InviteLimit = 0
+	}
+	err := s.db.UpdateRegistrationSettings(ctx, invite, body.InviteLimit, body.ApprovalRequired, body.MaxUsers)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

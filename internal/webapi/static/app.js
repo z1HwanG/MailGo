@@ -16,6 +16,11 @@ const ICONS = {
   reply: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
   forward: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 0 4-4h12"/></svg>',
   paperclip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
+  gauge: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0z"/></svg>',
+  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+  bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+  archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>',
 };
 
 const state = {
@@ -33,6 +38,7 @@ const state = {
   stats: {},
   folders: [],
   messages: [],
+  warnings: [],
   selectedId: null,
   selectedIds: new Set(),
   currentMsg: null,
@@ -183,6 +189,10 @@ function formatDateFull(iso) {
   const d = new Date(iso);
   return isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false });
 }
+function formatDateYMD(iso) {
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? '' : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
 function hasFlag(flags, target) {
   return (flags || []).some((f) => String(f).toLowerCase() === target.toLowerCase());
 }
@@ -215,15 +225,18 @@ function plainTextToEmailHTML(text) {
   return `<div style="white-space:pre-wrap;word-break:break-word;font:14.5px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;color:#1e293b">${esc(text || '')}</div>`;
 }
 
-function htmlHasVisibleContent(html) {
-  if (!html || !html.trim()) return false;
+function analyzeEmailHTML(html, needText) {
+  if (!html || !html.trim()) return { text: '', hasVisible: false, hasRemote: false };
   const doc = new DOMParser().parseFromString(html, 'text/html');
-  if (doc.body.querySelector('img,table,hr,svg,video,canvas')) return true;
-  doc.body.querySelectorAll('style,script,noscript').forEach((el) => el.remove());
-  return (doc.body.textContent || '').trim().length > 0;
+  const hasVisible = !!doc.body.querySelector('img,table,hr,svg,video,canvas');
+  const hasRemote = [...doc.querySelectorAll('img[src]')].some((el) => /^https?:\/\//i.test(el.getAttribute('src') || ''));
+  doc.querySelectorAll('script,style,noscript').forEach((el) => el.remove());
+  const text = needText ? (doc.body.textContent || '').replace(/\n{3,}/g, '\n\n').trim() : '';
+  const visible = hasVisible || (doc.body.textContent || '').trim().length > 0;
+  return { text, hasVisible: visible, hasRemote };
 }
 
-function safeEmailHTML(html, allowRemote = false, heightToken = '') {
+function safeEmailHTML(html, allowRemote = false) {
   const doc = new DOMParser().parseFromString(html || '', 'text/html');
   doc.querySelectorAll('script, iframe, frame, object, embed, form, input, button, textarea, select, option, meta, link, base, audio, video').forEach((el) => el.remove());
   const styleText = [...doc.querySelectorAll('style')].map((el) => sanitizeCSS(el.textContent, allowRemote)).filter((s) => s.trim()).join('\n');
@@ -259,18 +272,14 @@ function safeEmailHTML(html, allowRemote = false, heightToken = '') {
     }
   });
   const cspImg = allowRemote ? 'img-src https: http: data:;' : 'img-src data:;';
-  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; ${cspImg} style-src 'unsafe-inline'; font-src data:; ${heightToken ? `script-src 'nonce-${heightToken}';` : ''} form-action 'none'">`;
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; ${cspImg} style-src 'unsafe-inline'; font-src data:; form-action 'none'">`;
   const baseStyle = `<style>
     html{background:#fff}body{margin:0;padding:4px 2px;color:#1e293b;background:#fff;font:14.5px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;word-break:break-word;overflow-wrap:anywhere}
     img{max-width:100%!important;height:auto}a{color:#4f46e5;text-decoration:underline}
     blockquote{border-left:3px solid #c7d2fe;margin:10px 0;padding:4px 12px;color:#475569}
     table{max-width:100%;border-collapse:collapse}pre{white-space:pre-wrap}hr{border:0;border-top:1px solid #e2e8f0}
   </style>`;
-  // Source originates from our own generated document; report intrinsic height to the sandboxed parent frame.
-  // Neutralize viewport-relative root heights so resizing the iframe cannot feed back into scrollHeight.
-  const heightGuardStyle = heightToken ? `<style>html,body{height:auto!important;min-height:0!important;max-height:20000px!important;overflow:visible!important}</style>` : '';
-  const heightScript = heightToken ? `<script nonce="${heightToken}">(function(){var t=${JSON.stringify(heightToken)},last=0,raf=0;function send(){raf=0;var h=Math.min(Math.max(Math.ceil(document.body.getBoundingClientRect().height),document.body.scrollHeight),20000);if(Math.abs(h-last)>1){last=h;parent.postMessage({type:'mailgo-body-height',token:t,height:h},'*')}}function h(){if(!raf)raf=requestAnimationFrame(send)}addEventListener('load',h);if(window.ResizeObserver)new ResizeObserver(h).observe(document.body);h()})();<\/script>` : '';
-  return `<!doctype html><html><head><meta charset="utf-8">${csp}${baseStyle}${styleText ? `<style>${styleText}</style>` : ''}${heightGuardStyle}</head><body>${doc.body.innerHTML}${heightScript}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${csp}${baseStyle}${styleText ? `<style>${styleText}</style>` : ''}</head><body>${doc.body.innerHTML}</body></html>`;
 }
 
 function extractTextFromHTML(html) {
@@ -284,34 +293,15 @@ function hasRemoteImages(html) {
   return [...doc.querySelectorAll('img[src]')].some((el) => /^https?:\/\//i.test(el.getAttribute('src') || ''));
 }
 
-const bodyHeightToken = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Math.random()).slice(2);
-let bodyRenderSeq = 0;
-
-window.addEventListener('message', (e) => {
-  const frame = $('dHtml');
-  if (e.source !== frame.contentWindow || !e.data || e.data.token !== bodyHeightToken || e.data.type !== 'mailgo-body-height') return;
-  const height = Math.min(Math.max(Number(e.data.height) || 0, 120), 20000);
-  if (height && frame.style.height !== height + 'px') frame.style.height = height + 'px';
-});
-
 function renderBodyView() {
   const frame = $('dHtml');
   const html = state.htmlBody || plainTextToEmailHTML(state.plainBody || '(无正文内容)');
-  const seq = ++bodyRenderSeq;
-  frame.style.height = '380px';
-  frame.onload = () => {
-    if (seq !== bodyRenderSeq) return;
-    try {
-      const h = frame.contentDocument && frame.contentDocument.documentElement.scrollHeight;
-      if (h) frame.style.height = Math.min(Math.max(h + 8, 120), 20000) + 'px';
-    } catch (_) { /* opaque sandbox origin: height arrives via postMessage */ }
-  };
-  frame.srcdoc = safeEmailHTML(html, state.remoteImages, bodyHeightToken);
+  frame.srcdoc = safeEmailHTML(html, state.remoteImages);
   $('dHtml').classList.remove('hidden');
   $('dBody').classList.add('hidden');
   const hints = [];
   if (state.bodyTruncated) hints.push('邮件正文超过大小上限，已截断显示');
-  const remote = hasRemoteImages(html);
+  const remote = typeof state.hasRemoteImages === 'boolean' ? state.hasRemoteImages : hasRemoteImages(html);
   $('loadRemoteImagesBtn').classList.toggle('hidden', !remote || state.remoteImages);
   if (remote && !state.remoteImages) {
     hints.push('为保护隐私，已拦截远程图片');
@@ -321,9 +311,43 @@ function renderBodyView() {
 
 // --- Auth ---
 function showLogin() {
+  if (messageListRequest) { messageListRequest.abort(); messageListRequest = null; }
+  clearTimeout(searchTimer);
+  searchTimer = null;
+  clearSelection(false);
   state.email = '';
   state.account = '';
   state.canSwitch = false;
+  state.isAdmin = false;
+  state.folders = [];
+  state.messages = [];
+  state.total = 0;
+  state.filter = 'all';
+  state.query = '';
+  state.offset = 0;
+  state.stats = {};
+  state.warnings = [];
+  state.selectedId = null;
+  state.selectedIds.clear();
+  state.currentMsg = null;
+  state.mode = 'mail';
+  state.quickView = '';
+  folderNavHTML = '';
+  messageListHTML = '';
+  mailboxList = [];
+  closeMailboxMenu();
+  closeContextMenu(false);
+  closeCurrentDetail();
+  closeMobileSidebar();
+  clearSelection(false);
+  renderBatchBar();
+  if ($('searchInput')) $('searchInput').value = '';
+  if ($('clearSearchBtn')) $('clearSearchBtn').classList.add('hidden');
+  if ($('msgList')) $('msgList').innerHTML = '';
+  if ($('folderCountBadge')) $('folderCountBadge').textContent = '0';
+  if ($('listNotice')) $('listNotice').classList.add('hidden');
+  document.querySelectorAll('.filter-chip').forEach((b) => b.classList.toggle('active', b.dataset.filter === 'all'));
+  if ($('folderNav')) $('folderNav').innerHTML = '';
   $('appView').classList.add('hidden');
   $('loginView').classList.remove('hidden');
   switchLoginTab('login');
@@ -336,10 +360,13 @@ function showApp() {
   $('currentUser').textContent = state.account || state.email;
   $('currentUser').title = '登录账户：' + (state.account || state.email);
   $('userAvatar').textContent = initialsFromEmail(state.account || state.email);
-  $('userAvatar').style.background = avatarColor(state.email);
+  $('userAvatar').style.background = avatarColor(state.account || state.email);
   $('adminNavWrap').classList.toggle('hidden', !state.isAdmin);
   setupMailboxSwitcher();
   showMailMode();
+  loadFolders().catch((err) => {
+    if (state.email) toast('加载邮箱文件夹失败：' + err.message, 'error');
+  });
 }
 
 async function refreshMe(knownMe) {
@@ -353,6 +380,11 @@ async function refreshMe(knownMe) {
   $('storageText').textContent = quota > 0 ? `${formatBytes(used)} / ${formatBytes(quota)}` : formatBytes(used);
   const pct = quota > 0 ? Math.max(1, Math.min(100, (used / quota) * 100)) : 2;
   $('storageBarFill').style.width = pct + '%';
+  const account = state.account || state.email;
+  const viewingOther = !!account && state.email !== account;
+  $('storageLabel').textContent = viewingOther ? '代管邮箱空间' : '邮箱空间';
+  $('storageLabel').title = viewingOther ? `${state.email} 的邮箱空间` : `${state.email || account} 的邮箱空间`;
+  $('storageText').title = `${state.email}：已用 ${formatBytes(used)}${quota > 0 ? ' / 配额 ' + formatBytes(quota) : ''}`;
   return me;
 }
 
@@ -362,6 +394,10 @@ function switchLoginTab(tab) {
   $('registerTabBtn').classList.toggle('active', !isLogin);
   $('loginForm').classList.toggle('hidden', !isLogin);
   $('registerForm').classList.toggle('hidden', isLogin);
+  $('loginForm').inert = !isLogin;
+  $('registerForm').inert = isLogin;
+  $('loginForm').setAttribute('aria-hidden', String(!isLogin));
+  $('registerForm').setAttribute('aria-hidden', String(isLogin));
   $('loginTitle').textContent = isLogin ? '欢迎回来' : '注册新邮箱';
   $('loginSubtitle').textContent = isLogin ? '登录你的 MailGO 邮箱账户' : '使用管理员已开放的域名注册邮箱';
   $('loginErr').textContent = '';
@@ -378,20 +414,14 @@ async function loadRegisterOptions() {
     const o = await api('/api/registration/options');
     $('registerTabBtn').disabled = false;
     const domains = (o.domains || []).map((d) => typeof d === 'string' ? { name: d, registration_enabled: true } : d).filter((d) => d && d.name);
-    const previous = $('registerDomains').querySelector('input[type=checkbox]:checked');
-    const selectedName = previous ? previous.value : (domains[0] ? domains[0].name : '');
-    $('registerDomains').innerHTML = domains.map((d) => `<label class="domain-check">
-      <input type="checkbox" value="${esc(d.name)}" ${d.name === selectedName ? 'checked' : ''}>
-      <span>@${esc(d.name)}${d.registration_enabled === false ? '（暂未开放）' : ''}</span>
-    </label>`).join('') || '<span class="muted small">暂无已配置的邮箱域名</span>';
-    $('registerDomains').querySelectorAll('input[type=checkbox]').forEach((cb) => {
-      cb.onchange = () => {
-        if (!cb.checked) return;
-        $('registerDomains').querySelectorAll('input[type=checkbox]').forEach((other) => {
-          if (other !== cb) other.checked = false;
-        });
-      };
-    });
+    const select = $('registerDomainSelect');
+    const previousSelect = select ? select.value : '';
+    const available = domains.filter((d) => d.registration_enabled !== false);
+    const preferred = available.some((d) => d.name === previousSelect) ? previousSelect : '';
+    const selectedName = preferred || (available[0] ? available[0].name : '');
+    if (select) {
+      select.innerHTML = domains.map((d) => `<option value="${esc(d.name)}" ${d.name === selectedName ? 'selected' : ''} ${d.registration_enabled === false ? 'disabled' : ''}>${esc(d.name)}${d.registration_enabled === false ? '（未开放注册）' : ''}</option>`).join('') || '<option value="">暂无已配置的邮箱域名</option>';
+    }
     hint.textContent = (o.approval_required ? '注册后需管理员审核' : '注册后可直接登录')
       + (o.invite_required ? ' · 需要邀请码' : '')
       + (!o.enabled ? ' · 所选域名提交时会校验是否开放注册' : '');
@@ -406,13 +436,13 @@ $('registerForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   $('registerErr').textContent = '';
   const local = $('registerLocal').value.trim().toLowerCase();
-  const picked = $('registerDomains').querySelector('input[type=checkbox]:checked');
+  const picked = $('registerDomainSelect').value;
   if (!/^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$/.test(local) || local.includes('..')) {
     $('registerErr').textContent = '邮箱名称需为 3-32 位小写字母、数字或 . _ -，且以字母或数字开头结尾';
     return;
   }
   if (!picked) { $('registerErr').textContent = '请选择要注册的域名'; return; }
-  const email = local + '@' + picked.value;
+  const email = local + '@' + picked;
   const pass = $('registerPass').value;
   if (pass.length < 8) { $('registerErr').textContent = '密码长度至少 8 位'; return; }
   if (pass !== $('registerPass2').value) { $('registerErr').textContent = '两次输入的密码不一致'; return; }
@@ -427,11 +457,12 @@ $('registerForm').addEventListener('submit', async (e) => {
     $('registerPass').value = '';
     $('registerPass2').value = '';
     if (data.logged_in) {
-      Object.assign(state, { email: data.email, isAdmin: false, folder: 'INBOX', quickView: '', filter: 'all', query: '' });
+      Object.assign(state, { email: data.email, isAdmin: false, folder: 'INBOX', quickView: '', filter: 'all', query: '', offset: 0, selectedId: null });
       $('searchInput').value = '';
       await refreshMe();
       showApp();
       toast('注册成功，已自动登录');
+      loadMessages();
     } else {
       toast(data.message || '注册成功，请等待管理员审核', 'success', 5200);
       switchLoginTab('login');
@@ -445,52 +476,156 @@ $('registerForm').addEventListener('submit', async (e) => {
   }
 });
 
+let mailboxList = [];
+let mailboxMenuOpen = false;
+let mailboxSwitching = false;
+
+function isMailboxMenuOpen() {
+  return mailboxMenuOpen && !$('mailboxMenu').classList.contains('hidden');
+}
+
+function closeMailboxMenu(returnFocus = false) {
+  mailboxMenuOpen = false;
+  $('mailboxMenu').classList.add('hidden');
+  $('mailboxSwitchBtn').setAttribute('aria-expanded', 'false');
+  if (returnFocus) $('mailboxSwitchBtn').focus();
+}
+
+function updateMailboxTrigger() {
+  const account = state.account || state.email;
+  $('mailboxBtnEmail').textContent = state.email || '';
+  $('mailboxBtnEmail').title = state.email || '';
+  $('mailboxSwitchBtn').title = `当前查看：${state.email}（点击切换邮箱）`;
+  $('mailboxBtnAvatar').textContent = initialsFromEmail(state.email);
+  $('mailboxBtnAvatar').style.background = avatarColor(state.email);
+  const viewingOther = state.email && account && state.email !== account;
+  $('mailboxImpersonateBar').classList.toggle('hidden', !viewingOther);
+  $('ownerAccountLabel').textContent = account;
+  $('backToMyMailboxBtn').title = `返回我的邮箱（${account}）`;
+}
+
+function renderMailboxMenu() {
+  const account = state.account || state.email;
+  $('mailboxMenu').innerHTML = mailboxList.map((em, i) => {
+    const current = em === state.email;
+    const own = em === account;
+    return `<button type="button" role="option" aria-selected="${current}" class="mailbox-option ${current ? 'selected' : ''}" data-mailbox-idx="${i}" title="${esc(em)}">
+      <span class="mailbox-opt-avatar" style="background:${avatarColor(em)}">${esc(initialsFromEmail(em))}</span>
+      <span class="mailbox-opt-text"><span class="mailbox-opt-email">${esc(em)}</span>${own ? '<span class="mailbox-own-tag">我的</span>' : ''}</span>
+      <span class="mailbox-check ${current ? '' : 'placeholder'}" aria-hidden="true">✓</span>
+    </button>`;
+  }).join('');
+  $('mailboxMenu').querySelectorAll('[data-mailbox-idx]').forEach((btn) => {
+    btn.onclick = () => {
+      const target = mailboxList[Number(btn.dataset.mailboxIdx)];
+      closeMailboxMenu(true);
+      switchToMailbox(target);
+    };
+  });
+}
+
+function openMailboxMenu(focusSelected = true) {
+  if (!mailboxList.length || mailboxSwitching) return;
+  renderMailboxMenu();
+  mailboxMenuOpen = true;
+  $('mailboxMenu').classList.remove('hidden');
+  $('mailboxSwitchBtn').setAttribute('aria-expanded', 'true');
+  if (focusSelected) {
+    const selected = $('mailboxMenu').querySelector('.mailbox-option.selected') || $('mailboxMenu').querySelector('.mailbox-option');
+    if (selected) selected.focus();
+  }
+}
+
+$('mailboxSwitchBtn').onclick = () => {
+  if (isMailboxMenuOpen()) closeMailboxMenu(false);
+  else openMailboxMenu(true);
+};
+$('mailboxSwitchBtn').onkeydown = (e) => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    openMailboxMenu(true);
+  }
+};
+$('mailboxMenu').onkeydown = (e) => {
+  const opts = [...$('mailboxMenu').querySelectorAll('.mailbox-option')];
+  if (!opts.length) return;
+  const idx = opts.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const next = e.key === 'ArrowDown' ? (idx + 1) % opts.length : (idx - 1 + opts.length) % opts.length;
+    opts[next].focus();
+  } else if (e.key === 'Home' || e.key === 'End') {
+    e.preventDefault();
+    opts[e.key === 'Home' ? 0 : opts.length - 1].focus();
+  } else if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    if (document.activeElement) document.activeElement.click();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    closeMailboxMenu(true);
+  } else if (e.key === 'Tab') {
+    closeMailboxMenu(false);
+  }
+};
+document.addEventListener('pointerdown', (e) => {
+  if (isMailboxMenuOpen() && !$('mailboxSwitchWrap').contains(e.target)) closeMailboxMenu(false);
+});
+
 async function setupMailboxSwitcher() {
   const wrap = $('mailboxSwitchWrap');
-  const sel = $('mailboxSwitch');
-  if (!state.canSwitch) { wrap.classList.add('hidden'); return; }
+  closeMailboxMenu(false);
+  if (!state.canSwitch || !state.isAdmin) { wrap.dataset.hasAccess = ''; wrap.classList.add('hidden'); return; }
   try {
     const data = await api('/api/mailboxes');
-    const list = data.mailboxes || [];
-    if (!list.includes(state.email)) list.unshift(state.email);
-    const account = state.account || state.email;
-    sel.innerHTML = list.map((em) => `<option value="${esc(em)}" ${em === state.email ? 'selected' : ''}>${esc(em)}${em === account ? '（我的）' : ''}</option>`).join('');
-    const label = wrap.querySelector('label');
-    if (label) label.textContent = '切换查看邮箱';
-    const viewingOther = state.email !== account;
-    $('accountBadge').classList.toggle('hidden', !viewingOther);
-    $('backToMyMailboxBtn').classList.toggle('hidden', !viewingOther);
-    $('ownerAccountLabel').textContent = account;
-    wrap.classList.remove('hidden');
+    const list = [...(data.mailboxes || [])];
+    if (state.email && !list.includes(state.email)) list.unshift(state.email);
+    mailboxList = list;
+    updateMailboxTrigger();
+    wrap.dataset.hasAccess = '1';
+    syncShellLayout();
   } catch (_) {
-    wrap.classList.add('hidden');
+    wrap.dataset.hasAccess = '';
+    syncShellLayout();
   }
 }
 
 async function switchToMailbox(target) {
-  if (!target || target === state.email) return;
+  if (!target || target === state.email || mailboxSwitching) return;
+  closeMailboxMenu(false);
+  closeMobileSidebar();
+  mailboxSwitching = true;
+  $('mailboxSwitchBtn').disabled = true;
+  clearTimeout(searchTimer);
   try {
     await api('/api/switch-mailbox', { method: 'POST', body: { email: target } });
-    toast('已切换到 ' + target);
-    state.folder = 'INBOX';
-    state.quickView = '';
-    state.filter = 'all';
-    state.query = '';
-    state.offset = 0;
-    state.selectedId = null;
-    state.currentMsg = null;
+    if (messageListRequest) { messageListRequest.abort(); messageListRequest = null; }
+    clearSelection(false);
+    state.selectedIds.clear();
+    state.messages = [];
+    messageListHTML = '';
+    closeCurrentDetail();
+    renderMessageList();
+    Object.assign(state, { folder: 'INBOX', quickView: '', filter: 'all', query: '', offset: 0, selectedId: null, currentMsg: null });
     $('searchInput').value = '';
+    const clearBtn = $('clearSearchBtn');
+    if (clearBtn) clearBtn.classList.add('hidden');
     await refreshMe();
     showApp();
     await loadFolders();
     await loadMessages(true);
+    toast('已切换到 ' + target);
   } catch (err) {
     toast(err.message, 'error');
-    $('mailboxSwitch').value = state.email;
+    updateMailboxTrigger();
+    renderFolderNav();
+    loadMessages(true).catch(() => {});
+  } finally {
+    mailboxSwitching = false;
+    $('mailboxSwitchBtn').disabled = false;
   }
 }
 
-$('mailboxSwitch').onchange = () => switchToMailbox($('mailboxSwitch').value);
 $('backToMyMailboxBtn').onclick = () => switchToMailbox(state.account || state.email);
 $('mailWorkspaceBtn').onclick = () => { showMailMode(); closeMobileSidebar(); };
 $('adminBackToMailBtn').onclick = () => showMailMode();
@@ -513,11 +648,13 @@ $('loginForm').addEventListener('submit', async (e) => {
   btn.textContent = '正在登录…';
   try {
     const me = await api('/api/login', { method: 'POST', body: { email: $('loginEmail').value.trim(), 'password': $('loginPass').value } });
-    Object.assign(state, { email: me.email, isAdmin: me.is_admin, folder: 'INBOX', quickView: '', filter: 'all', query: '' });
+    Object.assign(state, { email: me.email, isAdmin: me.is_admin, folder: 'INBOX', quickView: '', filter: 'all', query: '', offset: 0, selectedId: null });
     $('searchInput').value = '';
+    $('clearSearchBtn').classList.add('hidden');
     $('loginPass').value = '';
     await refreshMe();
     showApp();
+    loadMessages();
   } catch (err) {
     $('loginErr').textContent = err.message;
   } finally {
@@ -556,10 +693,25 @@ $('changePassBtn').onclick = async () => {
 };
 
 // --- Folders & views ---
-async function loadFolders() {
-  const data = await api('/api/folders');
-  state.folders = data.folders || [];
-  renderFolderNav();
+let folderLoadPromise = null;
+let folderLoadEmail = '';
+
+function loadFolders() {
+  const requestEmail = state.email;
+  if (folderLoadPromise && folderLoadEmail === requestEmail) return folderLoadPromise;
+  folderLoadEmail = requestEmail;
+  folderLoadPromise = api('/api/folders')
+    .then((data) => {
+      if (state.email !== requestEmail) return;
+      state.folders = data.folders || [];
+      folderNavHTML = '';
+      renderFolderNav();
+    })
+    .finally(() => {
+      folderLoadPromise = null;
+      folderLoadEmail = '';
+    });
+  return folderLoadPromise;
 }
 
 function renderFolderNav() {
@@ -568,24 +720,42 @@ function renderFolderNav() {
   const html = state.folders.map((f) => {
     const isCustom = !['INBOX', 'Sent', 'Drafts', 'Trash'].includes(f.name);
     const active = state.mode === 'mail' && !state.quickView && state.folder === f.name;
-    return `<button class="nav-item ${active ? 'active' : ''}" data-folder="${esc(f.name)}">
+    const delBtn = isCustom
+      ? `<span class="nav-del" role="button" tabindex="0" data-del-folder="${esc(f.name)}" title="删除文件夹「${esc(folderLabel(f.name))}」" aria-label="删除文件夹 ${esc(folderLabel(f.name))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg></span>`
+      : '';
+    return `<button type="button" class="nav-item ${active ? 'active' : ''}" data-folder="${esc(f.name)}" aria-pressed="${active}" title="${esc(folderLabel(f.name))}">
       <span class="nav-ico">${ICONS[folderIcon(f.name)]}</span>
       <span class="nav-label">${esc(folderLabel(f.name))}</span>
+      ${delBtn}
       ${f.unseen ? `<span class="nav-badge">${f.unseen > 99 ? '99+' : f.unseen}</span>` : `<span class="nav-badge soft">${f.total || 0}</span>`}
-      ${isCustom ? `<span class="nav-del icon-btn tiny" data-del-folder="${esc(f.name)}" title="删除文件夹">✕</span>` : ''}
     </button>`;
   }).join('');
   document.querySelectorAll('[data-quickview]').forEach((btn) => {
-    btn.classList.toggle('active', state.mode === 'mail' && state.quickView === btn.dataset.quickview);
+    const active = state.mode === 'mail' && state.quickView === btn.dataset.quickview;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   });
-  $('adminTabBtn').classList.toggle('active', state.mode === 'admin');
-  $('mailWorkspaceBtn').classList.toggle('active', state.mode === 'mail');
+  const inAdmin = state.mode === 'admin';
+  $('adminTabBtn').classList.toggle('active', inAdmin);
+  $('adminTabBtn').setAttribute('aria-pressed', String(inAdmin));
+  $('mailWorkspaceBtn').classList.toggle('active', !inAdmin);
+  $('mailWorkspaceBtn').setAttribute('aria-pressed', String(!inAdmin));
   $('composeBtn').classList.toggle('hidden', state.mode === 'admin');
-  $('mailboxSwitchWrap').classList.toggle('admin-dim', state.mode === 'admin');
+  syncShellLayout();
   if (html === folderNavHTML) return;
   folderNavHTML = html;
   $('folderNav').innerHTML = html;
 
+  const deleteFolder = async (name) => {
+    if (!(await confirmBox('删除文件夹', `确定删除文件夹「${name}」吗？其中的邮件也会被删除。`, '删除'))) return;
+    try {
+      await api('/api/folders?name=' + encodeURIComponent(name), { method: 'DELETE' });
+      if (state.folder === name) state.folder = 'INBOX';
+      await loadFolders();
+      loadMessages();
+      toast('文件夹已删除');
+    } catch (err) { toast(err.message, 'error'); }
+  };
   document.querySelectorAll('#folderNav [data-folder]').forEach((el) => {
     el.onclick = (e) => {
       if (e.target.closest('[data-del-folder]')) return;
@@ -604,15 +774,15 @@ function renderFolderNav() {
   document.querySelectorAll('#folderNav [data-del-folder]').forEach((el) => {
     el.onclick = async (e) => {
       e.stopPropagation();
-      const name = el.dataset.delFolder;
-      if (!(await confirmBox('删除文件夹', `确定删除文件夹「${name}」吗？其中的邮件也会被删除。`, '删除'))) return;
-      try {
-        await api('/api/folders?name=' + encodeURIComponent(name), { method: 'DELETE' });
-        if (state.folder === name) state.folder = 'INBOX';
-        await loadFolders();
-        loadMessages();
-        toast('文件夹已删除');
-      } catch (err) { toast(err.message, 'error'); }
+      e.preventDefault();
+      await deleteFolder(el.dataset.delFolder);
+    };
+    el.onkeydown = async (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        await deleteFolder(el.dataset.delFolder);
+      }
     };
   });
 }
@@ -659,7 +829,36 @@ function showMailMode() {
   document.querySelectorAll('.admin-tab').forEach((b) => b.classList.toggle('active', b.dataset.atab === state.adminTab));
   updateFolderHeader();
   renderFolderNav();
+  syncShellLayout();
 }
+
+function syncShellLayout() {
+  const isAdmin = state.mode === 'admin';
+  const desktopAdmin = isAdmin && window.innerWidth > 860;
+  const mobileAdmin = isAdmin && window.innerWidth <= 860;
+  $('composeBtn').classList.toggle('hidden', isAdmin);
+  $('mailNavScroll').classList.toggle('hidden', isAdmin);
+  $('mailboxSwitchWrap').classList.toggle('hidden', isAdmin || $('mailboxSwitchWrap').dataset.hasAccess !== '1');
+  $('workspaceSwitch').classList.toggle('hidden', !state.isAdmin);
+  $('adminNavWrap').classList.toggle('hidden', !state.isAdmin);
+  $('mailWorkspaceBtn').classList.toggle('active', !isAdmin);
+  $('mailWorkspaceBtn').setAttribute('aria-pressed', String(!isAdmin));
+  $('adminTabBtn').classList.toggle('active', isAdmin);
+  $('adminTabBtn').setAttribute('aria-pressed', String(isAdmin));
+  if (isAdmin) closeMailboxMenu(false);
+  $('sidebarAdminNav').classList.toggle('hidden', !desktopAdmin);
+  const navList = $('adminNavList');
+  if (desktopAdmin) {
+    if (navList.parentElement !== $('sidebarAdminSlot')) $('sidebarAdminSlot').appendChild(navList);
+  } else if (navList.parentElement !== $('adminSubnavHome')) {
+    $('adminSubnavHome').appendChild(navList);
+  }
+  document.body.classList.toggle('mode-admin', isAdmin);
+  if ($('mobileAdminMenuBtn')) $('mobileAdminMenuBtn').classList.toggle('hidden', !mobileAdmin);
+}
+window.addEventListener('resize', () => {
+  if (!$('appView').classList.contains('hidden')) syncShellLayout();
+});
 
 function updateFolderHeader() {
   const title = state.quickView === 'unread' ? '未读邮件' : state.quickView === 'starred' ? '星标邮件' : folderLabel(state.folder);
@@ -687,12 +886,15 @@ async function loadMessages(silent = false) {
     state.messages = data.messages || [];
     state.total = data.total || 0;
     state.stats = data.stats || {};
+    state.warnings = Array.isArray(data.warnings) ? data.warnings : [];
     $('folderCountBadge').textContent = state.total;
     renderMessageList();
     updateFolderNavCounts();
   } catch (e) {
     if (e.name !== 'AbortError' && messageListRequest === controller && !silent) {
       messageListHTML = '';
+      state.warnings = [];
+      renderListNotice();
       $('msgList').innerHTML = `<div class="list-empty"><strong>加载失败</strong>${esc(e.message)}</div>`;
     }
   } finally {
@@ -713,8 +915,17 @@ function updateFolderNavCounts() {
   renderFolderNav();
 }
 
+function renderListNotice() {
+  const notice = $('listNotice');
+  if (!notice) return;
+  const warnings = state.warnings || [];
+  notice.classList.toggle('hidden', !warnings.length);
+  notice.textContent = warnings.join('；');
+}
+
 function renderMessageList() {
   const list = $('msgList');
+  renderListNotice();
   $('listRangeText').textContent = state.total ? `${state.offset + 1}-${Math.min(state.offset + state.limit, state.total)} / 共 ${state.total} 封` : '0 封邮件';
   const page = Math.floor(state.offset / state.limit) + 1;
   const pages = Math.max(1, Math.ceil(state.total / state.limit));
@@ -775,15 +986,7 @@ function renderMessageList() {
   list.querySelectorAll('[data-star]').forEach((btn) => {
     btn.onclick = async (e) => {
       e.stopPropagation();
-      const id = Number(btn.dataset.star);
-      const m = state.messages.find((x) => x.id === id);
-      if (!m) return;
-      const on = !hasFlag(m.flags, '\\Flagged');
-      m.flags = on ? [...m.flags, '\\Flagged'] : m.flags.filter((f) => f !== '\\Flagged');
-      btn.textContent = on ? '★' : '☆';
-      btn.classList.toggle('on', on);
-      try { await api('/api/messages/' + id, { method: 'PATCH', body: { flagged: on } }); }
-      catch (err) { toast(err.message, 'error'); }
+      toggleMessageStar(Number(btn.dataset.star));
     };
   });
   renderBatchBar();
@@ -816,8 +1019,14 @@ $('clearSelectionBtn').onclick = () => clearSelection();
 async function batchAction(action, value) {
   const ids = [...state.selectedIds];
   if (!ids.length) return;
+  if (action === 'delete' && state.folder === 'Trash') {
+    if (!(await confirmBox('彻底删除邮件', '已选邮件位于「已删除」，彻底删除后无法恢复，确定继续吗？', '彻底删除'))) return;
+  }
   try {
     await api('/api/messages/batch', { method: 'POST', body: { ids, action, value: value || '' } });
+    if (state.currentMsg && ids.includes(state.currentMsg.id)) {
+      if (action === 'delete' || (action === 'move' && state.currentMsg.folder !== value)) closeCurrentDetail();
+    }
     clearSelection(false);
     await loadMessages(true);
     toast('批量操作已完成');
@@ -879,6 +1088,8 @@ async function openMessage(id) {
   if (state.folder === 'Drafts' && !state.quickView && !state.query) {
     return openDraft(Number(id));
   }
+  const scrollBox = document.querySelector('#msgDetail .detail-scroll');
+  if (scrollBox) scrollBox.scrollTop = 0;
   state.selectedId = Number(id);
   state.remoteImages = false;
   document.querySelectorAll('.msg-item').forEach((el) => el.classList.toggle('active', Number(el.dataset.id) === state.selectedId));
@@ -886,6 +1097,8 @@ async function openMessage(id) {
   $('emptyRead').classList.add('hidden');
   $('msgDetail').classList.remove('hidden');
   $('dSubject').textContent = '加载中…';
+  $('msgDetail').classList.add('detail-loading');
+  $('msgDetail').setAttribute('aria-busy', 'true');
   try {
     const m = await api('/api/messages/' + id);
     if (state.selectedId !== Number(id)) return;
@@ -895,10 +1108,12 @@ async function openMessage(id) {
     $('prevMsgBtn').disabled = posIdx <= 0;
     $('nextMsgBtn').disabled = posIdx === -1 || posIdx >= state.messages.length - 1;
     const rawHtml = (m.html || '').trim();
-    const plainText = m.body || (rawHtml ? extractTextFromHTML(rawHtml) : '');
+    const htmlInfo = analyzeEmailHTML(rawHtml, !m.body);
+    const plainText = m.body || (rawHtml ? htmlInfo.text : '');
     state.plainBody = plainText;
     state.bodyTruncated = !!m.body_truncated;
-    state.htmlBody = htmlHasVisibleContent(rawHtml) ? rawHtml : plainTextToEmailHTML(plainText || '(无正文内容)');
+    state.hasRemoteImages = htmlInfo.hasRemote;
+    state.htmlBody = htmlInfo.hasVisible ? rawHtml : plainTextToEmailHTML(plainText || '(无正文内容)');
     $('dSubject').textContent = m.subject || '(无主题)';
     $('dFromName').textContent = m.from || '未知发件人';
     $('dFromAddr').textContent = '';
@@ -933,7 +1148,13 @@ async function openMessage(id) {
       loadFolders().catch(() => {});
     }
   } catch (e) {
+    if (state.selectedId === Number(id)) closeCurrentDetail();
     toast(e.message, 'error');
+  } finally {
+    if (state.selectedId === Number(id)) {
+      $('msgDetail').classList.remove('detail-loading');
+      $('msgDetail').removeAttribute('aria-busy');
+    }
   }
 }
 
@@ -972,6 +1193,89 @@ function updateStarBtn(m) {
   $('starMsgBtn').classList.toggle('active-star', on);
 }
 
+function syncListItemFlags(id, flags, removeRow) {
+  const node = document.querySelector(`.msg-item[data-id="${id}"]`);
+  const seen = hasFlag(flags, '\\Seen');
+  const starred = hasFlag(flags, '\\Flagged');
+  if (removeRow) {
+    if (!node && !state.messages.some((item) => item.id === id)) return;
+    if (node) node.remove();
+    state.messages = state.messages.filter((item) => item.id !== id);
+    state.selectedIds.delete(id);
+    messageListHTML = '';
+    state.total = Math.max(0, state.total - 1);
+    state.offset = Math.min(state.offset, Math.max(0, (Math.ceil(state.total / state.limit) - 1) * state.limit));
+    $('listRangeText').textContent = state.total ? `${state.offset + 1}-${Math.min(state.offset + state.limit, state.total)} / 共 ${state.total} 封` : '0 封邮件';
+    $('folderCountBadge').textContent = state.total;
+    $('pageIndicator').textContent = `${Math.floor(state.offset / state.limit) + 1}/${Math.max(1, Math.ceil(state.total / state.limit))}`;
+    $('prevPageBtn').disabled = state.offset <= 0;
+    $('nextPageBtn').disabled = state.offset + state.limit >= state.total;
+    renderBatchBar();
+    syncSelectAllBox();
+    if (!state.messages.length && !state.query) renderMessageList();
+    return;
+  }
+  if (!node) return;
+  node.classList.toggle('unread', !seen);
+  const dot = node.querySelector('.unread-dot');
+  if (!seen && !dot) {
+    const row = document.createElement('span');
+    row.className = 'unread-dot';
+    node.querySelector('.msg-subj-row')?.prepend(row);
+  } else if (seen && dot) dot.remove();
+  const starBtn = node.querySelector('.msg-star');
+  if (starBtn) {
+    starBtn.textContent = starred ? '★' : '☆';
+    starBtn.classList.toggle('on', starred);
+  }
+  messageListHTML = '';
+}
+
+const starPending = new Map();
+
+async function toggleMessageStar(id) {
+  if (!id || starPending.has(id)) return;
+  const item = state.messages.find((x) => x.id === id);
+  const detailMsg = state.currentMsg && state.currentMsg.id === id ? state.currentMsg : null;
+  const currentFlags = (detailMsg || item || {}).flags || [];
+  const on = !hasFlag(currentFlags, '\\Flagged');
+  const prevFlags = [...currentFlags];
+  const nextFlags = on ? [...prevFlags.filter((f) => f !== '\\Flagged'), '\\Flagged'] : prevFlags.filter((f) => f !== '\\Flagged');
+  const token = Symbol('star');
+  starPending.set(id, token);
+  if (item) item.flags = nextFlags;
+  if (detailMsg) {
+    detailMsg.flags = nextFlags;
+    updateStarBtn(detailMsg);
+  }
+  syncListItemFlags(id, nextFlags, false);
+  try {
+    await api('/api/messages/' + id, { method: 'PATCH', body: { flagged: on } });
+    if (starPending.get(id) !== token) return;
+    if (!on) {
+      state.selectedIds.delete(id);
+      renderBatchBar();
+      syncSelectAllBox();
+    }
+    if (state.filter === 'starred' && !on) {
+      syncListItemFlags(id, nextFlags, true);
+      loadFolders().catch(() => {});
+    }
+  } catch (e) {
+    if (starPending.get(id) === token) {
+      if (item) item.flags = [...prevFlags];
+      if (detailMsg && state.currentMsg === detailMsg) {
+        detailMsg.flags = [...prevFlags];
+        updateStarBtn(detailMsg);
+      }
+      syncListItemFlags(id, prevFlags, false);
+      toast(e.message, 'error');
+    }
+  } finally {
+    if (starPending.get(id) === token) starPending.delete(id);
+  }
+}
+
 $('loadRemoteImagesBtn').onclick = () => { state.remoteImages = true; renderBodyView(); };
 
 $('backToListBtn').onclick = () => {
@@ -981,49 +1285,56 @@ $('backToListBtn').onclick = () => {
 
 $('starMsgBtn').onclick = async () => {
   if (!state.currentMsg) return;
-  const on = !hasFlag(state.currentMsg.flags, '\\Flagged');
-  state.currentMsg.flags = on ? [...state.currentMsg.flags, '\\Flagged'] : state.currentMsg.flags.filter((f) => f !== '\\Flagged');
-  updateStarBtn(state.currentMsg);
-  try { await api('/api/messages/' + state.currentMsg.id, { method: 'PATCH', body: { flagged: on } }); } catch (e) { toast(e.message, 'error'); }
-  loadMessages(true);
+  toggleMessageStar(state.currentMsg.id);
 };
 
 $('markUnreadBtn').onclick = async () => {
   if (!state.currentMsg) return;
-  const id = state.currentMsg.id;
+  const m = state.currentMsg;
+  const id = m.id;
   try {
     await api('/api/messages/' + id, { method: 'PATCH', body: { seen: false } });
-    state.currentMsg = null;
-    closeCurrentDetail();
-    await loadMessages(true);
+    m.flags = (m.flags || []).filter((f) => f !== '\\Seen');
+    const item = state.messages.find((x) => x.id === id);
+    if (item) item.flags = [...m.flags];
+    syncListItemFlags(id, m.flags, false);
+    loadFolders().catch(() => {});
     toast('已标为未读');
   } catch (e) { toast(e.message, 'error'); }
 };
 
 $('moveMsgBtn').onclick = () => {
   if (!state.currentMsg) return;
-  const id = state.currentMsg.id;
+  moveMessageWithPrompt(state.currentMsg.id, true);
+};
+
+function moveMessageWithPrompt(id, closeDetailOnSuccess = false) {
   pickFolderDialog('移动邮件到…', async (dest) => {
     await api('/api/messages/' + id + '/move', { method: 'POST', body: { folder: dest } });
-    closeCurrentDetail();
+    state.selectedIds.delete(id);
+    if (closeDetailOnSuccess && state.currentMsg && state.currentMsg.id === id) closeCurrentDetail();
     await loadMessages(true);
+    syncSelectAllBox();
     toast('邮件已移动到「' + folderLabel(dest) + '」');
   });
-};
+}
 
 $('deleteMsgBtn').onclick = () => deleteCurrentMessage(false);
 
-async function deleteCurrentMessage(permanent) {
-  if (!state.currentMsg) return;
-  const id = state.currentMsg.id;
-  const m = state.currentMsg;
-  if (permanent || m.folder === 'Trash') {
+async function deleteCurrentMessage(permanent, target = state.currentMsg) {
+  const m = target || state.currentMsg;
+  if (!m) return;
+  const id = m.id;
+  const isPermanent = permanent || m.folder === 'Trash';
+  if (isPermanent) {
     if (!(await confirmBox('彻底删除邮件', '彻底删除后无法恢复，确定继续吗？', '彻底删除'))) return;
   }
   try {
-    const r = await api('/api/messages/' + id + (permanent || m.folder === 'Trash' ? '?permanent=1' : ''), { method: 'DELETE' });
-    closeCurrentDetail();
+    const r = await api('/api/messages/' + id + (isPermanent ? '?permanent=1' : ''), { method: 'DELETE' });
+    state.selectedIds.delete(id);
+    if (state.currentMsg && state.currentMsg.id === id) closeCurrentDetail();
     await loadMessages(true);
+    syncSelectAllBox();
     toast(r.permanent ? '邮件已彻底删除' : '邮件已移入「已删除」');
   } catch (e) { toast(e.message, 'error'); }
 }
@@ -1376,26 +1687,72 @@ function openAdminMode() {
   $('mailNavScroll').classList.add('hidden');
   closeMobileSidebar();
   renderFolderNav();
+  syncShellLayout();
   loadAdminTab();
 }
 $('adminRefreshBtn').onclick = () => loadAdminTab();
 
+let adminRenderSeq = 0;
+let currentAdminRun = { tab: '', seq: 0 };
+
+function applyAdminTableLabels(root = $('adminContent')) {
+  root.querySelectorAll('.data-table tbody').forEach((tbody) => {
+    const labels = [...tbody.closest('table').querySelectorAll('thead th')].map((th) => th.textContent.trim());
+    tbody.querySelectorAll('tr').forEach((tr) => {
+      [...tr.children].forEach((td, i) => { if (labels[i] && !td.dataset.label) td.dataset.label = labels[i]; });
+    });
+  });
+}
+
+function reloadAdminTab(tab = state.adminTab) {
+  if (state.adminTab !== tab || state.mode !== 'admin') return Promise.resolve();
+  return loadAdminTab();
+}
+
+function adminRunIsCurrent(ctx) {
+  return ctx && state.mode === 'admin' && state.adminTab === ctx.tab && adminRenderSeq === ctx.seq;
+}
+
 function loadAdminTab() {
+  const seq = ++adminRenderSeq;
+  const requestedTab = state.adminTab;
+  const ctx = { tab: requestedTab, seq };
   document.querySelectorAll('.admin-tab').forEach((b) => b.classList.toggle('active', b.dataset.atab === state.adminTab));
   const meta = ADMIN_META[state.adminTab] || ADMIN_META.overview;
   $('adminPageTitle').textContent = meta[0];
   $('adminPageDesc').textContent = meta[1];
+  const content = $('adminContent');
+  content.classList.add('admin-content-loading');
+  content.setAttribute('aria-busy', 'true');
+  if (!content.children.length) {
+    content.innerHTML = '<div class="card admin-loading-card"><span class="loading-spinner"></span><span>正在加载…</span></div>';
+  }
   const map = { overview: renderAdminOverview, users: renderAdminUsers, domains: renderAdminDomains, queue: renderAdminQueue, notify: renderAdminNotify, backups: renderAdminBackups };
-  (map[state.adminTab] || renderAdminOverview)();
+  currentAdminRun = ctx;
+  return Promise.resolve((map[requestedTab] || renderAdminOverview)(ctx)).finally(() => {
+    if (state.adminTab !== requestedTab || seq !== adminRenderSeq) return;
+    content.classList.remove('admin-content-loading');
+    content.removeAttribute('aria-busy');
+    applyAdminTableLabels(content);
+  });
 }
 
 function adminErr(e) {
-  $('adminContent').innerHTML = `<div class="card"><p class="danger-text">加载失败：${esc(e.message)}</p></div>`;
+  const content = $('adminContent');
+  content.classList.remove('admin-content-loading');
+  content.removeAttribute('aria-busy');
+  content.innerHTML = `<div class="card admin-error-card" role="alert"><p class="danger-text">加载失败：${esc(e.message)}</p><button type="button" class="btn ghost sm" id="adminRetryBtn">重新加载</button></div>`;
+  $('adminRetryBtn').onclick = () => loadAdminTab();
 }
 
-async function renderAdminOverview() {
+async function renderAdminOverview(ctx = currentAdminRun) {
   try {
-    const s = await api('/api/admin/stats');
+    await waitForPendingBackupSettingsSave();
+    const [s, backupSettings] = await Promise.all([
+      api('/api/admin/stats'),
+      api('/api/admin/backup-settings'),
+    ]);
+    if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
       <div class="stat-grid">
         <div class="stat-card"><div class="stat-label">邮箱账户</div><div class="stat-value">${s.users}</div><div class="stat-sub">本地用户总数</div></div>
@@ -1410,8 +1767,18 @@ async function renderAdminOverview() {
           <div class="kv-row"><span>TLS / STARTTLS</span><span class="tag ${s.tls_enabled ? 'green' : 'amber'}">${s.tls_enabled ? '已启用' : '未配置'}</span></div>
           <div class="kv-row"><span>DKIM 签名</span><span class="tag ${s.dkim_enabled ? 'green' : 'amber'}">${s.dkim_enabled ? '已启用' : '未配置'}</span></div>
           <div class="kv-row"><span>智能中继 (RELAY_HOST)</span><strong>${s.relay_host ? esc(s.relay_host) : '直连对方 MX'}</strong></div>
-          <div class="kv-row"><span>自动备份间隔</span><strong>${esc(s.backup_interval)}</strong></div>
-          <div class="kv-row"><span>备份保留份数</span><strong>${s.backup_keep === 0 ? '全部保留' : s.backup_keep + ' 份'}</strong></div>
+        </div>
+        <div class="backup-policy-section">
+          <div class="backup-policy-section-head">
+            <h4>自动备份策略</h4>
+            <span class="muted small">保存后重新计算下一次自动备份时间</span>
+          </div>
+          ${backupSettingsEditorHTML(backupSettings, {
+            interval: 'admOverviewBackupIntervalValue',
+            unit: 'admOverviewBackupIntervalUnit',
+            keep: 'admOverviewBackupKeep',
+            save: 'admOverviewSaveBackupSettingsBtn',
+          })}
         </div>
       </div>
       <div class="card">
@@ -1423,28 +1790,66 @@ async function renderAdminOverview() {
         </div>
         <p class="muted small">客户端登录用户名为完整邮箱地址。若启用 TLS 证书，客户端请开启 SSL/TLS 或 STARTTLS。</p>
       </div>`;
-  } catch (e) { adminErr(e); }
+    bindBackupSettingsEditor($('adminContent'), backupSettings, ctx);
+  } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
 
-async function renderAdminUsers() {
+function regInviteUsageText(reg) {
+  if (!reg || !reg.invite_code) return '当前未启用邀请码（留空则不校验邀请码）；设置邀请码后“单码可用次数”才会生效。';
+  const used = Number(reg.invite_used || 0);
+  const limit = Number(reg.invite_limit || 0);
+  if (limit > 0) return `当前邀请码已用 ${used} / ${limit} 人，剩余 ${reg.invite_remaining ?? Math.max(0, limit - used)} 人。`;
+  return `当前邀请码已用 ${used} 人，当前不限可用次数。`;
+}
+
+async function renderAdminUsers(ctx = currentAdminRun) {
   try {
     const [users, reg, allDomains] = await Promise.all([api('/api/admin/users'), api('/api/admin/registration'), api('/api/admin/domains')]);
+    if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
       <div class="card">
         <div class="card-head"><h3>自助注册限制</h3><span class="muted small">是否开放注册只由「域名与 DNS」中勾选的域名决定</span></div>
-        <div class="form-row">
-          <label class="check-label"><input type="checkbox" id="regApproval" ${reg.approval_required ? 'checked' : ''}> 注册后需管理员审核</label>
-          <input id="regInvite" placeholder="邀请码（留空则不需要）" value="${esc(reg.invite_code || '')}">
-          <input id="regMaxUsers" type="number" min="0" placeholder="用户总数上限（0 不限）" value="${reg.max_users || 0}">
-          <button id="admSaveRegBtn" class="btn primary">保存限制条件</button>
+        <div class="reg-settings-grid">
+          <section class="reg-settings-group">
+            <div class="reg-settings-group-head">
+              <strong>邀请码</strong>
+              <span class="muted small">留空不启用</span>
+            </div>
+            <div class="reg-invite-row">
+              <label class="reg-field reg-invite-code-field">
+                <span class="reg-field-label">邀请码</span>
+                <input id="regInvite" type="text" maxlength="64" autocomplete="off" placeholder="留空则不需要邀请码" value="${esc(reg.invite_code || '')}">
+              </label>
+              <button id="regGenInviteBtn" class="btn ghost reg-invite-gen-btn" type="button">随机生成</button>
+              <label class="reg-field reg-invite-uses-field">
+                <span class="reg-field-label">单码可用次数（0 不限）</span>
+                <input id="regInviteLimit" type="number" min="0" max="100000" step="1" value="${reg.invite_limit ?? 0}">
+              </label>
+            </div>
+            <p id="regInviteUsage" class="muted small reg-usage-text">${regInviteUsageText(reg)}</p>
+          </section>
+          <section class="reg-settings-group">
+            <div class="reg-settings-group-head">
+              <strong>人数上限与审核</strong>
+              <span class="muted small">独立于邀请码</span>
+            </div>
+            <div class="reg-account-row">
+              <label class="reg-field reg-max-users-field">
+                <span class="reg-field-label">用户总数上限（0 不限）</span>
+                <input id="regMaxUsers" type="number" min="0" step="1" value="${reg.max_users ?? 0}">
+              </label>
+              <label class="check-label reg-approval-label"><input type="checkbox" id="regApproval" ${reg.approval_required ? 'checked' : ''}> 注册后需管理员审核</label>
+              <button id="admSaveRegBtn" class="btn primary reg-save-btn" type="button">保存注册设置</button>
+            </div>
+          </section>
         </div>
-        <div class="form-row" style="margin-top:10px">
+        <div class="form-row" style="margin-top:12px">
           <span class="muted small">当前开放注册的域名：${(allDomains || []).filter((d) => d.registration_enabled).map((d) => esc(d.name)).join('、') || '无（登录页仍可进入注册，提交时提示未开放）'}</span>
           <div class="spacer"></div>
           <button id="regOpenAllBtn" class="btn ghost sm">全部域名开放注册</button>
           <button id="regCloseAllBtn" class="btn ghost sm">全部关闭</button>
         </div>
-        <p class="muted small" style="margin:8px 0 0">限制：邮箱前缀 3-32 位，禁用 admin/postmaster 等保留名；密码至少 8 位且含字母和数字；同一 IP 每小时最多创建 3 个账号；可叠加邀请码、管理员审核与用户总数上限。</p>
+        <p class="muted small" style="margin:8px 0 0">单码可用次数指同一个邀请码可成功注册的人数，0 表示不限；随机生成会立即保存并替换当前邀请码。限制：邮箱前缀 3-32 位，禁用 admin/postmaster 等保留名；密码至少 8 位且含字母和数字；同一 IP 每小时最多创建 3 个账号。</p>
       </div>
       <div class="card">
         <div class="card-head"><h3>创建新邮箱用户</h3></div>
@@ -1474,18 +1879,66 @@ async function renderAdminUsers() {
           </tr>`).join('')}</tbody>
         </table></div>
       </div>`;
+    const readNonNegativeInt = (input, label, max) => {
+      const raw = input.value.trim();
+      if (raw === '') {
+        toast(`${label}不能为空；如需不限请明确填 0`, 'error');
+        input.focus();
+        return null;
+      }
+      const value = Number(raw);
+      if (!Number.isSafeInteger(value) || value < 0 || (max !== undefined && value > max)) {
+        toast(max !== undefined ? `${label}需为 0-${max} 的整数（0 表示不限）` : `${label}需为非负整数（0 表示不限）`, 'error');
+        input.focus();
+        return null;
+      }
+      return value;
+    };
     $('admSaveRegBtn').onclick = async () => {
+      const inviteLimit = readNonNegativeInt($('regInviteLimit'), '单码可用次数', 100000);
+      if (inviteLimit === null) return;
+      const maxUsers = readNonNegativeInt($('regMaxUsers'), '用户总数上限');
+      if (maxUsers === null) return;
+      const inviteCode = $('regInvite').value.trim();
       try {
         await api('/api/admin/registration', {
           method: 'PUT',
           body: {
             approval_required: $('regApproval').checked,
-            invite_code: $('regInvite').value.trim(),
-            max_users: Number($('regMaxUsers').value) || 0,
+            invite_code: inviteCode,
+            invite_limit: inviteCode ? inviteLimit : 0,
+            max_users: maxUsers,
           },
         });
-        toast('注册限制条件已保存');
+        toast('注册设置已保存');
+        reloadAdminTab('users');
       } catch (e) { toast(e.message, 'error'); }
+    };
+    $('regGenInviteBtn').onclick = async () => {
+      const btn = $('regGenInviteBtn');
+      const limitInput = $('regInviteLimit');
+      const uses = readNonNegativeInt(limitInput, '单码可用次数', 100000);
+      if (uses === null) return;
+      if (reg.invite_code && !(await confirmBox(
+        '生成并替换邀请码',
+        `继续将立即生成并保存一个 12 位新邀请码（单码可用次数 ${uses === 0 ? '不限' : uses + ' 人'}），当前邀请码会立刻失效，旧码的已用份数不会保留。确定继续吗？`,
+        '生成并替换'
+      ))) return;
+      btn.disabled = true;
+      try {
+        const generated = await api('/api/admin/registration/invite', { method: 'POST', body: { uses } });
+        $('regInvite').value = generated.invite_code;
+        limitInput.value = generated.invite_limit;
+        reg.invite_code = generated.invite_code;
+        reg.invite_limit = generated.invite_limit;
+        reg.invite_used = 0;
+        reg.invite_remaining = generated.invite_remaining;
+        $('regInviteUsage').textContent = regInviteUsageText({
+          invite_code: generated.invite_code, invite_limit: generated.invite_limit, invite_used: 0, invite_remaining: generated.invite_remaining,
+        });
+        toast('邀请码已生成并保存');
+      } catch (e) { toast(e.message, 'error'); }
+      finally { btn.disabled = false; }
     };
     async function setAllDomainsRegistration(open) {
       if (!allDomains.length) { toast('尚未添加任何域名', 'warn'); return; }
@@ -1494,7 +1947,7 @@ async function renderAdminUsers() {
           await api('/api/admin/domains/' + encodeURIComponent(d.name), { method: 'PATCH', body: { registration_enabled: open } });
         }
         toast(open ? '已全部开放域名注册' : '已全部关闭域名注册；登录页仍可进入注册，但提交时会提示该域名未开放');
-        renderAdminUsers();
+        reloadAdminTab('users');
       } catch (e) { toast(e.message, 'error'); }
     }
     $('regOpenAllBtn').onclick = () => setAllDomainsRegistration(true);
@@ -1504,7 +1957,7 @@ async function renderAdminUsers() {
         try {
           await api('/api/admin/users/' + encodeURIComponent(btn.dataset.approveUser), { method: 'PATCH', body: { status: 'active' } });
           toast('已通过审核');
-          renderAdminUsers();
+          reloadAdminTab('users');
         } catch (e) { toast(e.message, 'error'); }
       };
     });
@@ -1514,7 +1967,7 @@ async function renderAdminUsers() {
         try {
           await api('/api/admin/users/' + encodeURIComponent(btn.dataset.toggleUser), { method: 'PATCH', body: { status: next } });
           toast(next === 'disabled' ? '账号已禁用' : '账号已启用');
-          renderAdminUsers();
+          reloadAdminTab('users');
         } catch (e) { toast(e.message, 'error'); }
       };
     });
@@ -1522,14 +1975,14 @@ async function renderAdminUsers() {
       try {
         await api('/api/admin/users', { method: 'POST', body: { email: $('admNewEmail').value.trim(), 'password': $('admNewPass').value, is_admin: $('admNewAdmin').checked } });
         toast('用户创建成功');
-        renderAdminUsers();
+        reloadAdminTab('users');
       } catch (e) { toast(e.message, 'error'); }
     };
     document.querySelectorAll('[data-del-user]').forEach((btn) => {
       btn.onclick = async () => {
         const em = btn.dataset.delUser;
         if (!(await confirmBox('删除邮箱账户', `将永久删除账户 ${em} 及其所有邮件文件，确定吗？`, '永久删除'))) return;
-        try { await api('/api/admin/users/' + encodeURIComponent(em), { method: 'DELETE' }); toast('用户已删除'); renderAdminUsers(); }
+        try { await api('/api/admin/users/' + encodeURIComponent(em), { method: 'DELETE' }); toast('用户已删除'); reloadAdminTab('users'); }
         catch (e) { toast(e.message, 'error'); }
       };
     });
@@ -1553,16 +2006,17 @@ async function renderAdminUsers() {
             body: { 'password': vals[0] || '', quota_mb: Number(vals[1]) || 0, is_admin: !!vals[2] },
           });
           toast('用户信息已更新');
-          renderAdminUsers();
+          reloadAdminTab('users');
         } catch (e) { toast(e.message, 'error'); }
       };
     });
-  } catch (e) { adminErr(e); }
+  } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
 
-async function renderAdminDomains() {
+async function renderAdminDomains(ctx = currentAdminRun) {
   try {
     const domains = await api('/api/admin/domains');
+    if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
       <div class="card">
         <div class="card-head"><h3>添加邮件域名</h3></div>
@@ -1581,7 +2035,7 @@ async function renderAdminDomains() {
             <td>${d.user_count}</td>
             <td>${d.dkim_enabled ? `<span class="tag green">已生成</span><div class="muted small">${esc(d.dkim_selector || 'mailgo')}._domainkey</div>` : '<span class="tag amber">未生成</span>'}</td>
             <td><label class="check-label"><input type="checkbox" data-reg-domain="${esc(d.name)}" ${d.registration_enabled ? 'checked' : ''}> 允许</label></td>
-            <td>${formatDateShort(d.created_at)}</td>
+            <td style="white-space:nowrap">${formatDateYMD(d.created_at)}</td>
             <td style="text-align:right;white-space:nowrap">
               <button class="btn ghost sm" data-dns="${esc(d.name)}">DNS 指引</button>
               <button class="btn ghost sm" data-check-dns="${esc(d.name)}">检测解析</button>
@@ -1594,13 +2048,13 @@ async function renderAdminDomains() {
       <div id="dnsCheckBox"></div>
       <div id="dnsGuideBox"></div>`;
     $('admAddDomainBtn').onclick = async () => {
-      try { await api('/api/admin/domains', { method: 'POST', body: { domain: $('admNewDomain').value.trim() } }); toast('域名已添加'); renderAdminDomains(); }
+      try { await api('/api/admin/domains', { method: 'POST', body: { domain: $('admNewDomain').value.trim() } }); toast('域名已添加'); reloadAdminTab('domains'); }
       catch (e) { toast(e.message, 'error'); }
     };
     document.querySelectorAll('[data-del-domain]').forEach((btn) => {
       btn.onclick = async () => {
         if (!(await confirmBox('删除域名', '删除域名不会删除已有用户，但可能无法继续接收发往该域名的邮件。确定删除吗？', '删除'))) return;
-        try { await api('/api/admin/domains/' + encodeURIComponent(btn.dataset.delDomain), { method: 'DELETE' }); renderAdminDomains(); }
+        try { await api('/api/admin/domains/' + encodeURIComponent(btn.dataset.delDomain), { method: 'DELETE' }); reloadAdminTab('domains'); }
         catch (e) { toast(e.message, 'error'); }
       };
     });
@@ -1617,7 +2071,7 @@ async function renderAdminDomains() {
         try {
           await api('/api/admin/domains/' + encodeURIComponent(domain) + '/dkim', { method: 'POST', body: { selector: 'mailgo' } });
           toast('DKIM 密钥已生成，请将新的 TXT 记录添加到 DNS');
-          await renderAdminDomains();
+          await reloadAdminTab('domains');
           await showDNSGuide(domain);
           $('dnsGuideBox').scrollIntoView({ behavior: 'smooth', block: 'start' });
         } catch (e) { toast(e.message, 'error'); }
@@ -1634,7 +2088,7 @@ async function renderAdminDomains() {
       };
     });
     if (domains.length) await showDNSGuide(domains[0].name);
-  } catch (e) { adminErr(e); }
+  } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
 
 async function showDNSGuide(domain) {
@@ -1679,11 +2133,12 @@ async function showDNSCheck(domain) {
   }
 }
 
-async function renderAdminQueue() {
+async function renderAdminQueue(ctx = currentAdminRun) {
   try {
     const data = await api('/api/admin/queue?limit=100');
     const st = Object.assign({ pending: 0, retrying: 0, in_progress: 0, failed: 0, partial: 0, delivered: 0, unknown: 0 }, data.stats || {});
     const items = data.items || [];
+    if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
       <div class="stat-grid">
         <div class="stat-card"><div class="stat-label">等待投递 / 重试</div><div class="stat-value">${st.pending + st.retrying}</div></div>
@@ -1727,110 +2182,444 @@ async function renderAdminQueue() {
       </div>`;
     document.querySelectorAll('[data-retry-q]').forEach((btn) => {
       btn.onclick = async () => {
-        try { await api(`/api/admin/queue/${btn.dataset.retryQ}/retry`, { method: 'POST' }); toast('已加入立即投递队列'); setTimeout(renderAdminQueue, 600); }
+        try { await api(`/api/admin/queue/${btn.dataset.retryQ}/retry`, { method: 'POST' }); toast('已加入立即投递队列'); setTimeout(() => { if (state.mode === 'admin' && state.adminTab === 'queue') reloadAdminTab('queue'); }, 600); }
         catch (e) { toast(e.message, 'error'); }
       };
     });
     document.querySelectorAll('[data-del-q]').forEach((btn) => {
       btn.onclick = async () => {
         if (!(await confirmBox('移除外发任务', '删除后该邮件将不会继续投递给外部收件人，确定删除吗？', '删除'))) return;
-        try { await api('/api/admin/queue/' + btn.dataset.delQ, { method: 'DELETE' }); toast('队列任务已删除'); renderAdminQueue(); }
+        try { await api('/api/admin/queue/' + btn.dataset.delQ, { method: 'DELETE' }); toast('队列任务已删除'); reloadAdminTab('queue'); }
         catch (e) { toast(e.message, 'error'); }
       };
     });
-  } catch (e) { adminErr(e); }
+  } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
 
-async function renderAdminNotify() {
+async function renderAdminNotify(ctx = currentAdminRun) {
   try {
-    const c = await api('/api/admin/notify');
-    const provider = c.provider || 'bark';
+    const loaded = await api('/api/admin/notify');
+    const channels = [
+      { id: 'bark', title: 'Bark', desc: 'iPhone 系统推送', icon: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>', color: '#f59e0b', fields: ['barkUrl'] },
+      { id: 'wecom', title: '企业微信', desc: '推送到企业微信群', icon: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 12.5h5"/>', color: '#2aae67', fields: ['wecomUrl'] },
+      { id: 'dingtalk', title: '钉钉', desc: '推送到钉钉群', icon: '<path d="M3 11l18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>', color: '#1e88e5', fields: ['dingtalkUrl', 'dingtalkSecret'] },
+      { id: 'feishu', title: '飞书', desc: '推送到飞书群', icon: '<path d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5z"/><line x1="16" y1="8" x2="2" y2="22"/><line x1="17.5" y1="15" x2="9" y2="15"/>', color: '#3370ff', fields: ['feishuUrl', 'feishuSecret'] },
+      { id: 'telegram', title: 'Telegram', desc: 'Telegram 机器人推送', icon: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>', color: '#2aabee', fields: ['telegramToken', 'telegramChat'] },
+      { id: 'webhook', title: 'Webhook', desc: '推送到你自己的服务', icon: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>', color: '#8b5cf6', fields: ['webhookUrl'] },
+    ];
+    const fieldKeys = {
+      barkUrl: 'bark_url', feishuUrl: 'feishu_url', feishuSecret: 'feishu_secret',
+      telegramToken: 'telegram_token', telegramChat: 'telegram_chat_id',
+      webhookUrl: 'webhook_url', wecomUrl: 'wecom_url',
+      dingtalkUrl: 'dingtalk_url', dingtalkSecret: 'dingtalk_secret',
+    };
+    const defaults = Object.fromEntries(channels.map((ch) => [ch.id, ch.title]));
+    const optionalFields = new Set(['feishuSecret', 'dingtalkSecret']);
+    const fromRow = (row) => ({
+      enabled: !!row.enabled,
+      provider: row.provider || 'bark',
+      name: row.name || '',
+      bark_url: row.bark_url || '',
+      feishu_url: row.feishu_url || '',
+      feishu_secret: row.feishu_secret || '',
+      telegram_token: row.telegram_token || '',
+      telegram_chat_id: row.telegram_chat_id || '',
+      webhook_url: row.webhook_url || '',
+      wecom_url: row.wecom_url || '',
+      dingtalk_url: row.dingtalk_url || '',
+      dingtalk_secret: row.dingtalk_secret || '',
+    });
+    const pickChannel = (provider, row) => {
+      const ch = channels.find((item) => item.id === provider);
+      const data = fromRow(row || {});
+      if (!row) {
+        ch.fields.forEach((id) => { data[fieldKeys[id]] = loaded[fieldKeys[id]] || ''; });
+      }
+      return { ...data, name: data.name || ch.title };
+    };
+    const channelRows = Array.isArray(loaded.channels) ? loaded.channels : null;
+    const serverDrafts = {};
+    channels.forEach((ch) => {
+      const row = channelRows ? channelRows.find((item) => item.provider === ch.id) : null;
+      if (channelRows && row) {
+        serverDrafts[ch.id] = { ...fromRow(row), name: row.name || ch.title };
+      } else if (channelRows) {
+        serverDrafts[ch.id] = { ...fromRow({}), provider: ch.id, name: ch.title };
+      } else {
+        const legacyRow = { ...loaded, provider: ch.id, enabled: !!loaded.enabled && (loaded.provider || 'bark') === ch.id, name: (loaded.provider || 'bark') === ch.id ? loaded.name : '' };
+        serverDrafts[ch.id] = pickChannel(ch.id, legacyRow);
+      }
+    });
+    const help = {
+      bark: '1. 安装 Bark，复制包含设备 Key 的推送地址。\n2. 粘贴到下方 Webhook 地址，保存后发送测试。',
+      wecom: '1. 群设置 → 群机器人 → 添加机器人。\n2. 复制机器人 Webhook 地址。\n3. 粘贴到下方 Webhook 地址。',
+      dingtalk: '1. 群设置 → 智能群助手 → 添加机器人 → 自定义机器人。\n2. 复制 Webhook 地址，如开启签名校验同时复制密钥。\n3. 粘贴到下方对应输入框。',
+      feishu: '1. 群设置 → 群机器人 → 添加机器人 → 自定义机器人。\n2. 复制 Webhook 地址。\n3. 如果开启了「签名校验」，同时复制密钥。',
+      telegram: '1. 通过 @BotFather 创建机器人并复制 Bot Token。\n2. 获取你的用户 ID 或群组 ID。\n3. 粘贴到下方 Token 与 Chat ID。',
+      webhook: '1. 在你的服务中准备一个接收 POST JSON 的地址。\n2. MailGO 会推送 event、title、text、mailbox、from、subject、preview 字段。',
+    };
+    let active = loaded.provider || 'bark';
+    if (!channels.some((ch) => ch.id === active)) active = 'bark';
+    const drafts = {};
+    channels.forEach((ch) => { drafts[ch.id] = { ...serverDrafts[ch.id] }; });
+    const escapeId = (id) => id.charAt(0).toUpperCase() + id.slice(1);
+    const inputId = (id) => 'notify' + escapeId(id);
+    const isConfigured = (ch, data) => ch.fields.filter((id) => !optionalFields.has(id)).every((id) => !!data[fieldKeys[id]]);
+    const cardsHtml = () => channels.map((ch) => {
+      const data = drafts[ch.id];
+      return `<div class="notify-channel ${ch.id === active ? 'active' : ''}" data-card="${ch.id}">
+        <button type="button" class="notify-channel-select" data-channel="${ch.id}" aria-label="编辑 ${esc(ch.title)}">
+          <span class="notify-channel-icon" style="background:${ch.color}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ch.icon}</svg></span>
+          <span class="notify-channel-text">
+            <strong>${esc(data.name || ch.title)}</strong>
+            <small>${data.enabled ? '已启用' : isConfigured(ch, data) ? '已配置 · 未启用' : ch.desc}</small>
+          </span>
+        </button>
+        <label class="notify-switch-row" title="独立启用或停用 ${esc(ch.title)}">
+          <input type="checkbox" data-toggle="${ch.id}" ${data.enabled ? 'checked' : ''}>
+          <span class="notify-switch"></span>
+        </label>
+      </div>`;
+    }).join('');
+    const labels = {
+      feishuSecret: '签名密钥', dingtalkSecret: '签名密钥',
+      telegramToken: 'Bot Token', telegramChat: 'Chat ID',
+    };
+    const placeholders = {
+      barkUrl: 'https://api.day.app/你的设备Key',
+      feishuUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
+      feishuSecret: '没开启签名校验时留空',
+      telegramToken: '123456:ABC-DEF...',
+      telegramChat: '你的用户 ID 或群组 ID',
+      webhookUrl: 'https://example.com/hook',
+      wecomUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+      dingtalkUrl: 'https://oapi.dingtalk.com/robot/send?access_token=...',
+      dingtalkSecret: '没开启签名校验时留空',
+    };
+    const providerFieldsHtml = channels.map((ch) => `
+      <div id="notify${escapeId(ch.id)}Fields" class="notify-provider-fields">
+        ${ch.fields.map((id) => {
+          const label = labels[id] || 'Webhook 地址';
+          const type = optionalFields.has(id) || id === 'telegramToken' ? 'password' : id.endsWith('Url') ? 'url' : 'text';
+          return `<label class="field">${label}<input id="${inputId(id)}" type="${type}" autocomplete="off" placeholder="${esc(placeholders[id])}"></label>`;
+        }).join('')}
+      </div>`).join('');
+    if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
       <div class="card">
-        <div class="card-head"><h3>新邮件消息通知</h3><span class="muted small">收到新邮件时推送到 Bark / 飞书 / Telegram / Webhook</span></div>
-        <div class="form-row">
-          <label class="check-label"><input type="checkbox" id="notifyEnabled" ${c.enabled ? 'checked' : ''}> 启用通知</label>
-          <select id="notifyProvider">
-            <option value="bark" ${provider === 'bark' ? 'selected' : ''}>Bark（iOS）</option>
-            <option value="feishu" ${provider === 'feishu' ? 'selected' : ''}>飞书机器人</option>
-            <option value="telegram" ${provider === 'telegram' ? 'selected' : ''}>Telegram Bot</option>
-            <option value="webhook" ${provider === 'webhook' ? 'selected' : ''}>通用 Webhook</option>
-          </select>
+        <div class="card-head">
+          <div><h3>新邮件消息通知</h3><p class="muted small" style="margin:4px 0 0">每个渠道独立配置和启停，新邮件可同时推送到多个已启用渠道。</p></div>
+          <span id="notifySummary" class="muted small"></span>
         </div>
-        <div class="notify-fields" data-nprovider="bark">
-          <label class="field">Bark 推送地址
-            <input id="notifyBarkUrl" type="url" placeholder="https://api.day.app/你的设备Key" value="${esc(c.bark_url || '')}">
-          </label>
-          <p class="muted small" style="margin:0">填写包含设备 Key 的 Bark 地址，MailGO 会向该地址 POST JSON（title/body/group）。</p>
+        <h4 class="notify-section-title">通知渠道</h4>
+        <div id="notifyChannelGrid" class="notify-channel-grid">${cardsHtml()}</div>
+        <h4 class="notify-section-title">连接信息</h4>
+        <pre class="notify-help" id="notifyHelp"></pre>
+        <div class="notify-fields">
+          <label class="field">渠道名称<input id="notifyName" maxlength="80" placeholder="通知渠道名称"></label>
+          <label class="check-label notify-switch-row"><input type="checkbox" id="notifyEnabled"><span class="notify-switch"></span><span>启用此渠道</span></label>
+          ${providerFieldsHtml}
         </div>
-        <div class="notify-fields" data-nprovider="feishu">
-          <label class="field">飞书机器人 Webhook
-            <input id="notifyFeishuUrl" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." value="${esc(c.feishu_url || '')}">
-          </label>
-        </div>
-        <div class="notify-fields" data-nprovider="telegram">
-          <label class="field">Bot Token
-            <input id="notifyTelegramToken" type="text" placeholder="123456:ABC-DEF..." value="${esc(c.telegram_token || '')}">
-          </label>
-          <label class="field">Chat ID
-            <input id="notifyTelegramChat" type="text" placeholder="你的用户 ID 或群组 ID（如 -1001234567890）" value="${esc(c.telegram_chat_id || '')}">
-          </label>
-        </div>
-        <div class="notify-fields" data-nprovider="webhook">
-          <label class="field">Webhook 地址
-            <input id="notifyWebhookUrl" type="url" placeholder="https://example.com/hook" value="${esc(c.webhook_url || '')}">
-          </label>
-          <p class="muted small" style="margin:0">POST JSON：event=new_mail、title、text、mailbox、from、subject、preview。</p>
-        </div>
-        <div class="form-row" style="margin-top:14px">
-          <button id="notifySaveBtn" class="btn primary">保存设置</button>
-          <button id="notifyTestBtn" class="btn ghost">保存并发送测试</button>
+        <div class="form-row notify-actions">
+          <button id="notifyTestBtn" class="btn ghost">测试当前渠道</button>
+          <button id="notifyTestAllBtn" class="btn subtle">测试全部已启用</button>
+          <span class="spacer"></span>
+          <button id="notifyDeleteBtn" class="btn danger">清除此渠道</button>
+          <button id="notifyCancelBtn" class="btn subtle">撤销修改</button>
+          <button id="notifySaveBtn" class="btn primary">保存全部渠道</button>
         </div>
       </div>`;
-    const syncFields = () => {
-      const p = $('notifyProvider').value;
-      document.querySelectorAll('[data-nprovider]').forEach((el) => el.classList.toggle('hidden', el.dataset.nprovider !== p));
+
+    const readFormInto = (provider) => {
+      const draft = drafts[provider];
+      if (!draft) return;
+      draft.name = $('notifyName').value.trim();
+      draft.enabled = $('notifyEnabled').checked;
+      Object.entries(fieldKeys).forEach(([id, key]) => { draft[key] = $(inputId(id)).value.trim(); });
     };
-    $('notifyProvider').onchange = syncFields;
-    syncFields();
-    const collect = () => ({
-      enabled: $('notifyEnabled').checked,
-      provider: $('notifyProvider').value,
-      bark_url: $('notifyBarkUrl').value.trim(),
-      feishu_url: $('notifyFeishuUrl').value.trim(),
-      telegram_token: $('notifyTelegramToken').value.trim(),
-      telegram_chat_id: $('notifyTelegramChat').value.trim(),
-      webhook_url: $('notifyWebhookUrl').value.trim(),
+    const writeFormFrom = (provider) => {
+      const draft = drafts[provider];
+      if (!draft) return;
+      $('notifyName').value = draft.name || defaults[provider] || '';
+      $('notifyEnabled').checked = !!draft.enabled;
+      Object.entries(fieldKeys).forEach(([id, key]) => { $(inputId(id)).value = draft[key] || ''; });
+    };
+    const syncFields = () => {
+      document.querySelectorAll('#notifyChannelGrid [data-card]').forEach((card) => {
+        card.classList.toggle('active', card.dataset.card === active);
+      });
+      $('notifyHelp').textContent = help[active] || help.bark;
+      document.querySelectorAll('.notify-provider-fields').forEach((el) => {
+        el.classList.toggle('hidden', el.id !== 'notify' + escapeId(active) + 'Fields');
+      });
+    };
+    const bindCards = () => {
+      document.querySelectorAll('#notifyChannelGrid [data-channel]').forEach((btn) => {
+        btn.onclick = () => {
+          if (btn.dataset.channel === active) return;
+          readFormInto(active);
+          active = btn.dataset.channel;
+          writeFormFrom(active);
+          renderCards();
+          syncFields();
+        };
+      });
+      document.querySelectorAll('#notifyChannelGrid [data-toggle]').forEach((toggle) => {
+        toggle.onchange = () => {
+          readFormInto(active);
+          drafts[toggle.dataset.toggle].enabled = toggle.checked;
+          renderCards();
+          if (toggle.dataset.toggle === active) $('notifyEnabled').checked = toggle.checked;
+        };
+      });
+    };
+    const renderCards = () => {
+      $('notifyChannelGrid').innerHTML = cardsHtml();
+      bindCards();
+      const enabledCount = channels.filter((ch) => drafts[ch.id].enabled).length;
+      $('notifySummary').textContent = `已启用 ${enabledCount} / ${channels.length} 个渠道`;
+    };
+    const applyResponse = (resp) => {
+      const list = Array.isArray(resp && resp.channels) ? resp.channels : [];
+      channels.forEach((ch) => {
+        const row = list.find((item) => item.provider === ch.id);
+        if (row) serverDrafts[ch.id] = { ...fromRow(row), name: row.name || ch.title };
+      });
+      channels.forEach((ch) => { drafts[ch.id] = { ...serverDrafts[ch.id] }; });
+      writeFormFrom(active);
+      renderCards();
+      syncFields();
+    };
+    $('notifyEnabled').onchange = () => {
+      drafts[active].enabled = $('notifyEnabled').checked;
+      renderCards();
+    };
+    $('notifyName').oninput = () => {
+      drafts[active].name = $('notifyName').value;
+      const cardTitle = document.querySelector(`#notifyChannelGrid [data-card="${active}"] .notify-channel-text strong`);
+      if (cardTitle) cardTitle.textContent = drafts[active].name || defaults[active] || '';
+    };
+    Object.entries(fieldKeys).forEach(([id, key]) => {
+      $(inputId(id)).oninput = () => { drafts[active][key] = $(inputId(id)).value; };
     });
+    writeFormFrom(active);
+    renderCards();
+    syncFields();
+
+    const collectAll = () => {
+      readFormInto(active);
+      return channels.map((ch) => ({ ...drafts[ch.id], provider: ch.id, name: drafts[ch.id].name || defaults[ch.id] }));
+    };
     $('notifySaveBtn').onclick = async () => {
+      const btn = $('notifySaveBtn');
+      btn.disabled = true;
       try {
-        await api('/api/admin/notify', { method: 'PUT', body: collect() });
+        const resp = await api('/api/admin/notify', { method: 'PUT', body: { channels: collectAll() } });
+        applyResponse(resp);
         toast('通知设置已保存');
+      } catch (e) { toast(e.message, 'error'); }
+      finally { btn.disabled = false; }
+    };
+    $('notifyCancelBtn').onclick = () => {
+      channels.forEach((ch) => { drafts[ch.id] = { ...serverDrafts[ch.id] }; });
+      writeFormFrom(active);
+      renderCards();
+      syncFields();
+      toast('已恢复到上次保存的配置');
+    };
+    $('notifyDeleteBtn').onclick = async () => {
+      const ch = channels.find((item) => item.id === active);
+      if (!(await confirmBox('清除通知渠道', `将清除「${ch.title}」的地址、密钥并停用该渠道，其他渠道的配置和启停状态会保留。确定继续吗？`, '清除'))) return;
+      try {
+        const resp = await api('/api/admin/notify', { method: 'DELETE', body: { provider: active } });
+        applyResponse(resp);
+        toast('通知渠道已清除');
       } catch (e) { toast(e.message, 'error'); }
     };
     $('notifyTestBtn').onclick = async () => {
       const btn = $('notifyTestBtn');
       btn.disabled = true;
       try {
-        await api('/api/admin/notify', { method: 'PUT', body: collect() });
-        await api('/api/admin/notify/test', { method: 'POST' });
-        toast('测试通知已发送，请检查接收端');
+        readFormInto(active);
+        await api('/api/admin/notify/test', { method: 'POST', body: { channel: { ...drafts[active], provider: active, name: drafts[active].name || defaults[active] } } });
+        toast('当前渠道测试通知已发送，请检查接收端');
       } catch (e) { toast(e.message, 'error'); }
       finally { btn.disabled = false; }
     };
-  } catch (e) { adminErr(e); }
+    $('notifyTestAllBtn').onclick = async () => {
+      const btn = $('notifyTestAllBtn');
+      btn.disabled = true;
+      try {
+        readFormInto(active);
+        const results = await Promise.allSettled(channels.filter((ch) => drafts[ch.id].enabled).map(async (ch) => {
+          return api('/api/admin/notify/test', { method: 'POST', body: { channel: { ...drafts[ch.id], provider: ch.id, name: drafts[ch.id].name || defaults[ch.id] } } });
+        }));
+        const failed = results.filter((r) => r.status === 'rejected');
+        if (!results.length) { toast('没有已启用的通知渠道', 'warn'); return; }
+        if (failed.length) toast(`${failed.length} 个渠道的测试通知发送失败：${failed[0].reason.message}`, 'error', 5200);
+        else toast('已向所有已启用渠道发送测试通知');
+      } catch (e) { toast(e.message, 'error'); }
+      finally { btn.disabled = false; }
+    };
+  } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
 
-async function renderAdminBackups() {
+const BACKUP_INTERVAL_UNITS = [
+  { value: 1, label: '秒' },
+  { value: 60, label: '分钟' },
+  { value: 3600, label: '小时' },
+  { value: 86400, label: '天' },
+];
+const MAX_BACKUP_INTERVAL_SECONDS = 10 * 365 * 24 * 60 * 60;
+let backupSettingsSavePromise = null;
+
+async function waitForPendingBackupSettingsSave() {
+  if (!backupSettingsSavePromise) return;
+  try { await backupSettingsSavePromise; } catch (_) {}
+}
+
+function backupIntervalParts(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (total === 0) return { value: 0, unit: 3600 };
+  for (const unit of [86400, 3600, 60]) {
+    if (total % unit === 0) return { value: total / unit, unit };
+  }
+  return { value: total, unit: 1 };
+}
+
+function backupSettingsEditorHTML(settings, ids) {
+  const parts = backupIntervalParts(settings && settings.interval_seconds);
+  const keep = Math.max(0, Math.floor(Number(settings && settings.keep) || 0));
+  const unitOptions = BACKUP_INTERVAL_UNITS.map((unit) =>
+    `<option value="${unit.value}" ${parts.unit === unit.value ? 'selected' : ''}>${unit.label}</option>`
+  ).join('');
+  return `<div class="backup-policy-editor" data-backup-settings>
+    <div class="backup-policy-row">
+      <label class="backup-policy-field">
+        <span class="backup-policy-label">自动备份间隔</span>
+        <span class="backup-policy-inputs">
+          <input id="${ids.interval}" type="number" min="0" step="1" inputmode="numeric" value="${parts.value}" data-backup-interval aria-label="自动备份间隔数值">
+          <select id="${ids.unit}" data-backup-unit aria-label="自动备份间隔单位">${unitOptions}</select>
+        </span>
+      </label>
+      <label class="backup-policy-field">
+        <span class="backup-policy-label">备份保留份数</span>
+        <input id="${ids.keep}" type="number" min="0" max="100000" step="1" inputmode="numeric" value="${keep}" data-backup-keep aria-label="备份保留份数">
+      </label>
+      <button type="button" id="${ids.save}" class="btn primary sm" data-backup-save>保存</button>
+    </div>
+    <p class="backup-policy-hint muted small">间隔填 0 可关闭自动备份，保留份数填 0 可保留全部备份。</p>
+  </div>`;
+}
+
+function bindBackupSettingsEditor(root, settings, ctx) {
+  const editor = root && root.querySelector ? root.querySelector('[data-backup-settings]') : null;
+  if (!editor) return;
+  const intervalInput = editor.querySelector('[data-backup-interval]');
+  const unitSelect = editor.querySelector('[data-backup-unit]');
+  const keepInput = editor.querySelector('[data-backup-keep]');
+  const saveBtn = editor.querySelector('[data-backup-save]');
+  if (!intervalInput || !unitSelect || !keepInput || !saveBtn) return;
+  const apply = (data) => {
+    const parts = backupIntervalParts(data && data.interval_seconds);
+    intervalInput.value = String(parts.value);
+    unitSelect.value = String(parts.unit);
+    keepInput.value = String(Math.max(0, Math.floor(Number(data && data.keep) || 0)));
+  };
+  apply(settings);
+  saveBtn.onclick = async () => {
+    if (backupSettingsSavePromise) return;
+    const rawInterval = intervalInput.value.trim();
+    const rawKeep = keepInput.value.trim();
+    if (!rawInterval) {
+      toast('请输入自动备份间隔，0 表示关闭自动备份', 'error');
+      intervalInput.focus();
+      return;
+    }
+    if (!rawKeep) {
+      toast('请输入备份保留份数，0 表示保留全部历史备份', 'error');
+      keepInput.focus();
+      return;
+    }
+    const value = Number(rawInterval);
+    const unit = Number(unitSelect.value);
+    const keep = Number(rawKeep);
+    if (!Number.isInteger(value) || value < 0) {
+      toast('自动备份间隔需为不小于 0 的整数', 'error');
+      intervalInput.focus();
+      return;
+    }
+    if (!BACKUP_INTERVAL_UNITS.some((item) => item.value === unit)) {
+      toast('请选择有效的备份间隔单位', 'error');
+      unitSelect.focus();
+      return;
+    }
+    if (!Number.isInteger(keep) || keep < 0 || keep > 100000) {
+      toast('备份保留份数需为 0-100000 的整数', 'error');
+      keepInput.focus();
+      return;
+    }
+    const intervalSeconds = value * unit;
+    if (!Number.isSafeInteger(intervalSeconds) || intervalSeconds > MAX_BACKUP_INTERVAL_SECONDS) {
+      toast('自动备份间隔需在 0 到 10 年之间', 'error');
+      intervalInput.focus();
+      return;
+    }
+    intervalInput.disabled = true;
+    unitSelect.disabled = true;
+    keepInput.disabled = true;
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中…';
+    const request = api('/api/admin/backup-settings', {
+      method: 'PUT',
+      body: { interval_seconds: intervalSeconds, keep },
+    });
+    backupSettingsSavePromise = request;
+    try {
+      const saved = await request;
+      if (adminRunIsCurrent(ctx) && saveBtn.isConnected) apply(saved);
+      toast('备份策略已保存并生效');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      if (backupSettingsSavePromise === request) backupSettingsSavePromise = null;
+      if (saveBtn.isConnected) {
+        intervalInput.disabled = false;
+        unitSelect.disabled = false;
+        keepInput.disabled = false;
+        saveBtn.disabled = false;
+        saveBtn.textContent = '保存';
+      }
+    }
+  };
+}
+
+async function renderAdminBackups(ctx = currentAdminRun) {
   try {
-    const backups = await api('/api/admin/backups');
+    await waitForPendingBackupSettingsSave();
+    const [backups, backupSettings] = await Promise.all([
+      api('/api/admin/backups'),
+      api('/api/admin/backup-settings'),
+    ]);
+    if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <div><h3>自动备份策略</h3><p class="muted small" style="margin:4px 0 0">修改后立即持久化并重新计算下一次自动备份，间隔设为 0 表示关闭自动备份。</p></div>
+        </div>
+        ${backupSettingsEditorHTML(backupSettings, {
+          interval: 'admBackupIntervalValue',
+          unit: 'admBackupIntervalUnit',
+          keep: 'admBackupKeep',
+          save: 'admSaveBackupSettingsBtn',
+        })}
+      </div>
       <div class="card">
         <div class="card-head">
           <div><h3>数据备份与恢复</h3><p class="muted small" style="margin:4px 0 0">备份包含完整 Maildir 邮件文件与账户/域名配置，带 SHA-256 完整性清单。</p></div>
           <button id="admBackupNowBtn" class="btn primary">立即创建备份</button>
         </div>
-        <div class="table-wrap"><table class="data-table">
+        <div class="table-wrap"><table class="data-table keep-table">
           <thead><tr><th>备份文件</th><th>大小</th><th>创建时间</th><th style="text-align:right">操作</th></tr></thead>
           <tbody>${backups.map((b) => `<tr>
             <td><strong>${esc(b.name)}</strong></td>
@@ -1845,11 +2634,12 @@ async function renderAdminBackups() {
           </tr>`).join('') || '<tr><td colspan="4" class="muted">还没有备份文件，点击右上角立即备份</td></tr>'}</tbody>
         </table></div>
       </div>`;
+    bindBackupSettingsEditor($('adminContent'), backupSettings, ctx);
     $('admBackupNowBtn').onclick = async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
       btn.textContent = '正在备份…';
-      try { await api('/api/admin/backups', { method: 'POST' }); toast('备份创建成功'); renderAdminBackups(); }
+      try { await api('/api/admin/backups', { method: 'POST' }); toast('备份创建成功'); reloadAdminTab('backups'); }
       catch (err) { toast(err.message, 'error'); btn.disabled = false; btn.textContent = '立即创建备份'; }
     };
     document.querySelectorAll('[data-verify-bk]').forEach((btn) => {
@@ -1874,11 +2664,11 @@ async function renderAdminBackups() {
     document.querySelectorAll('[data-del-bk]').forEach((btn) => {
       btn.onclick = async () => {
         if (!(await confirmBox('删除备份文件', '确定删除备份 ' + btn.dataset.delBk + ' 吗？', '删除'))) return;
-        try { await api('/api/admin/backups/' + encodeURIComponent(btn.dataset.delBk), { method: 'DELETE' }); toast('备份已删除'); renderAdminBackups(); }
+        try { await api('/api/admin/backups/' + encodeURIComponent(btn.dataset.delBk), { method: 'DELETE' }); toast('备份已删除'); reloadAdminTab('backups'); }
         catch (e) { toast(e.message, 'error'); }
       };
     });
-  } catch (e) { adminErr(e); }
+  } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
 
 // --- Mobile sidebar & shortcuts ---
@@ -1887,11 +2677,13 @@ function closeMobileSidebar() {
   $('sidebarBackdrop').classList.add('hidden');
 }
 $('openSidebarBtn').onclick = () => { $('sidebar').classList.add('open'); $('sidebarBackdrop').classList.remove('hidden'); };
+if ($('mobileAdminMenuBtn')) $('mobileAdminMenuBtn').onclick = () => { $('sidebar').classList.add('open'); $('sidebarBackdrop').classList.remove('hidden'); };
 $('closeMobileSidebar').onclick = closeMobileSidebar;
 $('sidebarBackdrop').onclick = closeMobileSidebar;
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (isMailboxMenuOpen()) { e.preventDefault(); closeMailboxMenu(true); return; }
     if (dialogResolve) { closeDialog(false); return; }
     if (!$('composeModal').classList.contains('hidden')) { $('closeCompose').click(); return; }
     if (!$('dialogModal').classList.contains('hidden')) { closeDialog(false); return; }
@@ -1904,6 +2696,7 @@ document.addEventListener('keydown', (e) => {
   }
   const tag = (e.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target.isContentEditable || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (isMailboxMenuOpen() || $('sidebar').classList.contains('open') || !$('composeModal').classList.contains('hidden') || !$('adminView').classList.contains('hidden')) return;
   if (state.mode !== 'mail') return;
   if (e.key === '/') { e.preventDefault(); $('searchInput').focus(); }
   else if (e.key === 'c' || e.key === 'C') { e.preventDefault(); openCompose({}); }
@@ -1928,3 +2721,404 @@ api('/api/me').then(async (me) => {
   showApp();
   loadMessages();
 }).catch(() => { showLogin(); });
+
+// --- Webmail context menu ---
+const CONTEXT_MENU_NATIVE_SELECTOR = 'input, textarea, select, a[href], [contenteditable]';
+const CONTEXT_MENU_FOCUSABLE_SELECTOR = 'button, a[href], input, select, textarea, [tabindex]';
+
+let contextMenuEl = null;
+let contextMenuTrigger = null;
+
+function ensureContextMenu() {
+  if (contextMenuEl && contextMenuEl.isConnected) return contextMenuEl;
+  const menu = document.createElement('div');
+  menu.id = 'webmailContextMenu';
+  menu.className = 'context-menu hidden';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', '快捷操作');
+  menu.tabIndex = -1;
+  document.body.appendChild(menu);
+  contextMenuEl = menu;
+  return menu;
+}
+
+function hasContextMenuTextSelection(target) {
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel || sel.isCollapsed || !sel.rangeCount || !sel.toString().trim()) return false;
+  try {
+    if (sel.getRangeAt(0).intersectsNode(target)) return true;
+  } catch (_) {}
+  const anchor = sel.anchorNode;
+  const focus = sel.focusNode;
+  return !!((anchor && target.contains(anchor)) || (focus && target.contains(focus)));
+}
+
+function shouldUseNativeContextMenu(target) {
+  if (!(target instanceof Element)) return true;
+  if (target.closest(CONTEXT_MENU_NATIVE_SELECTOR)) return true;
+  if (hasContextMenuTextSelection(target)) return true;
+  const container = target.closest('#msgList .msg-item, .detail-header-card, #folderNav .nav-item, .folder-nav .nav-item, #adminContent .data-table tbody tr');
+  if (container && hasContextMenuTextSelection(container)) return true;
+  const app = $('appView');
+  if (!app || app.classList.contains('hidden')) return true;
+  if ($('dialogModal') && !$('dialogModal').classList.contains('hidden')) return true;
+  if ($('composeModal') && !$('composeModal').classList.contains('hidden')) return true;
+  return false;
+}
+
+function closeContextMenu(restoreFocus = false) {
+  const menu = contextMenuEl;
+  const trigger = contextMenuTrigger;
+  contextMenuTrigger = null;
+  if (!menu || menu.classList.contains('hidden')) return;
+  menu.classList.add('hidden');
+  menu.innerHTML = '';
+  if (!restoreFocus || !trigger || !trigger.isConnected) return;
+  try {
+    if (trigger.matches(CONTEXT_MENU_FOCUSABLE_SELECTOR)) {
+      trigger.focus({ preventScroll: true });
+      return;
+    }
+    trigger.setAttribute('tabindex', '-1');
+    trigger.classList.add('context-menu-focus-target');
+    trigger.focus({ preventScroll: true });
+    trigger.addEventListener('blur', () => {
+      trigger.removeAttribute('tabindex');
+      trigger.classList.remove('context-menu-focus-target');
+    }, { once: true });
+  } catch (_) {}
+}
+
+function placeContextMenu(menu, x, y) {
+  const margin = 8;
+  menu.style.left = '0px';
+  menu.style.top = '0px';
+  const rect = menu.getBoundingClientRect();
+  const vw = document.documentElement.clientWidth || window.innerWidth;
+  const vh = document.documentElement.clientHeight || window.innerHeight;
+  let left = x;
+  let top = y;
+  if (left + rect.width + margin > vw) left = x - rect.width;
+  if (top + rect.height + margin > vh) top = y - rect.height;
+  left = Math.max(margin, Math.min(left, vw - rect.width - margin));
+  top = Math.max(margin, Math.min(top, vh - rect.height - margin));
+  menu.style.left = Math.round(left) + 'px';
+  menu.style.top = Math.round(top) + 'px';
+}
+
+function openContextMenu(descriptor, x, y, trigger) {
+  const menu = ensureContextMenu();
+  menu.innerHTML = '';
+  if (descriptor.title) {
+    const title = document.createElement('div');
+    title.className = 'context-menu-title';
+    title.textContent = descriptor.title;
+    menu.appendChild(title);
+  }
+  descriptor.entries.forEach((entry) => {
+    if (entry.separator) {
+      const sep = document.createElement('div');
+      sep.className = 'context-menu-separator';
+      sep.setAttribute('role', 'separator');
+      menu.appendChild(sep);
+      return;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'context-menu-item' + (entry.danger ? ' danger' : '');
+    btn.setAttribute('role', 'menuitem');
+    btn.tabIndex = -1;
+    btn.textContent = entry.label;
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      closeContextMenu(false);
+      try { entry.action(); } catch (err) { toast(err.message || String(err), 'error'); }
+    });
+    menu.appendChild(btn);
+  });
+  const firstItem = menu.querySelector('.context-menu-item:not(:disabled)');
+  if (!firstItem) {
+    menu.classList.add('hidden');
+    return;
+  }
+  contextMenuTrigger = trigger;
+  menu.classList.remove('hidden');
+  placeContextMenu(menu, x, y);
+  firstItem.focus({ preventScroll: true });
+}
+
+async function setMessageSeenFromContextMenu(id, seen) {
+  try {
+    const r = await api('/api/messages/' + id, { method: 'PATCH', body: { seen } });
+    const item = state.messages.find((m) => m.id === id);
+    const currentFlags = (item || (state.currentMsg && state.currentMsg.id === id ? state.currentMsg : null) || {}).flags || [];
+    const flags = Array.isArray(r.flags)
+      ? r.flags
+      : [...currentFlags.filter((f) => String(f).toLowerCase() !== '\\seen'), ...(seen ? ['\\Seen'] : [])];
+    if (item) item.flags = [...flags];
+    if (state.currentMsg && state.currentMsg.id === id) state.currentMsg.flags = [...flags];
+    if (seen && state.filter === 'unread') state.selectedIds.delete(id);
+    syncListItemFlags(id, flags, false);
+    await loadMessages(true);
+    syncSelectAllBox();
+    loadFolders().catch(() => {});
+    toast(seen ? '已标为已读' : '已标为未读');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+function buildMessageListContextMenu(row) {
+  const id = Number(row.dataset.id);
+  const msg = state.messages.find((m) => m.id === id);
+  if (!msg) return null;
+  if (state.selectedIds.size > 1 && state.selectedIds.has(id)) {
+    const batchButton = (action) => document.querySelector(`#batchBar [data-batch="${action}"]`);
+    return {
+      title: `已选 ${state.selectedIds.size} 封邮件`,
+      entries: [
+        { label: '标为已读', action: () => batchButton('read')?.click() },
+        { label: '标为未读', action: () => batchButton('unread')?.click() },
+        { label: '加星标', action: () => batchButton('star')?.click() },
+        { label: '移动到…', action: () => $('batchMoveBtn')?.click() },
+        { separator: true },
+        { label: permanentTrashLabel(state.folder === 'Trash'), danger: true, action: () => batchButton('delete')?.click() },
+        { separator: true },
+        { label: '取消选择', action: () => $('clearSelectionBtn')?.click() },
+      ],
+    };
+  }
+  const seen = hasFlag(msg.flags, '\\Seen');
+  const starred = hasFlag(msg.flags, '\\Flagged');
+  const checked = state.selectedIds.has(id);
+  return {
+    title: msg.subject || '(无主题)',
+    entries: [
+      { label: '打开邮件', action: () => openMessage(id) },
+      { label: checked ? '取消选中' : '选中邮件', action: () => row.querySelector('[data-check]')?.click() },
+      { label: starred ? '取消星标' : '加星标', action: () => row.querySelector('[data-star]')?.click() },
+      { label: seen ? '标为未读' : '标为已读', action: () => setMessageSeenFromContextMenu(id, !seen) },
+      { label: '移动到…', action: () => moveMessageWithPrompt(id, !!(state.currentMsg && state.currentMsg.id === id)) },
+      { separator: true },
+      {
+        label: permanentTrashLabel(state.folder === 'Trash'),
+        danger: true,
+        action: () => deleteCurrentMessage(false, state.currentMsg && state.currentMsg.id === id ? state.currentMsg : { id, folder: state.folder }),
+      },
+    ],
+  };
+}
+
+function permanentTrashLabel(inTrash) {
+  return inTrash ? '彻底删除' : '删除';
+}
+
+function buildDetailContextMenu() {
+  const detail = $('msgDetail');
+  if (!detail || detail.classList.contains('hidden') || detail.classList.contains('detail-loading')) return null;
+  const m = state.currentMsg;
+  if (!m) return null;
+  const starred = hasFlag(m.flags, '\\Flagged');
+  return {
+    title: m.subject || '(无主题)',
+    entries: [
+      { label: '回复', action: () => $('replyBtn')?.click() },
+      { label: '回复全部', action: () => $('replyAllBtn')?.click() },
+      { label: '转发', action: () => $('forwardBtn')?.click() },
+      { separator: true },
+      { label: starred ? '取消星标' : '加星标', action: () => $('starMsgBtn')?.click() },
+      { label: '标为未读', action: () => $('markUnreadBtn')?.click() },
+      { label: '移动到…', action: () => $('moveMsgBtn')?.click() },
+      { separator: true },
+      { label: permanentTrashLabel(m.folder === 'Trash'), danger: true, action: () => $('deleteMsgBtn')?.click() },
+    ],
+  };
+}
+
+function buildFolderContextMenu(item, isQuickView) {
+  if (isQuickView) {
+    const label = item.querySelector('.nav-label')?.textContent.trim() || '视图';
+    return {
+      title: label,
+      entries: [
+        { label: '打开视图', action: () => item.click() },
+        { label: '新建文件夹', action: () => $('newFolderBtn')?.click() },
+        { separator: true },
+        { label: '刷新邮件列表', action: () => $('refreshBtn')?.click() },
+      ],
+    };
+  }
+  const name = item.dataset.folder || '';
+  const delBtn = item.querySelector('[data-del-folder]');
+  const entries = [
+    { label: '打开文件夹', action: () => item.click() },
+    { label: '新建文件夹', action: () => $('newFolderBtn')?.click() },
+  ];
+  if (delBtn) entries.push({ label: '删除文件夹', danger: true, action: () => delBtn.click() });
+  entries.push(
+    { separator: true },
+    { label: '刷新邮件列表', action: () => $('refreshBtn')?.click() },
+  );
+  return { title: folderLabel(name), entries };
+}
+
+function appendDangerContextItem(entries, label, button) {
+  if (!button || button.disabled) return;
+  if (entries.length) entries.push({ separator: true });
+  entries.push({ label, danger: true, action: () => button.click() });
+}
+
+function buildAdminRowContextMenu(row) {
+  if (!row || row.querySelector('td[colspan]')) return null;
+  const title = (row.cells && row.cells[0] ? row.cells[0].textContent : '').trim();
+  const entries = [];
+
+  if (row.querySelector('[data-approve-user], [data-toggle-user], [data-edit-user], [data-del-user]')) {
+    const approve = row.querySelector('[data-approve-user]');
+    if (approve && !approve.disabled) entries.push({ label: '通过审核', action: () => approve.click() });
+    const toggle = row.querySelector('[data-toggle-user]');
+    if (toggle && !toggle.disabled) {
+      entries.push({
+        label: toggle.dataset.status === 'disabled' ? '启用账户' : '禁用账户',
+        action: () => toggle.click(),
+      });
+    }
+    const edit = row.querySelector('[data-edit-user]');
+    if (edit && !edit.disabled) entries.push({ label: '管理用户', action: () => edit.click() });
+    appendDangerContextItem(entries, '删除用户', row.querySelector('[data-del-user]'));
+  } else if (row.querySelector('[data-dns], [data-check-dns], [data-dkim], [data-del-domain]')) {
+    const dns = row.querySelector('[data-dns]');
+    if (dns && !dns.disabled) entries.push({ label: '查看 DNS 指引', action: () => dns.click() });
+    const check = row.querySelector('[data-check-dns]');
+    if (check && !check.disabled) entries.push({ label: '检测 DNS 解析', action: () => check.click() });
+    const dkim = row.querySelector('[data-dkim]');
+    if (dkim && !dkim.disabled) {
+      entries.push({
+        label: dkim.textContent.trim() || '生成 DKIM',
+        action: () => dkim.click(),
+      });
+    }
+    const reg = row.querySelector('[data-reg-domain]');
+    if (reg && !reg.disabled) {
+      entries.push({
+        label: reg.checked ? '关闭注册' : '允许注册',
+        action: () => reg.click(),
+      });
+    }
+    appendDangerContextItem(entries, '删除域名', row.querySelector('[data-del-domain]'));
+  } else if (row.querySelector('[data-retry-q], [data-del-q]')) {
+    const retry = row.querySelector('[data-retry-q]');
+    if (retry && !retry.disabled) entries.push({ label: '立即重投', action: () => retry.click() });
+    appendDangerContextItem(entries, '删除队列任务', row.querySelector('[data-del-q]'));
+  } else if (row.querySelector('[data-verify-bk], [data-restore-bk], [data-del-bk]')) {
+    const download = row.querySelector('a[href*="/api/admin/backups/"][download]');
+    if (download) entries.push({ label: '下载备份', action: () => download.click() });
+    const verify = row.querySelector('[data-verify-bk]');
+    if (verify && !verify.disabled) entries.push({ label: '校验完整性', action: () => verify.click() });
+    const restore = row.querySelector('[data-restore-bk]');
+    if (restore && !restore.disabled) entries.push({ label: '恢复备份', action: () => restore.click() });
+    appendDangerContextItem(entries, '删除备份', row.querySelector('[data-del-bk]'));
+  }
+
+  return entries.length ? { title, entries } : null;
+}
+
+function buildWebmailContextMenu(target) {
+  if (state.mode === 'mail') {
+    const msgRow = target.closest('#msgList .msg-item[data-id]');
+    if (msgRow) return buildMessageListContextMenu(msgRow);
+    if (target.closest('.detail-header-card')) return buildDetailContextMenu();
+    const folderItem = target.closest('#folderNav .nav-item[data-folder]');
+    if (folderItem) return buildFolderContextMenu(folderItem, false);
+    const quickItem = target.closest('.folder-nav .nav-item[data-quickview]');
+    if (quickItem) return buildFolderContextMenu(quickItem, true);
+  }
+  if (state.mode === 'admin') {
+    const adminRow = target.closest('#adminContent .data-table tbody tr');
+    if (adminRow) return buildAdminRowContextMenu(adminRow);
+  }
+  return null;
+}
+
+document.addEventListener('contextmenu', (e) => {
+  if (e.defaultPrevented) return;
+  const target = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
+  if (!target) return;
+  if (contextMenuEl && contextMenuEl.contains(target)) {
+    e.preventDefault();
+    closeContextMenu(false);
+    return;
+  }
+  if (shouldUseNativeContextMenu(target)) {
+    closeContextMenu(false);
+    return;
+  }
+  const descriptor = buildWebmailContextMenu(target);
+  if (!descriptor || !descriptor.entries || !descriptor.entries.length) {
+    closeContextMenu(false);
+    return;
+  }
+  e.preventDefault();
+  let x = e.clientX || 0;
+  let y = e.clientY || 0;
+  if (!x && !y) {
+    const rect = target.getBoundingClientRect();
+    x = rect.left + Math.min(24, Math.max(0, rect.width / 2));
+    y = rect.top + Math.min(24, Math.max(0, rect.height / 2));
+  }
+  openContextMenu(descriptor, x, y, target);
+});
+
+document.addEventListener('pointerdown', (e) => {
+  if (!contextMenuEl || contextMenuEl.classList.contains('hidden')) return;
+  if (!contextMenuEl.contains(e.target)) closeContextMenu(false);
+}, true);
+
+document.addEventListener('keydown', (e) => {
+  if (!contextMenuEl || contextMenuEl.classList.contains('hidden')) return;
+  const items = [...contextMenuEl.querySelectorAll('.context-menu-item:not(:disabled)')];
+  if (!items.length) {
+    closeContextMenu(false);
+    return;
+  }
+  const current = items.indexOf(document.activeElement);
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeContextMenu(true);
+    return;
+  }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    let next = current;
+    if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = items.length - 1;
+    else if (e.key === 'ArrowDown') next = current < 0 ? 0 : (current + 1) % items.length;
+    else next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
+    items[next].focus({ preventScroll: true });
+    return;
+  }
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const item = items[current] || items[0];
+    if (item) item.click();
+    return;
+  }
+  if (e.key === 'Tab') {
+    closeContextMenu(true);
+    e.stopImmediatePropagation();
+    return;
+  }
+  e.stopImmediatePropagation();
+}, true);
+
+window.addEventListener('resize', () => closeContextMenu(false));
+window.addEventListener('blur', () => closeContextMenu(false));
+window.addEventListener('scroll', (e) => {
+  if (!contextMenuEl || contextMenuEl.classList.contains('hidden')) return;
+  if (e.target instanceof Node && contextMenuEl.contains(e.target)) return;
+  closeContextMenu(false);
+}, true);

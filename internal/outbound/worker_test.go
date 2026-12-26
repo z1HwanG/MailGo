@@ -3,6 +3,7 @@ package outbound
 import (
 	"context"
 	"io"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -31,6 +32,19 @@ func TestNormalizeAddress(t *testing.T) {
 		if _, err := normalizeAddress(bad); err == nil {
 			t.Errorf("normalizeAddress(%q) should fail", bad)
 		}
+	}
+}
+
+func TestNormalizeRecipientsDeduplicatesAndKeepsInvalid(t *testing.T) {
+	got, failed := normalizeRecipients([]string{
+		"Alice <Alice@Example.com>", "alice@example.com", "bad address", "bob@example.net",
+	})
+	want := []string{"alice@example.com", "bob@example.net"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("normalizeRecipients = %v, want %v", got, want)
+	}
+	if len(failed) != 1 || failed["bad address"] == "" {
+		t.Fatalf("invalid recipient failure = %v", failed)
 	}
 }
 
@@ -134,12 +148,13 @@ func TestDispatchRefillsImmediatelyAfterCompletion(t *testing.T) {
 	defer cancel()
 	var mu sync.Mutex
 	claims := 0
+	released := false
 	worker := &Worker{
 		wake: make(chan struct{}, 1),
 		claim: func(ctx context.Context, limit int) ([]store.QueueItem, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			if claims >= 2 {
+			if claims >= 2 || !released && claims > 0 {
 				return nil, nil
 			}
 			claims++
@@ -147,7 +162,7 @@ func TestDispatchRefillsImmediatelyAfterCompletion(t *testing.T) {
 		},
 	}
 	jobs := make(chan store.QueueItem)
-	done := make(chan struct{}, deliveryConcurrency)
+	done := make(chan store.QueueItem, deliveryConcurrency)
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
@@ -158,15 +173,19 @@ func TestDispatchRefillsImmediatelyAfterCompletion(t *testing.T) {
 		<-finished
 	}()
 
+	var first store.QueueItem
 	select {
-	case first := <-jobs:
+	case first = <-jobs:
 		if first.ID != 1 {
 			t.Fatalf("first job ID = %d", first.ID)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("initial job was not dispatched")
 	}
-	done <- struct{}{}
+	mu.Lock()
+	released = true
+	mu.Unlock()
+	done <- first
 	select {
 	case second := <-jobs:
 		if second.ID != 2 {
@@ -174,6 +193,102 @@ func TestDispatchRefillsImmediatelyAfterCompletion(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("idle worker did not receive the next job immediately")
+	}
+}
+
+func TestDispatchCapsSameDomainBatchAndExcludesBlocked(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	type claimCall struct {
+		limit    int
+		excluded []string
+	}
+	var calls []claimCall
+	worker := &Worker{
+		wake: make(chan struct{}, 1),
+		claimExcluding: func(ctx context.Context, limit int, excluded []string) ([]store.QueueItem, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls = append(calls, claimCall{limit: limit, excluded: append([]string(nil), excluded...)})
+			if len(calls) == 1 {
+				return []store.QueueItem{
+					{ID: 1, Recipients: []string{"a@example.com"}},
+					{ID: 2, Recipients: []string{"b@example.com"}},
+				}, nil
+			}
+			return nil, nil
+		},
+	}
+	jobs := make(chan store.QueueItem, 4)
+	done := make(chan store.QueueItem, deliveryConcurrency)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		worker.dispatch(ctx, jobs, done)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		mu.Lock()
+		gotCalls := len(calls)
+		mu.Unlock()
+		if gotCalls >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-finished
+			t.Fatal("worker did not retry claim with saturated domain exclusion")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-finished
+	if len(calls) != 2 {
+		t.Fatalf("claim calls = %#v, want 2", calls)
+	}
+	if calls[0].limit != perDomainConcurrency {
+		t.Fatalf("first claim limit = %d, want %d", calls[0].limit, perDomainConcurrency)
+	}
+	if !reflect.DeepEqual(calls[1].excluded, []string{"example.com"}) {
+		t.Fatalf("second claim excluded = %v, want [example.com]", calls[1].excluded)
+	}
+}
+
+func TestBlockedDeliveryKeys(t *testing.T) {
+	got := blockedDeliveryKeys(map[string]int{
+		"alpha.example": 2,
+		"beta.example":  1,
+		"zeta.example":  3,
+	}, 2)
+	want := []string{"alpha.example", "zeta.example"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("blockedDeliveryKeys = %v, want %v", got, want)
+	}
+}
+
+func TestDeliverSpoolFileStreamsMessage(t *testing.T) {
+	spoolDir := t.TempDir()
+	spoolPath := spoolDir + "/message.eml"
+	raw := []byte("From: bob@remote.test\r\nTo: alice@example.com\r\nSubject: queued\r\n\r\nhello\r\n")
+	if err := os.WriteFile(spoolPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mailStore := &maildir.Store{Root: t.TempDir()}
+	rel, size, err := deliverSpoolFile(mailStore, "alice@example.com", "INBOX", spoolPath)
+	if err != nil {
+		t.Fatalf("deliverSpoolFile: %v", err)
+	}
+	if size != int64(len(raw)) {
+		t.Fatalf("size = %d, want %d", size, len(raw))
+	}
+	rc, err := mailStore.Open("alice@example.com", rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	if err != nil || string(got) != string(raw) {
+		t.Fatalf("stored message = %q, err=%v", got, err)
 	}
 }
 

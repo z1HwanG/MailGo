@@ -4,6 +4,7 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -28,6 +29,9 @@ var queueStateSQL string
 
 //go:embed migrations/004_queue_outcome.sql
 var queueOutcomeSQL string
+
+//go:embed migrations/005_message_cache_stats.sql
+var messageCacheStatsSQL string
 
 // DB provides repositories for accounts, metadata, and the outbound queue.
 type DB struct {
@@ -67,7 +71,10 @@ func (d *DB) Migrate(ctx context.Context) error {
 	if _, err := d.Pool.Exec(ctx, queueStateSQL); err != nil {
 		return err
 	}
-	_, err := d.Pool.Exec(ctx, queueOutcomeSQL)
+	if _, err := d.Pool.Exec(ctx, queueOutcomeSQL); err != nil {
+		return err
+	}
+	_, err := d.Pool.Exec(ctx, messageCacheStatsSQL)
 	return err
 }
 
@@ -77,7 +84,7 @@ func (d *DB) Close() { d.Pool.Close() }
 // HashPassword hashes a password with Argon2id and a random 16-byte salt.
 func HashPassword(pw string) string {
 	salt := make([]byte, 16)
-	_, _ = rand.Read(salt)
+	rand.Read(salt)
 	key := argon2.IDKey([]byte(pw), salt, 1, 64*1024, 2, 32)
 	return "argon2id$" + base64.RawStdEncoding.EncodeToString(salt) + "$" + base64.RawStdEncoding.EncodeToString(key)
 }
@@ -91,7 +98,7 @@ func verifyPassword(encoded, pw string) bool {
 			return false
 		}
 		got := argon2.IDKey([]byte(pw), salt, 1, 64*1024, 2, 32)
-		return string(got) == string(want)
+		return subtle.ConstantTimeCompare(got, want) == 1
 	}
 	// Legacy sha256 hex fallback is intentionally omitted; reset legacy accounts.
 	return false
@@ -203,7 +210,7 @@ func (d *DB) CommitDelivery(ctx context.Context, messages []DeliveryMessage, out
 
 // UpdateMessageHeaderIndex stores parsed subject/sender metadata for search.
 func (d *DB) UpdateMessageHeaderIndex(ctx context.Context, owner, relpath, sender, subject string) error {
-	_, err := d.Pool.Exec(ctx, `UPDATE messages SET sender=$3, subject=$4 WHERE owner_email=$1 AND relpath=$2`,
+	_, err := d.Pool.Exec(ctx, `UPDATE messages SET sender=$3, subject=$4, header_cached_at=now() WHERE owner_email=$1 AND relpath=$2`,
 		owner, relpath, sender, subject)
 	return err
 }
@@ -215,8 +222,8 @@ func (d *DB) InsertMessageIndex(ctx context.Context, owner, folder, relpath stri
 		flags = []string{}
 	}
 	tag, err := d.Pool.Exec(ctx, `INSERT INTO messages
-		(owner_email, folder, relpath, sender, subject, flags, size_bytes)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		(owner_email, folder, relpath, sender, subject, flags, size_bytes, header_cached_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,now())
 		ON CONFLICT (owner_email, relpath) DO NOTHING`,
 		owner, folder, relpath, sender, subject, flags, size)
 	if err != nil {
@@ -230,7 +237,8 @@ func (d *DB) UpdateMessageIndex(ctx context.Context, owner, folder, relpath stri
 	if flags == nil {
 		flags = []string{}
 	}
-	tag, err := d.Pool.Exec(ctx, `UPDATE messages SET folder=$3, flags=$4, size_bytes=$5, sender=$6, subject=$7
+	tag, err := d.Pool.Exec(ctx, `UPDATE messages SET folder=$3, flags=$4, size_bytes=$5, sender=$6, subject=$7,
+		summary='', has_attachment=false, summary_cached_at=NULL, header_cached_at=now()
 		WHERE owner_email=$1 AND relpath=$2`, owner, relpath, folder, flags, size, sender, subject)
 	if err != nil {
 		return err
@@ -263,23 +271,49 @@ type QueueItem struct {
 // ClaimPending leases due jobs atomically. The claim token identifies the worker that owns
 // each delivery, and the lease expires so jobs from a crashed worker become claimable again.
 func (d *DB) ClaimPending(ctx context.Context, limit int) ([]QueueItem, error) {
-	tokenBytes := make([]byte, 16)
-	if _, err := rand.Read(tokenBytes); err != nil {
-		return nil, err
+	return d.ClaimPendingExcluding(ctx, limit, nil)
+}
+
+// ClaimPendingExcluding leases due jobs while skipping jobs whose recipient domains are
+// currently saturated. Candidate rows are limited before locking so claiming stays
+// index-driven instead of ranking the entire due queue.
+func (d *DB) ClaimPendingExcluding(ctx context.Context, limit int, excludedDomains []string) ([]QueueItem, error) {
+	if limit <= 0 {
+		return nil, nil
 	}
+	if excludedDomains == nil {
+		excludedDomains = []string{}
+	}
+	tokenBytes := make([]byte, 16)
+	rand.Read(tokenBytes)
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
-	rows, err := d.Pool.Query(ctx, `UPDATE outbound_queue
+	rows, err := d.Pool.Query(ctx, `WITH picked AS (
+			SELECT id
+			FROM outbound_queue
+			WHERE NOT done AND next_attempt_at <= now()
+				AND (claimed_until IS NULL OR claimed_until <= now())
+				AND NOT EXISTS (
+					SELECT 1 FROM unnest(recipients) AS recipient
+					WHERE lower(split_part(recipient, '@', 2)) = ANY($3::text[])
+				)
+			ORDER BY next_attempt_at ASC, id ASC
+			LIMIT $1
+		), locked AS (
+			SELECT q.id
+			FROM outbound_queue AS q
+			JOIN picked AS p ON p.id = q.id
+			WHERE NOT q.done
+				AND (q.claimed_until IS NULL OR q.claimed_until <= now())
+			FOR UPDATE OF q SKIP LOCKED
+		)
+		UPDATE outbound_queue AS q
 		SET next_attempt_at = now() + interval '15 minutes',
 			claimed_until = now() + interval '15 minutes',
 			claim_token = $2
-		WHERE id IN (
-			SELECT id FROM outbound_queue
-			WHERE NOT done AND next_attempt_at <= now()
-				AND (claimed_until IS NULL OR claimed_until <= now())
-			ORDER BY next_attempt_at LIMIT $1 FOR UPDATE SKIP LOCKED
-		)
-		RETURNING id, sender, recipients, spool_path, attempts, claim_token,
-			outcome, had_delivery, had_permanent_failure`, limit, token)
+		FROM locked AS l
+		WHERE q.id = l.id
+		RETURNING q.id, q.sender, q.recipients, q.spool_path, q.attempts, q.claim_token,
+			q.outcome, q.had_delivery, q.had_permanent_failure`, limit, token, excludedDomains)
 	if err != nil {
 		return nil, err
 	}
@@ -331,10 +365,18 @@ func (d *DB) UpdateQueueResult(ctx context.Context, id int64, claimToken string,
 }
 
 // ExportCoreTables returns JSON rows for backup; reindexable messages table is intentionally excluded.
+// All tables are read inside one repeatable-read, read-only transaction so the export is a
+// consistent snapshot instead of three independent queries racing with live changes.
 func (d *DB) ExportCoreTables(ctx context.Context) (map[string][]map[string]any, error) {
+	tx, err := d.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
 	out := make(map[string][]map[string]any)
 	for _, table := range []string{"domains", "users", "settings"} {
-		rows, err := d.Pool.Query(ctx, `SELECT * FROM `+pgx.Identifier{table}.Sanitize())
+		rows, err := tx.Query(ctx, `SELECT * FROM `+pgx.Identifier{table}.Sanitize()+` ORDER BY 1`)
 		if err != nil {
 			return nil, err
 		}
@@ -361,6 +403,9 @@ func (d *DB) ExportCoreTables(ctx context.Context) (map[string][]map[string]any,
 			return nil, err
 		}
 		out[table] = list
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

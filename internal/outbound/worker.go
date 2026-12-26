@@ -33,13 +33,14 @@ const (
 
 // Worker polls the PostgreSQL outbound_queue with a bounded delivery pool.
 type Worker struct {
-	cfg          config.Config
-	db           *store.DB
-	mail         *maildir.Store
-	notifier     *notify.Notifier
-	wake         chan struct{}
-	domainLimits *domainLimiter
-	claim        func(context.Context, int) ([]store.QueueItem, error)
+	cfg            config.Config
+	db             *store.DB
+	mail           *maildir.Store
+	notifier       *notify.Notifier
+	wake           chan struct{}
+	domainLimits   *domainLimiter
+	claim          func(context.Context, int) ([]store.QueueItem, error)
+	claimExcluding func(context.Context, int, []string) ([]store.QueueItem, error)
 }
 
 // New creates a bounded outbound worker pool.
@@ -71,7 +72,7 @@ func (w *Worker) Notify() {
 // Run blocks until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context) {
 	jobs := make(chan store.QueueItem)
-	done := make(chan struct{}, deliveryConcurrency)
+	done := make(chan store.QueueItem, deliveryConcurrency)
 	var workers sync.WaitGroup
 	for i := 0; i < deliveryConcurrency; i++ {
 		workers.Add(1)
@@ -79,7 +80,7 @@ func (w *Worker) Run(ctx context.Context) {
 			defer workers.Done()
 			for it := range jobs {
 				w.process(ctx, it)
-				done <- struct{}{}
+				done <- it
 			}
 		}()
 	}
@@ -88,23 +89,45 @@ func (w *Worker) Run(ctx context.Context) {
 	workers.Wait()
 }
 
-func (w *Worker) dispatch(ctx context.Context, jobs chan<- store.QueueItem, done <-chan struct{}) {
+func (w *Worker) dispatch(ctx context.Context, jobs chan<- store.QueueItem, done <-chan store.QueueItem) {
 	available := deliveryConcurrency
+	inflight := map[int64][]string{}
+	keyCounts := map[string]int{}
 	fill := func() {
-		if available == 0 || ctx.Err() != nil {
-			return
-		}
-		items, err := w.claimJobs(ctx, available)
-		if err != nil {
-			log.Printf("queue claim failed: %v", err)
-			return
-		}
-		for _, it := range items {
-			select {
-			case jobs <- it:
-				available--
-			case <-ctx.Done():
+		for available > 0 && ctx.Err() == nil {
+			blocked := blockedDeliveryKeys(keyCounts, perDomainConcurrency)
+			for _, key := range blocked {
+				if strings.HasPrefix(key, "relay:") {
+					return
+				}
+			}
+			claimLimit := 1
+			if len(keyCounts) == 0 {
+				claimLimit = available
+				if claimLimit > perDomainConcurrency {
+					claimLimit = perDomainConcurrency
+				}
+			}
+			items, err := w.claimJobs(ctx, claimLimit, blocked)
+			if err != nil {
+				log.Printf("queue claim failed: %v", err)
 				return
+			}
+			if len(items) == 0 {
+				return
+			}
+			for _, it := range items {
+				keys := w.deliveryLimitKeys(it.Recipients)
+				inflight[it.ID] = keys
+				for _, key := range keys {
+					keyCounts[key]++
+				}
+				select {
+				case jobs <- it:
+					available--
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 	}
@@ -117,7 +140,15 @@ func (w *Worker) dispatch(ctx context.Context, jobs chan<- store.QueueItem, done
 			return
 		case <-w.wake:
 			fill()
-		case <-done:
+		case it := <-done:
+			for _, key := range inflight[it.ID] {
+				if keyCounts[key] <= 1 {
+					delete(keyCounts, key)
+				} else {
+					keyCounts[key]--
+				}
+			}
+			delete(inflight, it.ID)
 			available++
 			fill()
 		case <-ticker.C:
@@ -126,11 +157,28 @@ func (w *Worker) dispatch(ctx context.Context, jobs chan<- store.QueueItem, done
 	}
 }
 
-func (w *Worker) claimJobs(ctx context.Context, limit int) ([]store.QueueItem, error) {
+func blockedDeliveryKeys(counts map[string]int, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	var blocked []string
+	for key, count := range counts {
+		if count >= limit {
+			blocked = append(blocked, key)
+		}
+	}
+	sort.Strings(blocked)
+	return blocked
+}
+
+func (w *Worker) claimJobs(ctx context.Context, limit int, excludedDomains []string) ([]store.QueueItem, error) {
 	if w.claim != nil {
 		return w.claim(ctx, limit)
 	}
-	return w.db.ClaimPending(ctx, limit)
+	if w.claimExcluding != nil {
+		return w.claimExcluding(ctx, limit, excludedDomains)
+	}
+	return w.db.ClaimPendingExcluding(ctx, limit, excludedDomains)
 }
 
 func (w *Worker) process(ctx context.Context, it store.QueueItem) {
@@ -216,24 +264,10 @@ func retryDelay(attempts int) int {
 // deliver returns the recipients that still need retry plus permanently rejected recipients.
 // Already-delivered recipients are never returned, preventing duplicate mail on retries.
 func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []string, delivered map[string]bool, permFailed map[string]string, err error) {
-	permFailed = map[string]string{}
 	delivered = map[string]bool{}
-	normalized := make([]string, 0, len(it.Recipients))
-	for _, rcpt := range it.Recipients {
-		addr, nerr := normalizeAddress(rcpt)
-		if nerr != nil {
-			permFailed[rcpt] = nerr.Error()
-			continue
-		}
-		normalized = append(normalized, addr)
-	}
+	normalized, permFailed := normalizeRecipients(it.Recipients)
 	allRecipients := normalized
 	if w.mail != nil {
-		rawData, rerr := os.ReadFile(it.SpoolPath)
-		if rerr != nil {
-			// Keep all unprocessed recipients pending; never treat a read error as delivered.
-			return remainingRecipients(normalized, delivered, permFailed), delivered, permFailed, rerr
-		}
 		var remoteList []string
 		var localErrs []error
 		for _, addr := range normalized {
@@ -246,7 +280,7 @@ func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []s
 				continue
 			}
 			if local {
-				if lerr := w.deliverLocal(ctx, it, addr, rawData); lerr != nil {
+				if lerr := w.deliverLocal(ctx, it, addr); lerr != nil {
 					// Transient local delivery failure: keep pending for retry.
 					localErrs = append(localErrs, fmt.Errorf("%s: %w", addr, lerr))
 					continue
@@ -317,13 +351,36 @@ func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []s
 	return remainingRecipients(allRecipients, delivered, permFailed), delivered, permFailed, errors.Join(errs...)
 }
 
+func normalizeRecipients(raw []string) ([]string, map[string]string) {
+	normalized := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	permFailed := map[string]string{}
+	for _, rcpt := range raw {
+		addr, err := normalizeAddress(rcpt)
+		if err != nil {
+			permFailed[rcpt] = err.Error()
+			continue
+		}
+		if seen[addr] {
+			continue
+		}
+		seen[addr] = true
+		normalized = append(normalized, addr)
+	}
+	return normalized, permFailed
+}
+
 func (w *Worker) deliveryLimitKeys(recipients []string) []string {
 	if w.cfg.RelayHost != "" {
 		return []string{"relay:" + strings.ToLower(w.cfg.RelayHost) + ":" + itoa(w.cfg.RelayPort)}
 	}
 	seen := make(map[string]bool, len(recipients))
 	keys := make([]string, 0, len(recipients))
-	for _, addr := range recipients {
+	for _, raw := range recipients {
+		addr := strings.ToLower(strings.TrimSpace(raw))
+		if normalized, err := normalizeAddress(raw); err == nil {
+			addr = normalized
+		}
 		domain := domainOf(addr)
 		if !seen[domain] {
 			seen[domain] = true
@@ -334,11 +391,11 @@ func (w *Worker) deliveryLimitKeys(recipients []string) []string {
 	return keys
 }
 
-func (w *Worker) deliverLocal(ctx context.Context, it store.QueueItem, rcpt string, raw []byte) error {
+func (w *Worker) deliverLocal(ctx context.Context, it store.QueueItem, rcpt string) error {
 	if _, err := w.db.EnsureMailbox(ctx, rcpt, "INBOX"); err != nil {
 		return err
 	}
-	rel, size, err := w.mail.Deliver(rcpt, "INBOX", strings.NewReader(string(raw)))
+	rel, size, err := deliverSpoolFile(w.mail, rcpt, "INBOX", it.SpoolPath)
 	if err != nil {
 		return err
 	}
@@ -347,9 +404,20 @@ func (w *Worker) deliverLocal(ctx context.Context, it store.QueueItem, rcpt stri
 		return err
 	}
 	if w.notifier != nil {
-		w.notifier.NotifyNewMail(rcpt, raw)
+		if raw, readErr := os.ReadFile(it.SpoolPath); readErr == nil {
+			w.notifier.NotifyNewMail(rcpt, raw)
+		}
 	}
 	return nil
+}
+
+func deliverSpoolFile(mailStore *maildir.Store, owner, folder, spoolPath string) (string, int64, error) {
+	f, err := os.Open(spoolPath)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	return mailStore.Deliver(owner, folder, f)
 }
 
 func remainingRecipients(all []string, delivered map[string]bool, permFailed map[string]string) []string {

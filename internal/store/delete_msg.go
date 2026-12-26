@@ -19,7 +19,8 @@ func (d *DB) GetMessageByUID(ctx context.Context, owner string, id int64) (Messa
 
 // ListAllUserMessages returns all indexed messages for a user across folders.
 func (d *DB) ListAllUserMessages(ctx context.Context, owner string) ([]MessageMeta, error) {
-	rows, err := d.Pool.Query(ctx, `SELECT id, owner_email, folder, relpath, sender, subject, flags, size_bytes, internal_date FROM messages WHERE owner_email=$1`, owner)
+	rows, err := d.Pool.Query(ctx, `SELECT id, owner_email, folder, relpath, sender, subject, flags, size_bytes, internal_date,
+		summary, has_attachment, summary_cached_at FROM messages WHERE owner_email=$1`, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -27,7 +28,8 @@ func (d *DB) ListAllUserMessages(ctx context.Context, owner string) ([]MessageMe
 	var out []MessageMeta
 	for rows.Next() {
 		var m MessageMeta
-		if err := rows.Scan(&m.ID, &m.OwnerEmail, &m.Folder, &m.RelPath, &m.Sender, &m.Subject, &m.Flags, &m.SizeBytes, &m.InternalDate); err != nil {
+		if err := rows.Scan(&m.ID, &m.OwnerEmail, &m.Folder, &m.RelPath, &m.Sender, &m.Subject, &m.Flags,
+			&m.SizeBytes, &m.InternalDate, &m.Summary, &m.HasAttachment, &m.SummaryCachedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

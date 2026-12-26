@@ -2,17 +2,36 @@ package store
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
+	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Settings keys stored in the settings table.
 const (
-	SettingRegistrationEnabled  = "registration_enabled"
-	SettingRegistrationInvite   = "registration_invite_code"
-	SettingRegistrationApproval = "registration_approval"
-	SettingRegistrationMaxUsers = "registration_max_users"
+	SettingRegistrationEnabled     = "registration_enabled"
+	SettingRegistrationInvite      = "registration_invite_code"
+	SettingRegistrationInviteLimit = "registration_invite_limit"
+	SettingRegistrationInviteUsed  = "registration_invite_used"
+	SettingRegistrationApproval    = "registration_approval"
+	SettingRegistrationMaxUsers    = "registration_max_users"
 )
+
+const registrationLockKey int64 = 741986301
+
+// Registration errors returned by atomic registration operations.
+var (
+	ErrInviteInvalid        = errors.New("邀请码不正确")
+	ErrInviteExhausted      = errors.New("邀请码已用完")
+	ErrInviteCodeGeneration = errors.New("无法生成新的邀请码，请重试")
+	ErrUserLimit            = errors.New("注册用户数已达上限，请联系管理员")
+	ErrEmailExists          = errors.New("该邮箱已被注册")
+)
+
+const inviteCodeMaxAttempts = 16
 
 // GetSettings returns all key/value settings.
 func (d *DB) GetSettings(ctx context.Context) (map[string]string, error) {
@@ -67,9 +86,205 @@ func (d *DB) RegisterUser(ctx context.Context, email, password, status string) e
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return errors.New("该邮箱已被注册")
+		return ErrEmailExists
 	}
 	return nil
+}
+
+func settingValueTx(ctx context.Context, tx pgx.Tx, key string) (string, bool, error) {
+	var value string
+	err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	return value, err == nil, err
+}
+
+func nonNegativeSetting(value string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func inviteUsedAfterUpdate(oldCode string, oldUsed int, newCode string) int {
+	if newCode == "" || newCode != oldCode {
+		return 0
+	}
+	if oldUsed < 0 {
+		return 0
+	}
+	return oldUsed
+}
+
+func generateDistinctInviteCode(currentCode string, generate func() (string, error)) (string, error) {
+	currentCode = strings.TrimSpace(currentCode)
+	for attempt := 0; attempt < inviteCodeMaxAttempts; attempt++ {
+		code, err := generate()
+		if err != nil {
+			return "", err
+		}
+		code = strings.TrimSpace(code)
+		if code != "" && code != currentCode {
+			return code, nil
+		}
+	}
+	return "", ErrInviteCodeGeneration
+}
+
+func checkInviteAccess(currentCode, suppliedCode string, limit, used int) error {
+	if currentCode == "" {
+		return nil
+	}
+	if subtle.ConstantTimeCompare([]byte(suppliedCode), []byte(currentCode)) != 1 {
+		return ErrInviteInvalid
+	}
+	if limit > 0 && used >= limit {
+		return ErrInviteExhausted
+	}
+	return nil
+}
+
+// UpdateRegistrationSettings saves registration restrictions while preserving invite usage
+// when the invite code itself is unchanged.
+func (d *DB) UpdateRegistrationSettings(ctx context.Context, inviteCode string, inviteLimit int, approval bool, maxUsers int) error {
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, registrationLockKey); err != nil {
+		return err
+	}
+	oldCode, _, err := settingValueTx(ctx, tx, SettingRegistrationInvite)
+	if err != nil {
+		return err
+	}
+	oldUsedValue, _, err := settingValueTx(ctx, tx, SettingRegistrationInviteUsed)
+	if err != nil {
+		return err
+	}
+	used := inviteUsedAfterUpdate(oldCode, nonNegativeSetting(oldUsedValue), inviteCode)
+	if inviteCode == "" {
+		inviteLimit = 0
+		used = 0
+	}
+	values := map[string]string{
+		SettingRegistrationInvite:      inviteCode,
+		SettingRegistrationInviteLimit: strconv.Itoa(inviteLimit),
+		SettingRegistrationInviteUsed:  strconv.Itoa(used),
+		SettingRegistrationApproval:    strconv.FormatBool(approval),
+		SettingRegistrationMaxUsers:    strconv.Itoa(maxUsers),
+	}
+	for key, value := range values {
+		if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1,$2)
+			ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// ReplaceInvitationCode atomically selects a new invite code different from the active one
+// and resets its usage counter only after a distinct code has been chosen.
+func (d *DB) ReplaceInvitationCode(ctx context.Context, inviteLimit int, generate func() (string, error)) (string, error) {
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, registrationLockKey); err != nil {
+		return "", err
+	}
+	currentCode, _, err := settingValueTx(ctx, tx, SettingRegistrationInvite)
+	if err != nil {
+		return "", err
+	}
+	inviteCode, err := generateDistinctInviteCode(currentCode, generate)
+	if err != nil {
+		return "", err
+	}
+	for key, value := range map[string]string{
+		SettingRegistrationInvite:      inviteCode,
+		SettingRegistrationInviteLimit: strconv.Itoa(inviteLimit),
+		SettingRegistrationInviteUsed:  "0",
+	} {
+		if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1,$2)
+			ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value); err != nil {
+			return "", err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return inviteCode, nil
+}
+
+// RegisterUserWithInvite atomically validates registration limits, consumes one invite use
+// only after the account insert succeeds, and commits all changes together.
+func (d *DB) RegisterUserWithInvite(ctx context.Context, email, password, status, inviteCode string) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+	inviteCode = strings.TrimSpace(inviteCode)
+	if status == "" {
+		status = "active"
+	}
+	hash := HashPassword(password)
+
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, registrationLockKey); err != nil {
+		return err
+	}
+	currentInvite, _, err := settingValueTx(ctx, tx, SettingRegistrationInvite)
+	if err != nil {
+		return err
+	}
+	limitValue, _, err := settingValueTx(ctx, tx, SettingRegistrationInviteLimit)
+	if err != nil {
+		return err
+	}
+	usedValue, _, err := settingValueTx(ctx, tx, SettingRegistrationInviteUsed)
+	if err != nil {
+		return err
+	}
+	maxUsersValue, _, err := settingValueTx(ctx, tx, SettingRegistrationMaxUsers)
+	if err != nil {
+		return err
+	}
+	inviteLimit := nonNegativeSetting(limitValue)
+	inviteUsed := nonNegativeSetting(usedValue)
+	if err := checkInviteAccess(currentInvite, inviteCode, inviteLimit, inviteUsed); err != nil {
+		return err
+	}
+	if maxUsers := nonNegativeSetting(maxUsersValue); maxUsers > 0 {
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+			return err
+		}
+		if count >= maxUsers {
+			return ErrUserLimit
+		}
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin, status) VALUES ($1,$2,false,$3)
+		ON CONFLICT (email) DO NOTHING`, email, hash, status)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrEmailExists
+	}
+	if currentInvite != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1,$2)
+			ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`,
+			SettingRegistrationInviteUsed, strconv.Itoa(inviteUsed+1)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // SetUserStatus changes an account status (active, pending, disabled).

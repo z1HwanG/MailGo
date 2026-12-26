@@ -128,6 +128,15 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 }
 
 func (s *session) Rcpt(to string, opts *smtp.RcptOptions) error {
+	to = normalizeSMTPRecipient(to)
+	if to == "" || !strings.Contains(to, "@") {
+		return &smtp.SMTPError{Code: 550, Message: "Invalid recipient address"}
+	}
+	for _, existing := range s.rcpts {
+		if existing == to {
+			return nil
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	local, err := s.b.s.db.IsLocalUser(ctx, to)
@@ -149,6 +158,7 @@ func (s *session) Rcpt(to string, opts *smtp.RcptOptions) error {
 
 func (s *session) Data(r io.Reader) error {
 	s.b.s.spoolDirMu()
+	s.rcpts = uniqueRecipients(s.rcpts)
 	f, err := os.CreateTemp(s.b.s.spoolDir, "msg-*.eml")
 	if err != nil {
 		return temporarySMTPError("create spool file", err)
@@ -195,25 +205,6 @@ func (s *session) Data(r io.Reader) error {
 			address = strings.ToLower(strings.TrimSpace(rcpt))
 		}
 		targets = append(targets, deliveryTarget{address: address, local: local})
-	}
-
-	needLocalData := s.b.submission && s.authed != ""
-	for _, target := range targets {
-		if target.local {
-			needLocalData = true
-			break
-		}
-	}
-	var localData []byte
-	if needLocalData {
-		if localRaw != nil {
-			localData = localRaw
-		} else {
-			localData, err = os.ReadFile(spoolPath)
-			if err != nil {
-				return temporarySMTPError("read spool file", err)
-			}
-		}
 	}
 
 	var outbound []string
@@ -268,7 +259,14 @@ func (s *session) Data(r io.Reader) error {
 		if !target.local {
 			continue
 		}
-		rel, size, derr := s.b.s.mail.Deliver(target.address, "INBOX", bytes.NewReader(localData))
+		var rel string
+		var size int64
+		var derr error
+		if localRaw != nil {
+			rel, size, derr = s.b.s.mail.Deliver(target.address, "INBOX", bytes.NewReader(localRaw))
+		} else {
+			rel, size, derr = deliverSpoolFile(s.b.s.mail, target.address, "INBOX", spoolPath)
+		}
 		if derr != nil {
 			cleanupDeliveredFiles()
 			return temporarySMTPError("deliver local message", derr)
@@ -281,8 +279,15 @@ func (s *session) Data(r io.Reader) error {
 	}
 
 	// Save a copy into the authenticated sender's Sent mailbox.
-	if len(outbound) > 0 && s.b.submission && s.authed != "" {
-		rel, size, derr := s.b.s.mail.Deliver(s.authed, "Sent", bytes.NewReader(outboundData))
+	if s.b.submission && s.authed != "" {
+		var rel string
+		var size int64
+		var derr error
+		if len(outbound) > 0 {
+			rel, size, derr = s.b.s.mail.Deliver(s.authed, "Sent", bytes.NewReader(outboundData))
+		} else {
+			rel, size, derr = deliverSpoolFile(s.b.s.mail, s.authed, "Sent", spoolPath)
+		}
 		if derr != nil {
 			log.Printf("smtp save Sent copy failed: %v", derr)
 		} else {
@@ -304,14 +309,55 @@ func (s *session) Data(r io.Reader) error {
 	}
 	keepOutboundSpool = true
 
-	if s.b.s.notifier != nil {
+	needNotification := false
+	for _, target := range targets {
+		if target.local && target.address != s.authed {
+			needNotification = true
+			break
+		}
+	}
+	if s.b.s.notifier != nil && needNotification {
+		notificationData := localRaw
+		if notificationData == nil {
+			notificationData, err = os.ReadFile(spoolPath)
+			if err != nil {
+				log.Printf("smtp read notification body failed: %v", err)
+			}
+		}
 		for _, target := range targets {
-			if target.local && target.address != s.authed {
-				s.b.s.notifier.NotifyNewMail(target.address, localData)
+			if target.local && target.address != s.authed && notificationData != nil {
+				s.b.s.notifier.NotifyNewMail(target.address, notificationData)
 			}
 		}
 	}
 	return nil
+}
+
+func normalizeSMTPRecipient(address string) string {
+	return strings.ToLower(strings.TrimSpace(address))
+}
+
+func uniqueRecipients(recipients []string) []string {
+	seen := make(map[string]bool, len(recipients))
+	out := make([]string, 0, len(recipients))
+	for _, recipient := range recipients {
+		address := normalizeSMTPRecipient(recipient)
+		if address == "" || seen[address] {
+			continue
+		}
+		seen[address] = true
+		out = append(out, address)
+	}
+	return out
+}
+
+func deliverSpoolFile(mailStore *maildir.Store, owner, folder, spoolPath string) (string, int64, error) {
+	f, err := os.Open(spoolPath)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	return mailStore.Deliver(owner, folder, f)
 }
 
 func writeSpoolFile(path string, data []byte) error {

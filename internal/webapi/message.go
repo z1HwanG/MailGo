@@ -334,6 +334,17 @@ func parseMessageParts(r io.Reader) (parsedMessage, error) {
 			}
 			break
 		}
+		if filename, contentType, ok := attachmentMeta(p); ok {
+			if filename == "" {
+				filename = "attachment"
+			}
+			size, _ := io.Copy(io.Discard, p.Body)
+			view.Attachments = append(view.Attachments, attachmentInfo{
+				Index: attachmentIndex, Filename: filename, ContentType: contentType, Size: size,
+			})
+			attachmentIndex++
+			continue
+		}
 		if h, ok := p.Header.(*mail.InlineHeader); ok {
 			ct, ctParams, _ := h.ContentType()
 			ct = strings.ToLower(ct)
@@ -354,32 +365,100 @@ func parseMessageParts(r io.Reader) (parsedMessage, error) {
 				continue
 			}
 		}
-		if filename, contentType, ok := attachmentMeta(p); ok {
-			if filename == "" {
-				filename = "attachment"
-			}
-			data, _ := io.ReadAll(io.LimitReader(p.Body, maxWebAttachmentBytes))
-			view.Attachments = append(view.Attachments, attachmentInfo{
-				Index: attachmentIndex, Filename: filename, ContentType: contentType, Size: int64(len(data)),
-			})
-			attachmentIndex++
-			_, _ = io.Copy(io.Discard, p.Body)
-			continue
-		}
 		_, _ = io.Copy(io.Discard, p.Body)
 	}
 	return view, nil
 }
 
 const maxTextPartBytes = 8 << 20
+const maxPreviewSourceBytes = 256 << 10
 
 func readTextPart(r io.Reader, _ string) (string, bool) {
-	b, _ := io.ReadAll(io.LimitReader(r, maxTextPartBytes+1))
-	truncated := len(b) > maxTextPartBytes
+	return readLimitedText(r, maxTextPartBytes)
+}
+
+func readLimitedText(r io.Reader, limit int64) (string, bool) {
+	b, _ := io.ReadAll(io.LimitReader(r, limit+1))
+	truncated := int64(len(b)) > limit
 	if truncated {
-		b = b[:maxTextPartBytes]
+		b = b[:limit]
 	}
 	return strings.ToValidUTF8(string(b), "�"), truncated
+}
+
+type messageSummary struct {
+	Subject       string
+	From          string
+	Preview       string
+	HasAttachment bool
+}
+
+// parseMessageSummary extracts list metadata while reading only a small prefix of each text part.
+// Attachment bodies are skipped without allocating or decoding their full contents.
+func parseMessageSummary(r io.Reader) (messageSummary, error) {
+	mr, err := mail.CreateReader(r)
+	if err != nil {
+		return messageSummary{}, err
+	}
+	summary := messageSummary{}
+	summary.Subject, _ = mr.Header.Subject()
+	summary.From = strings.TrimSpace(mr.Header.Get("From"))
+	if addrs, err := mr.Header.AddressList("From"); err == nil && len(addrs) > 0 {
+		summary.From = addrs[0].String()
+	}
+
+	var plainBody, htmlBody string
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil && (part == nil || (!gomessage.IsUnknownCharset(err) && !gomessage.IsUnknownEncoding(err))) {
+			return summary, err
+		}
+		if part == nil {
+			continue
+		}
+		if _, _, ok := attachmentMeta(part); ok {
+			summary.HasAttachment = true
+			continue
+		}
+		if h, ok := part.Header.(*mail.InlineHeader); ok {
+			contentType, _, _ := h.ContentType()
+			contentType = strings.ToLower(contentType)
+			if strings.HasPrefix(contentType, "text/plain") || contentType == "text" {
+				if plainBody == "" {
+					plainBody, _ = readLimitedText(part.Body, maxPreviewSourceBytes)
+				}
+				continue
+			}
+			if contentType == "text/html" && htmlBody == "" {
+				htmlBody, _ = readLimitedText(part.Body, maxPreviewSourceBytes)
+				continue
+			}
+		}
+	}
+
+	body := plainBody
+	if body == "" && htmlBody != "" {
+		body = htmlToPlainText(htmlBody)
+	}
+	summary.Preview = summarizePreview(body)
+	return summary, nil
+}
+
+func summarizePreview(body string) string {
+	body = strings.Join(strings.Fields(body), " ")
+	runes := []rune(body)
+	if len(runes) > 110 {
+		return string(runes[:110]) + "…"
+	}
+	return body
+}
+
+func streamAttachmentBody(w io.Writer, body io.Reader) error {
+	_, err := io.Copy(w, body)
+	return err
 }
 
 func attachmentMeta(p *mail.Part) (filename, contentType string, ok bool) {
