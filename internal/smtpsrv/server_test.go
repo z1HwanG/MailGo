@@ -1,6 +1,7 @@
 package smtpsrv
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -8,9 +9,120 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
+	"github.com/z1HwanG/MailGo/internal/config"
 	"github.com/z1HwanG/MailGo/internal/maildir"
 )
+
+func TestSessionImplementsGoSmtpAuthSession(t *testing.T) {
+	// Compile-time assertion is also in server.go; verify runtime interface too.
+	var sess smtp.Session = &session{}
+	if _, ok := sess.(smtp.AuthSession); !ok {
+		t.Fatal("*session does not satisfy smtp.AuthSession at runtime")
+	}
+}
+
+func TestAuthMechanismsRequireSubmissionAndTLS(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		submission bool
+		isTLS      bool
+		want       []string
+	}{
+		{name: "port 25 inbound plaintext", submission: false, isTLS: false, want: nil},
+		{name: "port 25 inbound over TLS still has no AUTH", submission: false, isTLS: true, want: nil},
+		{name: "587 submission before STARTTLS", submission: true, isTLS: false, want: nil},
+		{name: "587 submission after STARTTLS", submission: true, isTLS: true, want: []string{sasl.Plain}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &session{b: &backend{submission: tc.submission}, isTLS: tc.isTLS}
+			if got := s.AuthMechanisms(); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("AuthMechanisms() = %v, want %v", got, tc.want)
+			}
+			if len(tc.want) == 0 {
+				if _, err := s.Auth(sasl.Plain); !errors.Is(err, smtp.ErrAuthUnsupported) {
+					t.Fatalf("Auth(PLAIN) error = %v, want ErrAuthUnsupported", err)
+				}
+			} else {
+				if _, err := s.Auth(sasl.Plain); err != nil {
+					t.Fatalf("Auth(PLAIN) on TLS submission failed: %v", err)
+				}
+				if _, err := s.Auth("LOGIN"); !errors.Is(err, smtp.ErrAuthUnknownMechanism) {
+					t.Fatalf("Auth(LOGIN) error = %v, want ErrAuthUnknownMechanism", err)
+				}
+			}
+		})
+	}
+}
+
+func TestNewSMTPServerNeverAllowsInsecureAuth(t *testing.T) {
+	s := &Server{cfg: config.Config{Hostname: "mail.test"}} // tlsCfg nil must still disallow insecure AUTH
+	for _, submission := range []bool{false, true} {
+		srv := s.newSMTPServer(submission)
+		if srv.AllowInsecureAuth {
+			t.Fatalf("newSMTPServer(submission=%v) AllowInsecureAuth = true, want false", submission)
+		}
+		sess, err := srv.Backend.NewSession(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := sess.(smtp.AuthSession); !ok {
+			t.Fatal("NewSession result must implement smtp.AuthSession")
+		}
+	}
+}
+
+func TestAuthPlainServerCredentialFlow(t *testing.T) {
+	s := &session{
+		b:     &backend{submission: true},
+		isTLS: true,
+		checkPassword: func(_ context.Context, email, password string) bool {
+			return email == "alice@mail.test" && password == "secret-pass"
+		},
+	}
+	saslSrv, err := s.Auth(sasl.Plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without initial response, PLAIN server first emits an empty challenge.
+	challenge, done, err := saslSrv.Next(nil)
+	if err != nil || done || len(challenge) != 0 {
+		t.Fatalf("plain challenge step = (%q, %v, %v), want empty challenge", challenge, done, err)
+	}
+	if _, done, err := saslSrv.Next([]byte("\x00alice@mail.test\x00secret-pass")); err != nil || !done {
+		t.Fatalf("valid PLAIN response failed: done=%v err=%v", done, err)
+	}
+	if s.authed != "alice@mail.test" {
+		t.Fatalf("session authed = %q, want alice@mail.test", s.authed)
+	}
+
+	for _, tc := range []struct {
+		name string
+		resp []byte
+	}{
+		{name: "wrong password", resp: []byte("\x00alice@mail.test\x00wrong")},
+		{name: "mismatched identity", resp: []byte("bob@mail.test\x00alice@mail.test\x00secret-pass")},
+		{name: "malformed payload", resp: []byte("bad-payload")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := &session{
+				b: &backend{submission: true}, isTLS: true,
+				checkPassword: s.checkPassword,
+			}
+			srv, err := bad.Auth(sasl.Plain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := srv.Next(tc.resp); err == nil {
+				t.Fatal("expected authentication error")
+			}
+			if bad.authed != "" {
+				t.Fatalf("failed auth set authed = %q", bad.authed)
+			}
+		})
+	}
+}
 
 func TestTemporarySMTPErrorUses451(t *testing.T) {
 	err := temporarySMTPError("test", errors.New("database unavailable"))

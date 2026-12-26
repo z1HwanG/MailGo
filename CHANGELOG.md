@@ -5,6 +5,14 @@ GitHub Release 页面会由 Actions 根据自上一个 Tag 以来的 Squash 提�
 
 ## [Unreleased]
 
+## [0.0.8] - 2026-12-27
+
+### Changed
+- **邮箱界面三栏视觉统一**：左侧栏、邮件列表与阅读区统一圆角、边框、栏间距与页面留白，整体布局层次更清晰一致。
+
+### Fixed
+- **SMTP 587 认证提交**：修复 `session.Auth` 签名与 go-smtp `AuthSession` 接口不匹配导致 587 STARTTLS 后 EHLO 不广播 `AUTH`、邮件客户端无法登录发信的问题；明确仅 587 submission 在完成 TLS 后提供 `PLAIN` 认证，25 入站端口及未加密明文连接均不广播、不接受 `AUTH`，并补充接口断言与 TLS/明文边界单元测试。
+
 ## [0.0.7] - 2026-12-27
 
 ### Added
