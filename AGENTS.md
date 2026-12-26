@@ -25,6 +25,16 @@ Run static checks only — do not start a local web preview server or open headl
 - GitHub repository settings: squash merge only, `Automatically delete head branches` enabled. `Dependabot` is enabled weekly for Go modules and GitHub Actions.
 - Line endings: `.gitattributes` forces `eol=lf` for shell scripts and text files (`*.ps1`/`*.bat` stay CRLF). Never commit CRLF shell scripts.
 
+## Autonomous Execution Triggers
+
+- When the user asks to implement a change **with** phrases like `发布上线`, `完整工作流发布`, `按工作流上线`, or `deploy/release`:
+  autonomously execute the FULL chain without pausing between steps (Issue -> branch -> L1 -> PR -> L2 CI -> Squash Merge -> Gitea main sync -> L3 CI -> next version Tag -> both remotes -> GitHub Release ready -> SSH deploy -> smoke-check.sh).
+- **Default version bump**: auto-increment the patch number from the latest `v*` tag (e.g. `v0.0.1` -> `v0.0.2`). Only increment the minor number (e.g. `v0.1.0`) if the user explicitly asks for a feature milestone/minor release or a specific tag. Never modify or re-push an existing tag.
+- Do **not** stop to ask "should I merge / tag / deploy now" when the user explicitly requested release/deployment. Run approvals only where the sandbox or platform requires them.
+- Stop at the PR stage without merging when the user says `先不要合并` / `等我确认`; merge but do not tag/deploy when the user says `先不要发版` / `不部署`.
+- Do **not** start local servers or browser previews at any stage. GitHub web-flow GPG notices on Forgejo are informational and do not block the workflow.
+- Pause and ask the user only for: destructive DB changes (drop/rename column/table without expand-contract safety), credentials not available on the machine, or repeated CI/deploy failures that cannot be resolved safely.
+
 ## Dual Remotes (GitHub = Source of Truth, Gitea = Mirror + Private Runner)
 
 - `origin` -> `https://github.com/z1HwanG/MailGo.git` — **only place for Issues, Milestones, Labels, PRs and Releases.** Topic branches are pushed only to `origin`.
