@@ -4,18 +4,23 @@ package backup
 import (
 	"archive/zip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -51,10 +56,69 @@ type Service struct {
 	Dir     string
 	Maildir string
 	Export  Exporter
+
+	wakeMu   sync.Mutex
+	wake     chan struct{}
+	gateOnce sync.Once
+	gate     chan struct{}
+}
+
+// Schedule controls automatic backup timing and retention.
+type Schedule struct {
+	Interval time.Duration
+	Keep     int
+}
+
+// Persisted schedule setting keys.
+const (
+	SettingInterval = "backup_interval"
+	SettingKeep     = "backup_keep"
+)
+
+// ScheduleProvider returns the current persisted backup schedule.
+type ScheduleProvider func(context.Context) (Schedule, error)
+
+// ScheduleFromSettings overlays persisted values on defaults. Missing or invalid values
+// retain the supplied fallback, preserving environment-based behavior for old installs.
+func ScheduleFromSettings(values map[string]string, fallback Schedule) Schedule {
+	schedule := fallback
+	if raw, ok := values[SettingInterval]; ok {
+		if interval, err := time.ParseDuration(strings.TrimSpace(raw)); err == nil && interval >= 0 {
+			schedule.Interval = interval
+		}
+	}
+	if raw, ok := values[SettingKeep]; ok {
+		if keep, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && keep >= 0 {
+			schedule.Keep = keep
+		}
+	}
+	return schedule
+}
+
+// acquireCreate serializes manual and scheduled backups while still honoring
+// cancellation for callers waiting on an in-flight archive.
+func (s *Service) acquireCreate(ctx context.Context) (func(), error) {
+	s.gateOnce.Do(func() { s.gate = make(chan struct{}, 1) })
+	select {
+	case s.gate <- struct{}{}:
+		return func() { <-s.gate }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Create streams Maildir plus exported database rows into a single zip file on disk.
+// Concurrent manual and scheduled calls are serialized, Maildir tmp entries are skipped,
+// and files that vanish during the walk (concurrent delivery or flag rename) are ignored.
 func (s *Service) Create(ctx context.Context) (Info, error) {
+	release, err := s.acquireCreate(ctx)
+	if err != nil {
+		return Info{}, err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return Info{}, err
+	}
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return Info{}, err
 	}
@@ -63,38 +127,39 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 		return Info{}, err
 	}
 	tmpName := tmp.Name()
+	closed := false
 	defer func() {
-		tmp.Close()
+		if !closed {
+			_ = tmp.Close()
+		}
 		_ = os.Remove(tmpName)
 	}()
 
 	hashes := make(map[string]string)
 	zw := zip.NewWriter(tmp)
-	err = filepath.Walk(s.Maildir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if info.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(s.Maildir, path)
+	err = walkMaildirFiles(ctx, s.Maildir, func(relSlash, path string) error {
+		archiveName := "maildir/" + relSlash
+		h, ok, err := addMaildirFile(ctx, zw, archiveName, path)
 		if err != nil {
 			return err
 		}
-		archiveName := "maildir/" + filepath.ToSlash(rel)
-		h, err := writeFileEntry(zw, archiveName, path)
-		if err != nil {
-			return err
+		if ok {
+			hashes[archiveName] = h
 		}
-		hashes[archiveName] = h
 		return nil
 	})
 	if err != nil {
 		return Info{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return Info{}, err
+	}
 
 	rows, err := s.Export.ExportCoreTables(ctx)
 	if err != nil {
+		return Info{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return Info{}, err
 	}
 	data, err := json.Marshal(rows)
@@ -126,46 +191,152 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 	if err := zw.Close(); err != nil {
 		return Info{}, err
 	}
-	base := "backup-" + time.Now().UTC().Format("20060102-150405")
-	name := base + ".zip"
-	finalName := filepath.Join(s.Dir, name)
-	for i := 1; ; i++ {
-		_, statErr := os.Stat(finalName)
-		if statErr == nil {
-			name = fmt.Sprintf("%s-%d.zip", base, i)
-			finalName = filepath.Join(s.Dir, name)
-			continue
-		}
-		if os.IsNotExist(statErr) {
-			break
-		}
-		return Info{}, statErr
+	if err := tmp.Sync(); err != nil {
+		return Info{}, err
 	}
 	if err := tmp.Close(); err != nil {
 		return Info{}, err
 	}
+	closed = true
+
+	name, err := s.allocateBackupName(m.CreatedAt)
+	if err != nil {
+		return Info{}, err
+	}
+	finalName := filepath.Join(s.Dir, name)
 	if err := os.Rename(tmpName, finalName); err != nil {
 		return Info{}, err
 	}
-	st, _ := os.Stat(finalName)
+	if err := syncDir(s.Dir); err != nil {
+		return Info{}, err
+	}
+	st, err := os.Stat(finalName)
+	if err != nil {
+		return Info{}, err
+	}
 	return Info{Name: name, SizeBytes: st.Size(), CreatedAt: m.CreatedAt}, nil
 }
 
-func writeFileEntry(zw *zip.Writer, name, path string) (string, error) {
+func (s *Service) allocateBackupName(createdAt time.Time) (string, error) {
+	base := "backup-" + createdAt.UTC().Format("20060102-150405")
+	for attempt := 0; attempt < 16; attempt++ {
+		var token [4]byte
+		if _, err := rand.Read(token[:]); err != nil {
+			return "", err
+		}
+		name := base + "-" + hex.EncodeToString(token[:]) + ".zip"
+		_, statErr := os.Stat(filepath.Join(s.Dir, name))
+		if errors.Is(statErr, os.ErrNotExist) {
+			return name, nil
+		}
+		if statErr != nil {
+			return "", statErr
+		}
+	}
+	return "", errors.New("failed to allocate a unique backup name")
+}
+
+const restoreStagingPrefix = ".restore-staging-"
+
+func walkMaildirFiles(ctx context.Context, root string, fn func(relSlash, path string) error) error {
+	return filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if walkErr != nil {
+			if path != root && errors.Is(walkErr, fs.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if info == nil {
+			return nil
+		}
+		if info.IsDir() {
+			if path != root && skipMaildirDir(info.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !info.Mode().IsRegular() || skipMaildirEntry(info.Name()) {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		return fn(filepath.ToSlash(rel), path)
+	})
+}
+
+func skipMaildirDir(name string) bool {
+	return name == "tmp" || strings.HasPrefix(name, restoreStagingPrefix)
+}
+
+func skipMaildirEntry(name string) bool {
+	return strings.HasPrefix(name, ".restore-")
+}
+
+// addMaildirFile opens path before creating the zip entry so a file that vanishes between
+// the directory walk and the open is skipped without leaving an unlisted entry in the archive.
+// The boolean reports whether the entry was written.
+func addMaildirFile(ctx context.Context, zw *zip.Writer, name, path string) (string, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
 	}
 	defer f.Close()
 	w, err := zw.Create(name)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	hw := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(w, hw), f); err != nil {
-		return "", err
+	if _, err := copyWithContext(ctx, io.MultiWriter(w, hw), f); err != nil {
+		return "", false, err
 	}
-	return hex.EncodeToString(hw.Sum(nil)), nil
+	return hex.EncodeToString(hw.Sum(nil)), true, nil
+}
+
+func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
+	buf := make([]byte, 32*1024)
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			copied, writeErr := dst.Write(buf[:n])
+			written += int64(copied)
+			if writeErr != nil {
+				return written, writeErr
+			}
+			if copied != n {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return written, nil
+			}
+			return written, readErr
+		}
+	}
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // List returns all completed backup archives newest first.
@@ -238,23 +409,34 @@ func (s *Service) Prune(keep int) ([]string, error) {
 	return removed, firstErr
 }
 
-// RunScheduler creates backups on the configured interval and prunes old archives.
-// It runs an initial backup immediately when no recent backup exists.
-func (s *Service) RunScheduler(ctx context.Context, interval time.Duration, keep int) {
-	if interval <= 0 {
-		return
-	}
+// RunScheduler creates backups according to the latest schedule and prunes old archives.
+// Settings changes wake the loop immediately, so interval and retention changes apply
+// without restarting the process. It runs an initial backup when no recent backup exists.
+func (s *Service) RunScheduler(ctx context.Context, provider ScheduleProvider) {
 	for {
-		delay := s.nextDelay(time.Now(), interval)
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+		schedule, err := provider(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
 				return
-			case <-timer.C:
-				continue
 			}
+			log.Printf("backup schedule settings failed: %v", err)
+			if !s.wait(ctx, time.Minute) {
+				return
+			}
+			continue
+		}
+		if schedule.Interval <= 0 {
+			if !s.wait(ctx, 0) {
+				return
+			}
+			continue
+		}
+		delay := s.nextDelay(time.Now(), schedule.Interval)
+		if delay > 0 {
+			if !s.wait(ctx, delay) {
+				return
+			}
+			continue
 		}
 		createCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		info, err := s.Create(createCtx)
@@ -264,16 +446,16 @@ func (s *Service) RunScheduler(ctx context.Context, interval time.Duration, keep
 				return
 			}
 			log.Printf("automatic backup failed: %v", err)
-			timer := time.NewTimer(interval)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+			if !s.wait(ctx, schedule.Interval) {
 				return
-			case <-timer.C:
 			}
 			continue
 		}
 		log.Printf("automatic backup created: %s (%d bytes)", info.Name, info.SizeBytes)
+		keep := schedule.Keep
+		if latest, providerErr := provider(ctx); providerErr == nil {
+			keep = latest.Keep
+		}
 		removed, pruneErr := s.Prune(keep)
 		if pruneErr != nil {
 			log.Printf("backup retention cleanup failed: %v", pruneErr)
@@ -281,6 +463,46 @@ func (s *Service) RunScheduler(ctx context.Context, interval time.Duration, keep
 		if len(removed) > 0 {
 			log.Printf("backup retention removed %d old archive(s)", len(removed))
 		}
+	}
+}
+
+// NotifyScheduleChanged wakes the scheduler to reload settings and recalculate the next run.
+func (s *Service) NotifyScheduleChanged() {
+	wake := s.wakeChannel()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) wakeChannel() chan struct{} {
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	if s.wake == nil {
+		s.wake = make(chan struct{}, 1)
+	}
+	return s.wake
+}
+
+func (s *Service) wait(ctx context.Context, delay time.Duration) bool {
+	wake := s.wakeChannel()
+	if delay <= 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-wake:
+			return true
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	case <-wake:
+		return true
 	}
 }
 
@@ -348,67 +570,168 @@ func (s *Service) ReadCoreRows(name string) (map[string][]map[string]any, error)
 	return rows, nil
 }
 
-// RestoreMaildir streams Maildir entries from a verified archive into dest.
-// Each file is written to a temporary file and atomically renamed into place.
-func (s *Service) RestoreMaildir(name, dest string) (RestoreStats, error) {
-	var stats RestoreStats
+type stagedRestoreFile struct {
+	relSlash string
+	size     int64
+}
+
+// RestoreStage is a validated Maildir extraction waiting to be committed into the live
+// Maildir tree. Nothing under dest is modified until Commit is called.
+type RestoreStage struct {
+	dest  string
+	dir   string
+	files []stagedRestoreFile
+	Stats RestoreStats
+}
+
+// StageRestore extracts every Maildir entry into a private staging directory inside dest.
+// Invalid paths, corrupt entries, duplicates, and cancellations abort before any live file
+// is touched, so a failed restore can be retried without leaving a half-restored mailbox.
+func (s *Service) StageRestore(ctx context.Context, name, dest string) (*RestoreStage, error) {
 	f, err := s.Open(name)
 	if err != nil {
-		return stats, err
+		return nil, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return stats, err
+		return nil, err
 	}
 	zr, err := zip.NewReader(f, st.Size())
 	if err != nil {
-		return stats, err
+		return nil, err
 	}
 	if err := os.MkdirAll(dest, 0o700); err != nil {
-		return stats, err
+		return nil, err
 	}
+	stageDir, err := os.MkdirTemp(dest, restoreStagingPrefix+"*")
+	if err != nil {
+		return nil, err
+	}
+	stage := &RestoreStage{dest: dest, dir: stageDir}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
 
-	var restoreErrs []error
-	const maxReportedErrors = 5
+	seen := make(map[string]bool)
 	for _, zf := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !strings.HasPrefix(zf.Name, "maildir/") || zf.FileInfo().IsDir() {
 			continue
 		}
 		rel := strings.TrimPrefix(zf.Name, "maildir/")
 		cleanRel, pathErr := cleanRestorePath(rel)
 		if pathErr != nil {
-			stats.FilesFailed++
-			if len(restoreErrs) < maxReportedErrors {
-				restoreErrs = append(restoreErrs, fmt.Errorf("%s: %w", rel, pathErr))
-			}
+			return nil, fmt.Errorf("%s: %w", rel, pathErr)
+		}
+		relSlash := filepath.ToSlash(cleanRel)
+		if isTransientMaildirPath(relSlash) {
 			continue
 		}
+		if seen[relSlash] {
+			return nil, fmt.Errorf("duplicate restore entry %s", rel)
+		}
+		seen[relSlash] = true
 		rc, err := zf.Open()
 		if err != nil {
-			stats.FilesFailed++
-			if len(restoreErrs) < maxReportedErrors {
-				restoreErrs = append(restoreErrs, fmt.Errorf("%s: %w", rel, err))
-			}
-			continue
+			return nil, fmt.Errorf("%s: %w", rel, err)
 		}
-		written, writeErr := writeRestoreFile(filepath.Join(dest, cleanRel), rc)
+		written, writeErr := writeRestoreFile(ctx, filepath.Join(stageDir, cleanRel), rc)
 		_ = rc.Close()
 		if writeErr != nil {
+			return nil, fmt.Errorf("%s: %w", rel, writeErr)
+		}
+		stage.files = append(stage.files, stagedRestoreFile{relSlash: relSlash, size: written})
+		stage.Stats.FilesRestored++
+		stage.Stats.BytesRestored += written
+		stage.Stats.RestoredPaths = append(stage.Stats.RestoredPaths, relSlash)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	committed = true
+	return stage, nil
+}
+
+// Commit moves staged files into dest with atomic renames. Failed files are reported and
+// left out of RestoredPaths, so retrying the same restore completes the remaining work.
+func (stage *RestoreStage) Commit(ctx context.Context) (RestoreStats, error) {
+	var stats RestoreStats
+	var restoreErrs []error
+	const maxReportedErrors = 5
+	touchedDirs := make(map[string]bool)
+	for _, file := range stage.files {
+		if err := ctx.Err(); err != nil {
 			stats.FilesFailed++
 			if len(restoreErrs) < maxReportedErrors {
-				restoreErrs = append(restoreErrs, fmt.Errorf("%s: %w", rel, writeErr))
+				restoreErrs = append(restoreErrs, err)
 			}
 			continue
 		}
+		rel := filepath.FromSlash(file.relSlash)
+		src := filepath.Join(stage.dir, rel)
+		dst := filepath.Join(stage.dest, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			stats.FilesFailed++
+			if len(restoreErrs) < maxReportedErrors {
+				restoreErrs = append(restoreErrs, fmt.Errorf("%s: %w", file.relSlash, err))
+			}
+			continue
+		}
+		if err := os.Rename(src, dst); err != nil {
+			stats.FilesFailed++
+			if len(restoreErrs) < maxReportedErrors {
+				restoreErrs = append(restoreErrs, fmt.Errorf("%s: %w", file.relSlash, err))
+			}
+			continue
+		}
+		touchedDirs[filepath.Dir(dst)] = true
 		stats.FilesRestored++
-		stats.BytesRestored += written
-		stats.RestoredPaths = append(stats.RestoredPaths, filepath.ToSlash(cleanRel))
+		stats.BytesRestored += file.size
+		stats.RestoredPaths = append(stats.RestoredPaths, file.relSlash)
 	}
 	if stats.FilesFailed > len(restoreErrs) {
 		restoreErrs = append(restoreErrs, fmt.Errorf("%d additional files failed", stats.FilesFailed-len(restoreErrs)))
 	}
+	for dir := range touchedDirs {
+		if err := syncDir(dir); err != nil {
+			restoreErrs = append(restoreErrs, fmt.Errorf("sync %s: %w", dir, err))
+		}
+	}
 	return stats, errors.Join(restoreErrs...)
+}
+
+// Close removes the staging directory and any files that were not committed.
+func (stage *RestoreStage) Close() error {
+	if stage == nil || stage.dir == "" {
+		return nil
+	}
+	return os.RemoveAll(stage.dir)
+}
+
+// RestoreMaildir validates, stages, and commits a Maildir restore into dest.
+func (s *Service) RestoreMaildir(name, dest string) (RestoreStats, error) {
+	ctx := context.Background()
+	stage, err := s.StageRestore(ctx, name, dest)
+	if err != nil {
+		return RestoreStats{}, err
+	}
+	defer stage.Close()
+	return stage.Commit(ctx)
+}
+
+func isTransientMaildirPath(relSlash string) bool {
+	for _, part := range strings.Split(relSlash, "/") {
+		if part == "tmp" || strings.HasPrefix(part, ".restore-") {
+			return true
+		}
+	}
+	return false
 }
 
 func cleanRestorePath(rel string) (string, error) {
@@ -421,7 +744,7 @@ func cleanRestorePath(rel string) (string, error) {
 	return filepath.FromSlash(rel), nil
 }
 
-func writeRestoreFile(dest string, src io.Reader) (int64, error) {
+func writeRestoreFile(ctx context.Context, dest string, src io.Reader) (int64, error) {
 	dir := filepath.Dir(dest)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, err
@@ -436,7 +759,7 @@ func writeRestoreFile(dest string, src io.Reader) (int64, error) {
 		_ = tmp.Close()
 		return 0, err
 	}
-	written, err := io.Copy(tmp, src)
+	written, err := copyWithContext(ctx, tmp, src)
 	if err == nil {
 		err = tmp.Sync()
 	}

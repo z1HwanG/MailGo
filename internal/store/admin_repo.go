@@ -36,10 +36,15 @@ type DomainInfo struct {
 
 // ListDomains returns configured local domains with account counts.
 func (d *DB) ListDomains(ctx context.Context) ([]DomainInfo, error) {
-	rows, err := d.Pool.Query(ctx, `SELECT d.name, d.created_at,
+	rows, err := d.Pool.Query(ctx, `WITH user_counts AS (
+			SELECT lower(split_part(email, '@', 2)) AS domain, COUNT(*) AS user_count
+			FROM users GROUP BY 1
+		)
+		SELECT d.name, d.created_at,
 		d.registration_enabled, d.dkim_private_key <> '', d.dkim_selector,
-		(SELECT COUNT(*) FROM users u WHERE lower(split_part(u.email, '@', 2)) = lower(d.name))
-		FROM domains d ORDER BY d.name`)
+		COALESCE(user_counts.user_count, 0)
+		FROM domains d LEFT JOIN user_counts ON user_counts.domain = lower(d.name)
+		ORDER BY d.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -130,10 +135,8 @@ func (d *DB) CountAdmins(ctx context.Context) (int, error) {
 // ListUsers returns all local accounts with storage and message counts for the admin page.
 func (d *DB) ListUsers(ctx context.Context) ([]map[string]any, error) {
 	rows, err := d.Pool.Query(ctx, `SELECT u.email, u.is_admin, u.status, u.quota_bytes, u.created_at,
-		COALESCE(m.used_bytes, 0), COALESCE(m.msg_count, 0)
-		FROM users u LEFT JOIN (
-			SELECT owner_email, SUM(size_bytes) AS used_bytes, COUNT(*) AS msg_count FROM messages GROUP BY owner_email
-		) m ON m.owner_email = u.email ORDER BY u.email`)
+		u.used_bytes, u.message_count
+		FROM users u ORDER BY u.email`)
 	if err != nil {
 		return nil, err
 	}
@@ -241,15 +244,16 @@ func (d *DB) ListQueue(ctx context.Context, offset, limit int) ([]QueueEntry, ma
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
+	rows.Close()
 	var pending, retrying, inProgress, failed, partial, delivered, unknown int
 	err = d.Pool.QueryRow(ctx, `SELECT
-		COUNT(*) FILTER (WHERE NOT done AND (claimed_until IS NULL OR claimed_until <= now()) AND outcome = 'pending'),
+		COUNT(*) FILTER (WHERE NOT done AND (claimed_until IS NULL OR claimed_until <= now()) AND outcome <> 'retrying'),
 		COUNT(*) FILTER (WHERE NOT done AND (claimed_until IS NULL OR claimed_until <= now()) AND outcome = 'retrying'),
 		COUNT(*) FILTER (WHERE NOT done AND claimed_until IS NOT NULL AND claimed_until > now()),
 		COUNT(*) FILTER (WHERE done AND outcome = 'failed'),
 		COUNT(*) FILTER (WHERE done AND outcome = 'partial'),
 		COUNT(*) FILTER (WHERE done AND outcome = 'delivered'),
-		COUNT(*) FILTER (WHERE done AND outcome = 'unknown')
+		COUNT(*) FILTER (WHERE done AND outcome NOT IN ('failed', 'partial', 'delivered'))
 		FROM outbound_queue`).Scan(&pending, &retrying, &inProgress, &failed, &partial, &delivered, &unknown)
 	if err != nil {
 		return nil, nil, err
@@ -337,9 +341,10 @@ func (d *DB) ServerStats(ctx context.Context) (map[string]any, error) {
 	err := d.Pool.QueryRow(ctx, `SELECT
 		(SELECT COUNT(*) FROM users),
 		(SELECT COUNT(*) FROM domains),
-		(SELECT COUNT(*) FROM messages),
-		(SELECT COUNT(*) FROM outbound_queue WHERE NOT done),
-		(SELECT COUNT(*) FROM outbound_queue WHERE done AND outcome IN ('failed', 'partial'))`).
+		(SELECT COALESCE(SUM(message_count), 0) FROM users),
+		COUNT(*) FILTER (WHERE NOT done),
+		COUNT(*) FILTER (WHERE done AND outcome IN ('failed', 'partial'))
+		FROM outbound_queue`).
 		Scan(&users, &domains, &messages, &queuePending, &queueFailed)
 	if err != nil {
 		return nil, err

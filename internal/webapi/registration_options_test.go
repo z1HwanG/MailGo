@@ -17,7 +17,7 @@ func TestRegistrationOptionsKeepsAllDomainsWhenClosed(t *testing.T) {
 		listPublicRegistrationDomains = origDomains
 	}()
 	loadRegistrationSettings = func(ctx context.Context, s *Server) (regSettings, error) {
-		return regSettings{InviteCode: "invite-x", RequireApproval: true}, nil
+		return regSettings{InviteCode: "invite-x", InviteLimit: 1, InviteUsed: 1, RequireApproval: true}, nil
 	}
 	listPublicRegistrationDomains = func(ctx context.Context, s *Server) ([]store.RegistrationDomain, error) {
 		return []store.RegistrationDomain{

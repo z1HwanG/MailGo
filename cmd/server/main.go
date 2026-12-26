@@ -69,10 +69,17 @@ func main() {
 	imapsrv.New(cfg, db, mail, tlsCfg).Start()
 
 	backups := &backup.Service{Dir: cfg.BackupDir, Maildir: cfg.MaildirRoot, Export: db}
-	if cfg.BackupInterval > 0 {
-		log.Printf("automatic backups enabled: interval=%s keep=%d", cfg.BackupInterval, cfg.BackupKeep)
-		go backups.RunScheduler(ctx, cfg.BackupInterval, cfg.BackupKeep)
+	backupProvider := func(ctx context.Context) (backup.Schedule, error) {
+		values, err := db.GetSettings(ctx)
+		if err != nil {
+			return backup.Schedule{}, err
+		}
+		return backup.ScheduleFromSettings(values, backup.Schedule{
+			Interval: cfg.BackupInterval,
+			Keep:     cfg.BackupKeep,
+		}), nil
 	}
+	go backups.RunScheduler(ctx, backupProvider)
 	spoolDir := cfg.DataDir + string(os.PathSeparator) + "spool"
 	inject := &smtpsrv.Injector{Mail: mail, DB: db, SpoolDir: spoolDir, DKIM: signer, Notifier: notify.New(db)}
 	worker := outbound.New(cfg, db)

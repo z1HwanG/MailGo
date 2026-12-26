@@ -113,8 +113,15 @@ type MessageFilter struct {
 	Limit   int
 }
 
-// QueryFolderMessages returns one page of matching messages plus the total match count.
-func (d *DB) QueryFolderMessages(ctx context.Context, owner, folder string, f MessageFilter) ([]MessageMeta, int, error) {
+func escapeLikePattern(value string) string {
+	return strings.NewReplacer(
+		`\`, `\\`,
+		`%`, `\%`,
+		`_`, `\_`,
+	).Replace(value)
+}
+
+func folderMessageWhere(owner, folder string, f MessageFilter) (string, []any) {
 	where := `owner_email=$1 AND folder=$2`
 	args := []any{owner, folder}
 	if f.Unread {
@@ -124,10 +131,17 @@ func (d *DB) QueryFolderMessages(ctx context.Context, owner, folder string, f Me
 		where += ` AND '\Flagged' = ANY(flags)`
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
-		args = append(args, "%"+q+"%")
+		args = append(args, "%"+escapeLikePattern(q)+"%")
 		idx := strconv.Itoa(len(args))
-		where += ` AND (subject ILIKE $` + idx + ` OR sender ILIKE $` + idx + ` OR relpath ILIKE $` + idx + `)`
+		condition := ` ILIKE $` + idx + ` ESCAPE E'\\'`
+		where += ` AND (subject` + condition + ` OR sender` + condition + `)`
 	}
+	return where, args
+}
+
+// QueryFolderMessages returns one page of matching messages plus the total match count.
+func (d *DB) QueryFolderMessages(ctx context.Context, owner, folder string, f MessageFilter) ([]MessageMeta, int, error) {
+	where, args := folderMessageWhere(owner, folder, f)
 	var total int
 	if err := d.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -141,7 +155,8 @@ func (d *DB) QueryFolderMessages(ctx context.Context, owner, folder string, f Me
 		offset = 0
 	}
 	args = append(args, limit, offset)
-	rows, err := d.Pool.Query(ctx, `SELECT id, owner_email, folder, relpath, sender, subject, flags, size_bytes, internal_date
+	rows, err := d.Pool.Query(ctx, `SELECT id, owner_email, folder, relpath, sender, subject, flags, size_bytes, internal_date,
+		summary, has_attachment, summary_cached_at
 		FROM messages WHERE `+where+` ORDER BY id DESC LIMIT $`+strconv.Itoa(len(args)-1)+` OFFSET $`+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		return nil, 0, err
@@ -150,12 +165,154 @@ func (d *DB) QueryFolderMessages(ctx context.Context, owner, folder string, f Me
 	out := []MessageMeta{}
 	for rows.Next() {
 		var m MessageMeta
-		if err := rows.Scan(&m.ID, &m.OwnerEmail, &m.Folder, &m.RelPath, &m.Sender, &m.Subject, &m.Flags, &m.SizeBytes, &m.InternalDate); err != nil {
+		if err := rows.Scan(&m.ID, &m.OwnerEmail, &m.Folder, &m.RelPath, &m.Sender, &m.Subject, &m.Flags,
+			&m.SizeBytes, &m.InternalDate, &m.Summary, &m.HasAttachment, &m.SummaryCachedAt); err != nil {
 			return nil, 0, err
 		}
 		out = append(out, m)
 	}
 	return out, total, rows.Err()
+}
+
+// PendingMessageSummary identifies an indexed message whose preview cache still needs to be filled.
+type PendingMessageSummary struct {
+	ID        int64
+	RelPath   string
+	SizeBytes int64
+	Sender    string
+	Subject   string
+}
+
+// MessageSummaryCacheUpdate stores the parsed preview and attachment marker for one message.
+type MessageSummaryCacheUpdate struct {
+	ID            int64
+	SizeBytes     int64
+	OldSender     string
+	OldSubject    string
+	Sender        string
+	Subject       string
+	UpdateHeaders bool
+	Summary       string
+	HasAttachment bool
+}
+
+// ListMessagesNeedingSummary returns legacy or newly delivered rows whose preview cache is empty.
+func (d *DB) ListMessagesNeedingSummary(ctx context.Context, owner string, limit int) ([]PendingMessageSummary, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := d.Pool.Query(ctx, `SELECT id, relpath, size_bytes, sender, subject
+		FROM messages
+		WHERE owner_email=$1 AND summary_cached_at IS NULL
+		ORDER BY id ASC LIMIT $2`, owner, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingMessageSummary
+	for rows.Next() {
+		var item PendingMessageSummary
+		if err := rows.Scan(&item.ID, &item.RelPath, &item.SizeBytes, &item.Sender, &item.Subject); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// UpdateMessageSummaryCaches fills preview metadata in one transaction. Header columns are only
+// replaced after a successful parse so unreadable files never erase existing search metadata.
+func (d *DB) UpdateMessageSummaryCaches(ctx context.Context, owner string, updates []MessageSummaryCacheUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	for _, update := range updates {
+		if _, err := tx.Exec(ctx, `UPDATE messages SET
+				sender=CASE WHEN $4 THEN $5 ELSE sender END,
+				subject=CASE WHEN $4 THEN $6 ELSE subject END,
+				summary=$7,
+				has_attachment=$8,
+				summary_cached_at=now(),
+				header_cached_at=CASE WHEN $4 THEN now() ELSE header_cached_at END
+			WHERE id=$1 AND owner_email=$2 AND size_bytes=$3 AND summary_cached_at IS NULL
+				AND (NOT $4 OR (sender=$9 AND subject=$10))`,
+			update.ID, owner, update.SizeBytes, update.UpdateHeaders, update.Sender, update.Subject,
+			update.Summary, update.HasAttachment, update.OldSender, update.OldSubject); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// PendingMessageHeader identifies a message whose sender/subject search metadata is not cached.
+type PendingMessageHeader struct {
+	ID        int64
+	RelPath   string
+	SizeBytes int64
+	Sender    string
+	Subject   string
+}
+
+// MessageHeaderUpdate updates search headers without overwriting concurrent changes.
+type MessageHeaderUpdate struct {
+	ID         int64
+	SizeBytes  int64
+	OldSender  string
+	OldSubject string
+	NewSender  string
+	NewSubject string
+}
+
+// ListMessagesNeedingHeaders returns a resumable batch of rows still missing search headers.
+func (d *DB) ListMessagesNeedingHeaders(ctx context.Context, owner, folder string, afterID int64, limit int) ([]PendingMessageHeader, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := d.Pool.Query(ctx, `SELECT id, relpath, size_bytes, sender, subject
+		FROM messages
+		WHERE owner_email=$1 AND folder=$2 AND id>$3 AND header_cached_at IS NULL
+		ORDER BY id ASC LIMIT $4`, owner, folder, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingMessageHeader
+	for rows.Next() {
+		var item PendingMessageHeader
+		if err := rows.Scan(&item.ID, &item.RelPath, &item.SizeBytes, &item.Sender, &item.Subject); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// UpdateMessageHeaders fills sender/subject metadata in one transaction with optimistic checks.
+func (d *DB) UpdateMessageHeaders(ctx context.Context, owner string, updates []MessageHeaderUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	for _, update := range updates {
+		if _, err := tx.Exec(ctx, `UPDATE messages
+			SET sender=$4, subject=$5, header_cached_at=now()
+			WHERE id=$1 AND owner_email=$2 AND size_bytes=$3
+				AND header_cached_at IS NULL AND sender=$6 AND subject=$7`,
+			update.ID, owner, update.SizeBytes, update.NewSender, update.NewSubject,
+			update.OldSender, update.OldSubject); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // UpdateFlagsForIDs applies a flag operation to messages owned by owner.
@@ -223,7 +380,7 @@ func (d *DB) ChangeUserPassword(ctx context.Context, email, oldPassword, newPass
 func (d *DB) UserUsage(ctx context.Context, owner string) (int64, int, error) {
 	var used int64
 	var count int
-	err := d.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(size_bytes),0), COUNT(*) FROM messages WHERE owner_email=$1`, owner).Scan(&used, &count)
+	err := d.Pool.QueryRow(ctx, `SELECT used_bytes, message_count FROM users WHERE email=$1`, owner).Scan(&used, &count)
 	return used, count, err
 }
 

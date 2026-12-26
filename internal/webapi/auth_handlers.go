@@ -20,6 +20,8 @@ import (
 type regSettings struct {
 	Enabled         bool
 	InviteCode      string
+	InviteLimit     int
+	InviteUsed      int
 	RequireApproval bool
 	MaxUsers        int
 }
@@ -34,9 +36,13 @@ func (s *Server) registrationSettings(ctx context.Context) (regSettings, error) 
 		return regSettings{}, err
 	}
 	maxUsers, _ := strconv.Atoi(values[store.SettingRegistrationMaxUsers])
+	inviteLimit, _ := strconv.Atoi(values[store.SettingRegistrationInviteLimit])
+	inviteUsed, _ := strconv.Atoi(values[store.SettingRegistrationInviteUsed])
 	return regSettings{
 		Enabled:         values[store.SettingRegistrationEnabled] == "true",
 		InviteCode:      values[store.SettingRegistrationInvite],
+		InviteLimit:     inviteLimit,
+		InviteUsed:      inviteUsed,
 		RequireApproval: values[store.SettingRegistrationApproval] == "true",
 		MaxUsers:        maxUsers,
 	}, nil
@@ -274,7 +280,11 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	if settings.InviteCode != "" {
 		got := strings.TrimSpace(body.InviteCode)
 		if subtle.ConstantTimeCompare([]byte(got), []byte(settings.InviteCode)) != 1 {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "邀请码不正确"})
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": store.ErrInviteInvalid.Error()})
+			return
+		}
+		if settings.InviteLimit > 0 && settings.InviteUsed >= settings.InviteLimit {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": store.ErrInviteExhausted.Error()})
 			return
 		}
 	}
@@ -285,7 +295,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if count >= settings.MaxUsers {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "注册用户数已达上限，请联系管理员"})
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": store.ErrUserLimit.Error()})
 			return
 		}
 	}
@@ -298,8 +308,15 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	if settings.RequireApproval {
 		status = "pending"
 	}
-	if err := s.db.RegisterUser(ctx, email, body.Password, status); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+	if err := s.db.RegisterUserWithInvite(ctx, email, body.Password, status, body.InviteCode); err != nil {
+		switch {
+		case errors.Is(err, store.ErrInviteInvalid), errors.Is(err, store.ErrInviteExhausted), errors.Is(err, store.ErrUserLimit):
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		case errors.Is(err, store.ErrEmailExists):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		default:
+			writeErr(w, http.StatusInternalServerError, err)
+		}
 		return
 	}
 	s.regLimiter.addCreate(ip, now)

@@ -11,89 +11,68 @@
 </head>
 <body>
   <div id="loginView" class="login-page">
-    <div class="login-aurora"></div>
-    <div class="login-orb orb-a"></div>
-    <div class="login-orb orb-b"></div>
-    <div class="login-orb orb-c"></div>
-    <div class="login-grid-glow" aria-hidden="true"></div>
     <div class="login-shell">
       <section class="login-hero">
         <div class="hero-brand">
-          <div class="brand-mark large"><img src="/icon.svg" alt="MailGO" class="brand-logo"></div>
-          <div>
-            <h1>MailGO</h1>
-            <span class="hero-badge">SELF-HOSTED MAIL</span>
-          </div>
+          <img src="/icon.svg" alt="" class="login-brand-icon">
+          <h1>MailGO</h1>
         </div>
-        <p class="hero-subtitle">简洁、安全、自主可控的自托管邮件系统</p>
-        <div class="hero-glass-preview" aria-hidden="true">
-          <div class="mini-mail-card m1"><span class="mini-dot"></span><div class="mini-lines"><i></i><i></i></div></div>
-          <div class="mini-mail-card m2"><span class="mini-dot alt"></span><div class="mini-lines"><i></i><i></i></div></div>
-          <div class="mini-mail-card m3"><span class="mini-check">✓</span><span class="mini-label">DKIM · SPF · DMARC</span></div>
-        </div>
-        <ul class="hero-features">
-          <li><span class="feat-icon">✦</span><div><strong>安全沙箱阅读</strong><span>自动隔离脚本与跟踪像素，保护隐私</span></div></li>
-          <li><span class="feat-icon">✓</span><div><strong>SPF / DKIM / DMARC</strong><span>内置发件签名与收件来源验证</span></div></li>
-          <li><span class="feat-icon">↗</span><div><strong>IMAP / SMTP 全协议</strong><span>兼容主流桌面与移动端邮件客户端</span></div></li>
-        </ul>
       </section>
       <section class="login-card">
         <div class="login-mobile-brand">
           <img src="/icon.svg" alt="" class="login-mobile-icon">
           <span>MailGO</span>
         </div>
-        <div class="login-welcome-tag">✦ 欢迎进入你的私人邮局</div>
         <div class="login-tabs">
           <button type="button" id="loginTabBtn" class="login-tab active">登录</button>
           <button type="button" id="registerTabBtn" class="login-tab">注册邮箱</button>
         </div>
         <h2 id="loginTitle">欢迎回来</h2>
         <p id="loginSubtitle" class="muted">登录你的 MailGO 邮箱账户</p>
-        <form id="loginForm" autocomplete="on">
-          <label class="field">邮箱地址
-            <div class="input-wrap">
-              <input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="username" required>
-            </div>
-          </label>
-          <label class="field">密码
-            <div class="input-wrap">
-              <input id="loginPass" type="password" placeholder="请输入密码" autocomplete="current-password" required>
-              <button type="button" id="toggleLoginPass" class="input-suffix" title="显示密码">👁</button>
-            </div>
-          </label>
-          <button id="loginBtn" type="submit" class="btn primary full lg">登录邮箱</button>
-          <div id="loginErr" class="error-msg" role="alert"></div>
-        </form>
-        <form id="registerForm" class="hidden" autocomplete="on">
-          <label class="field">邮箱名称（@ 前面的部分）
-            <div class="input-wrap">
-              <input id="registerLocal" type="text" placeholder="例如 alice" autocomplete="username" required>
-              <span class="input-suffix" id="registerAt">@</span>
-            </div>
-          </label>
-          <div class="field">
-            <span>选择可注册域名</span>
-            <div id="registerDomains" class="domain-checks"></div>
-          </div>
-          <label class="field">密码
-            <div class="input-wrap">
-              <input id="registerPass" type="password" placeholder="至少 8 位，包含字母和数字" autocomplete="new-password" required>
-            </div>
-          </label>
-          <label class="field">确认密码
-            <div class="input-wrap">
-              <input id="registerPass2" type="password" placeholder="再次输入密码" autocomplete="new-password" required>
-            </div>
-          </label>
-          <label class="field hidden" id="registerInviteWrap">邀请码
-            <div class="input-wrap">
-              <input id="registerInvite" type="text" placeholder="请输入管理员提供的邀请码" autocomplete="off">
-            </div>
-          </label>
-          <p id="registerHint" class="muted small"></p>
-          <button id="registerBtn" type="submit" class="btn primary full lg">注册邮箱</button>
-          <div id="registerErr" class="error-msg" role="alert"></div>
-        </form>
+        <div class="login-forms-stack">
+          <form id="loginForm" autocomplete="on">
+            <label class="field">邮箱地址
+              <div class="input-wrap">
+                <input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="username" required>
+              </div>
+            </label>
+            <label class="field">密码
+              <div class="input-wrap">
+                <input id="loginPass" type="password" placeholder="请输入密码" autocomplete="current-password" required>
+                <button type="button" id="toggleLoginPass" class="input-suffix" title="显示密码">👁</button>
+              </div>
+            </label>
+            <button id="loginBtn" type="submit" class="btn primary full lg">登录邮箱</button>
+            <div id="loginErr" class="error-msg" role="alert"></div>
+          </form>
+          <form id="registerForm" class="hidden" autocomplete="on" inert aria-hidden="true">
+            <label class="field">邮箱名称（@ 前面的部分）
+              <div class="input-wrap register-address-row">
+                <input id="registerLocal" type="text" placeholder="例如 alice" autocomplete="username" required>
+                <span class="input-suffix" id="registerAt">@</span>
+                <select id="registerDomainSelect" aria-label="选择可注册域名"></select>
+              </div>
+            </label>
+            <label class="field">密码
+              <div class="input-wrap">
+                <input id="registerPass" type="password" placeholder="至少 8 位，包含字母和数字" autocomplete="new-password" required>
+              </div>
+            </label>
+            <label class="field">确认密码
+              <div class="input-wrap">
+                <input id="registerPass2" type="password" placeholder="再次输入密码" autocomplete="new-password" required>
+              </div>
+            </label>
+            <label class="field hidden" id="registerInviteWrap">邀请码
+              <div class="input-wrap">
+                <input id="registerInvite" type="text" placeholder="请输入管理员提供的邀请码" autocomplete="off">
+              </div>
+            </label>
+            <p id="registerHint" class="muted small"></p>
+            <button id="registerBtn" type="submit" class="btn primary full lg">注册邮箱</button>
+            <div id="registerErr" class="error-msg" role="alert"></div>
+          </form>
+        </div>
         <div class="login-foot muted small">会话有效期 7 天 · 受 HttpOnly Cookie 保护</div>
       </section>
     </div>
@@ -109,24 +88,20 @@
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-brand">
         <div class="brand-mark brand-icon-img"><img src="/icon.svg" alt="" class="brand-logo"></div>
-        <span>MailGO</span>
-        <button id="closeMobileSidebar" class="icon-btn mobile-only" title="关闭侧栏">✕</button>
+        <span class="brand-name">MailGO</span>
+        <button id="closeMobileSidebar" class="icon-btn mobile-only" title="关闭侧栏" aria-label="关闭侧栏">✕</button>
       </div>
-
-      <div id="workspaceSwitch" class="workspace-switch">
-        <button type="button" id="mailWorkspaceBtn" class="ws-btn active" title="返回邮箱工作台"><span data-icon="mail"></span> 邮箱</button>
+      <div id="workspaceSwitch" class="workspace-switch hidden" role="group" aria-label="工作区切换">
+        <button type="button" id="mailWorkspaceBtn" class="ws-btn active" title="邮箱工作台" aria-pressed="true">
+          <span class="ws-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg></span>
+          <span>邮箱</span>
+        </button>
         <div id="adminNavWrap" class="ws-admin-slot hidden">
-          <button id="adminTabBtn" type="button" class="ws-btn" title="进入管理后台"><span data-icon="shield"></span> 管理</button>
+          <button id="adminTabBtn" type="button" class="ws-btn" title="管理后台" aria-pressed="false">
+            <span class="ws-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span>
+            <span>管理</span>
+          </button>
         </div>
-      </div>
-
-      <div id="mailboxSwitchWrap" class="mailbox-switch hidden">
-        <div class="mailbox-switch-head">
-          <label for="mailboxSwitch" class="muted small">当前邮箱</label>
-          <span id="accountBadge" class="account-badge hidden">代管中</span>
-        </div>
-        <select id="mailboxSwitch" title="以管理员身份切换查看的邮箱"></select>
-        <button type="button" id="backToMyMailboxBtn" class="link-btn small hidden">↩ 返回我的邮箱（<span id="ownerAccountLabel"></span>）</button>
       </div>
 
       <button id="composeBtn" class="compose-btn"><span class="compose-plus">＋</span> 写邮件</button>
@@ -140,26 +115,52 @@
 
         <div class="nav-section-head"><span>视图</span></div>
         <nav class="folder-nav">
-          <button class="nav-item" data-quickview="unread"><span class="nav-ico" data-icon="mail-open"></span><span class="nav-label">未读邮件</span></button>
-          <button class="nav-item" data-quickview="starred"><span class="nav-ico" data-icon="star"></span><span class="nav-label">星标邮件</span></button>
+          <button class="nav-item" data-quickview="unread" aria-pressed="false"><span class="nav-ico" data-icon="mail-open"></span><span class="nav-label">未读邮件</span></button>
+          <button class="nav-item" data-quickview="starred" aria-pressed="false"><span class="nav-ico" data-icon="star"></span><span class="nav-label">星标邮件</span></button>
         </nav>
       </div>
 
+      <div id="sidebarAdminNav" class="sidebar-admin-nav nav-scroll hidden">
+        <div class="nav-section-head"><span>管理菜单</span></div>
+        <div id="sidebarAdminSlot" class="sidebar-admin-slot"></div>
+      </div>
+
       <div class="sidebar-bottom">
+        <div id="mailboxSwitchWrap" class="mailbox-switch hidden">
+          <div id="mailboxImpersonateBar" class="mailbox-impersonate-bar hidden">
+            <span id="accountBadge" class="account-badge">代管中</span>
+            <button type="button" id="backToMyMailboxBtn" class="link-btn small" title="">↩ 返回本人邮箱</button>
+          </div>
+          <span id="ownerAccountLabel" class="hidden"></span>
+          <div class="mailbox-picker">
+            <div id="mailboxMenu" class="mailbox-menu hidden" role="listbox" aria-label="选择查看邮箱" tabindex="-1"></div>
+            <button type="button" id="mailboxSwitchBtn" class="mailbox-switch-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="mailboxMenu" title="切换查看邮箱">
+              <span id="mailboxBtnAvatar" class="mailbox-mini-avatar">M</span>
+              <span id="mailboxBtnEmail" class="mailbox-btn-email">…</span>
+              <svg class="mailbox-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+            </button>
+          </div>
+        </div>
         <div class="storage-card">
-          <div class="storage-head"><span>邮箱空间</span><span id="storageText">0 MB</span></div>
+          <div class="storage-head"><span id="storageLabel" title="">邮箱空间</span><span id="storageText">0 MB</span></div>
           <div class="storage-bar"><div id="storageBarFill" class="storage-bar-fill"></div></div>
         </div>
         <div class="user-card">
           <div id="userAvatar" class="avatar">M</div>
           <div class="user-meta">
             <div id="currentUser" class="user-email" title="">...</div>
-            <div class="user-actions">
-              <button id="changePassBtn" class="link-btn">修改密码</button>
-              <button id="logoutBtn" class="link-btn">退出</button>
-            </div>
           </div>
           <button id="themeToggleBtn" class="icon-btn" title="切换深浅色主题">🌙</button>
+        </div>
+        <div class="user-actions">
+          <button type="button" id="changePassBtn" class="user-action-btn" title="修改登录密码">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>修改密码</span>
+          </button>
+          <button type="button" id="logoutBtn" class="user-action-btn logout" title="退出当前账户">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            <span>退出</span>
+          </button>
         </div>
       </div>
     </aside>
@@ -207,6 +208,7 @@
           <button id="nextPageBtn" class="icon-btn tiny" title="下一页" disabled>›</button>
         </div>
 
+        <div id="listNotice" class="list-notice hidden" role="status" aria-live="polite"></div>
         <div id="msgList" class="msg-list"></div>
       </section>
 
@@ -262,7 +264,7 @@
                 <button id="loadRemoteImagesBtn" class="link-btn small hidden">加载远程图片（可能有隐私跟踪）</button>
                 <span id="bodyViewModeHint" class="muted small"></span>
               </div>
-              <iframe id="dHtml" class="body-html hidden" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件 HTML 正文"></iframe>
+              <iframe id="dHtml" class="body-html hidden" scrolling="auto" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件 HTML 正文"></iframe>
               <pre id="dBody" class="body-text"></pre>
             </div>
 
@@ -284,18 +286,21 @@
       <div class="admin-shell">
         <aside class="admin-subnav">
           <div class="admin-subnav-title">控制台</div>
-          <nav class="admin-nav-list">
-            <button class="admin-tab active" data-atab="overview"><span class="atab-ico">◈</span><span>系统概览</span></button>
-            <button class="admin-tab" data-atab="users"><span class="atab-ico">◉</span><span>用户与注册</span></button>
-            <button class="admin-tab" data-atab="domains"><span class="atab-ico">◎</span><span>域名与 DNS</span></button>
-            <button class="admin-tab" data-atab="queue"><span class="atab-ico">↗</span><span>投递队列</span></button>
-            <button class="admin-tab" data-atab="notify"><span class="atab-ico">✦</span><span>消息通知</span></button>
-            <button class="admin-tab" data-atab="backups"><span class="atab-ico">▣</span><span>备份与恢复</span></button>
+          <div id="adminSubnavHome">
+          <nav id="adminNavList" class="admin-nav-list">
+            <button class="admin-tab active" data-atab="overview"><span class="atab-ico" data-icon="gauge"></span><span>系统概览</span></button>
+            <button class="admin-tab" data-atab="users"><span class="atab-ico" data-icon="users"></span><span>用户与注册</span></button>
+            <button class="admin-tab" data-atab="domains"><span class="atab-ico" data-icon="globe"></span><span>域名与 DNS</span></button>
+            <button class="admin-tab" data-atab="queue"><span class="atab-ico" data-icon="send"></span><span>投递队列</span></button>
+            <button class="admin-tab" data-atab="notify"><span class="atab-ico" data-icon="bell"></span><span>消息通知</span></button>
+            <button class="admin-tab" data-atab="backups"><span class="atab-ico" data-icon="archive"></span><span>备份与恢复</span></button>
           </nav>
+          </div>
           <div class="admin-subnav-foot muted small">MailGO 服务器管理</div>
         </aside>
         <section class="admin-main">
           <header class="admin-topbar">
+            <button type="button" id="mobileAdminMenuBtn" class="icon-btn mobile-only" title="打开侧栏菜单（空间、账户与设置）" aria-label="打开侧栏菜单">☰</button>
             <div>
               <h2 id="adminPageTitle">系统概览</h2>
               <p id="adminPageDesc" class="muted small">账户、域名解析、投递队列与数据备份</p>
