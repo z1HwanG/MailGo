@@ -16,10 +16,11 @@ Run static checks only — do not start a local web preview server or open headl
 ## Branch Model (Trunk-Based — No Permanent `dev`)
 
 - `main` is the **only** long-lived branch. Never `git push --force` to `main` on either remote.
+- **Versions start at `v0.0.1`** (`vMAJOR.MINOR.PATCH` starting from `0.0.1`). Patch fixes/small iterations increment the third digit (`v0.0.2`, `v0.0.3`); notable feature milestones increment the minor (`v0.1.0`). Do not start at `v0.6.x` or `v1.0.0` arbitrarily.
 - Do **not** create a permanent `dev` branch (there is only one production environment; `dev` would just duplicate merges without a staging server).
 - Use short-lived topic branches (aim ≤ 1–2 days, ≤ ~400 effective lines per PR, one concern per PR):
   - `feat/<issue>-<desc>` (new features), `fix/<issue>-<desc>` (bugs), `refactor/<desc>`, `chore/<desc>`, `docs/<desc>`
-  - `hotfix/<desc>`: urgent production fix. If `main` contains unreleasable work, branch from the last production tag (`git checkout -b hotfix/x v0.6.0`), release `v0.6.1` from it, then **merge `hotfix/x` back into `main`** so the fix is not lost in the next release.
+  - `hotfix/<desc>`: urgent production fix. If `main` contains unreleasable work, branch from the last production tag (`git checkout -b hotfix/x v0.0.1`), release `v0.0.2` from it, then **merge `hotfix/x` back into `main`** so the fix is not lost in the next release.
 - Merge via **Squash Merge** on GitHub (`Closes #<issue>` in PR body auto-closes the linked issue). Branch commits inside a PR can be WIP; the squashed commit on `main` uses Conventional Commits (`feat(scope): ...`, `fix(scope): ...`).
 - GitHub repository settings: squash merge only, `Automatically delete head branches` enabled. `Dependabot` is enabled weekly for Go modules and GitHub Actions.
 - Line endings: `.gitattributes` forces `eol=lf` for shell scripts and text files (`*.ps1`/`*.bat` stay CRLF). Never commit CRLF shell scripts.
@@ -80,7 +81,7 @@ Gate rules:
 
 ### Normal feature release
 
-1. Open GitHub Issue, add to Milestone (e.g. `v0.7.0`), apply labels (`feat`/`fix`, optional `risk:db`/`risk:protocol`).
+1. Open GitHub Issue, add to Milestone (e.g. `v0.0.2`), apply labels (`feat`/`fix`, optional `risk:db`/`risk:protocol`).
 2. Branch and verify locally (L1):
    `git checkout main && git pull origin main`
    `git checkout -b feat/42-short-desc`
@@ -94,12 +95,12 @@ Gate rules:
    `git checkout main && git pull origin main && git push gitea main`
    Confirm Gitea Actions run for this SHA succeeds on `stoke-2cpu`.
 6. Tag and push immutable release (`-` suffix like `-rc.1` creates a GitHub prerelease):
-   `git tag -a v0.7.0 -m "Release v0.7.0"`
-   `git push origin v0.7.0`
-   `git push gitea v0.7.0`
-7. Wait for GitHub Actions `build` on tag `v0.7.0` to succeed and create the GitHub Release with `mail-server-linux-amd64` and `checksums.txt`.
+   `git tag -a v0.0.2 -m "Release v0.0.2"`
+   `git push origin v0.0.2`
+   `git push gitea v0.0.2`
+7. Wait for GitHub Actions `build` on tag `v0.0.2` to succeed and create the GitHub Release with `mail-server-linux-amd64` and `checksums.txt`.
 8. Deploy that specific version on `1panel` (run explicitly over SSH):
-   `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh v0.7.0"`
+   `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh v0.0.2"`
    Then run smoke check:
    `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/smoke-check.sh"`
 9. Also do a real end-to-end check: send/receive one test email and confirm it lands in Inbox / Sent and outbound queue drains.
@@ -119,7 +120,7 @@ Gate rules:
 ### Rollback procedure
 
 1. Check if the problematic version changed DB schema (`risk:db`). If expand-only, binary rollback is safe:
-   `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh v0.6.3"` (use `./update.sh status` to list local versions under `releases/`).
+   `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh v0.0.1"` (use `./update.sh status` to list local versions under `releases/`).
    To restore the pre-versioning binary snapshot taken before the first tagged release: `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh pre-tags"`.
 2. Re-run `smoke-check.sh`.
 3. Fix forward on `main` (or `hotfix/*` branched from the last good tag, then merged back into `main`) and release a new patch version `vX.Y.(Z+1)` — never overwrite an old tag.
