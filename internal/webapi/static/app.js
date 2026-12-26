@@ -1687,7 +1687,7 @@ const ADMIN_META = {
   users: ['用户与注册', '管理本地邮箱账户、配额、审核与自助注册策略'],
   domains: ['域名与 DNS', '配置邮件域名、DKIM 签名与 MX/SPF/DMARC 解析检测'],
   queue: ['投递队列', '查看外发邮件投递状态、失败原因与重投任务'],
-  notify: ['消息通知', '配置 Bark、飞书、Telegram 或 Webhook 新邮件推送'],
+  notify: ['消息通知', '配置 Bark、企业微信、钉钉、飞书、Telegram 或 Webhook 新邮件推送'],
   backups: ['备份与恢复', '创建 Maildir 备份、查看历史备份与恢复数据'],
 };
 
@@ -2307,14 +2307,21 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       dingtalkUrl: 'https://oapi.dingtalk.com/robot/send?access_token=...',
       dingtalkSecret: '没开启签名校验时留空',
     };
-    const providerFieldsHtml = channels.map((ch) => `
-      <div id="notify${escapeId(ch.id)}Fields" class="notify-provider-fields">
+    const helpHtml = channels.map((ch) => {
+      const isActive = ch.id === active;
+      return `<pre class="notify-help${isActive ? ' active' : ''}" data-provider="${ch.id}"${isActive ? '' : ' inert aria-hidden="true"'}>${esc(help[ch.id] || '')}</pre>`;
+    }).join('');
+    const providerFieldsHtml = channels.map((ch) => {
+      const isActive = ch.id === active;
+      return `
+      <div id="notify${escapeId(ch.id)}Fields" class="notify-provider-fields${isActive ? ' active' : ''}" data-provider="${ch.id}"${isActive ? '' : ' inert aria-hidden="true"'}>
         ${ch.fields.map((id) => {
           const label = labels[id] || 'Webhook 地址';
           const type = optionalFields.has(id) || id === 'telegramToken' ? 'password' : id.endsWith('Url') ? 'url' : 'text';
           return `<label class="field">${label}<input id="${inputId(id)}" type="${type}" autocomplete="off" placeholder="${esc(placeholders[id])}"></label>`;
         }).join('')}
-      </div>`).join('');
+      </div>`;
+    }).join('');
     if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
       <div class="card">
@@ -2325,11 +2332,11 @@ async function renderAdminNotify(ctx = currentAdminRun) {
         <h4 class="notify-section-title">通知渠道</h4>
         <div id="notifyChannelGrid" class="notify-channel-grid">${cardsHtml()}</div>
         <h4 class="notify-section-title">连接信息</h4>
-        <pre class="notify-help" id="notifyHelp"></pre>
+        <div id="notifyHelpStack" class="notify-help-stack">${helpHtml}</div>
         <div class="notify-fields">
           <label class="field">渠道名称<input id="notifyName" maxlength="80" placeholder="通知渠道名称"></label>
           <label class="check-label notify-switch-row"><input type="checkbox" id="notifyEnabled"><span class="notify-switch"></span><span>启用此渠道</span></label>
-          ${providerFieldsHtml}
+          <div id="notifyProviderStack" class="notify-provider-stack">${providerFieldsHtml}</div>
         </div>
         <div class="form-row notify-actions">
           <button id="notifyTestBtn" class="btn ghost">测试当前渠道</button>
@@ -2355,14 +2362,21 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       $('notifyEnabled').checked = !!draft.enabled;
       Object.entries(fieldKeys).forEach(([id, key]) => { $(inputId(id)).value = draft[key] || ''; });
     };
+    const setStackActive = (selector, activeId) => {
+      document.querySelectorAll(selector).forEach((el) => {
+        const isActive = el.dataset.provider === activeId;
+        el.classList.toggle('active', isActive);
+        el.toggleAttribute('inert', !isActive);
+        if (isActive) el.removeAttribute('aria-hidden');
+        else el.setAttribute('aria-hidden', 'true');
+      });
+    };
     const syncFields = () => {
       document.querySelectorAll('#notifyChannelGrid [data-card]').forEach((card) => {
         card.classList.toggle('active', card.dataset.card === active);
       });
-      $('notifyHelp').textContent = help[active] || help.bark;
-      document.querySelectorAll('.notify-provider-fields').forEach((el) => {
-        el.classList.toggle('hidden', el.id !== 'notify' + escapeId(active) + 'Fields');
-      });
+      setStackActive('#notifyHelpStack .notify-help', active);
+      setStackActive('#notifyProviderStack .notify-provider-fields', active);
     };
     const bindCards = () => {
       document.querySelectorAll('#notifyChannelGrid [data-channel]').forEach((btn) => {
@@ -2385,8 +2399,20 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       });
     };
     const renderCards = () => {
+      const focused = document.activeElement;
+      const focusKind = focused && focused.dataset
+        ? (focused.dataset.channel ? 'channel' : focused.dataset.toggle ? 'toggle' : '')
+        : '';
+      const focusId = focusKind ? focused.dataset[focusKind] : '';
       $('notifyChannelGrid').innerHTML = cardsHtml();
       bindCards();
+      if (focusKind) {
+        const selector = focusKind === 'channel'
+          ? `#notifyChannelGrid [data-channel="${focusId}"]`
+          : `#notifyChannelGrid [data-toggle="${focusId}"]`;
+        const next = document.querySelector(selector);
+        if (next) next.focus();
+      }
       const enabledCount = channels.filter((ch) => drafts[ch.id].enabled).length;
       $('notifySummary').textContent = `已启用 ${enabledCount} / ${channels.length} 个渠道`;
     };
