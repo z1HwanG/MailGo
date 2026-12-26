@@ -144,7 +144,7 @@ type QueueItem struct {
 // ClaimPending leases due jobs atomically. The lease moves next_attempt_at forward so a
 // crashed worker's jobs become claimable again instead of being lost or double-sent.
 func (d *DB) ClaimPending(ctx context.Context, limit int) ([]QueueItem, error) {
-	rows, err := d.Pool.Query(ctx, `UPDATE outbound_queue SET next_attempt_at = now() + interval '3 minutes'
+	rows, err := d.Pool.Query(ctx, `UPDATE outbound_queue SET next_attempt_at = now() + interval '15 minutes'
 		WHERE id IN (
 			SELECT id FROM outbound_queue
 			WHERE NOT done AND next_attempt_at <= now()
@@ -173,7 +173,7 @@ func (d *DB) MarkResult(ctx context.Context, id int64, attempts int, lastErr str
 		return err
 	}
 	_, err := d.Pool.Exec(ctx, `UPDATE outbound_queue SET attempts=$2, last_error=$3,
-		next_attempt_at = now() + ($4 || ' seconds')::interval WHERE id=$1`, id, attempts, lastErr, retrySecs)
+		next_attempt_at = now() + ($4::int * interval '1 second') WHERE id=$1`, id, attempts, lastErr, retrySecs)
 	return err
 }
 
