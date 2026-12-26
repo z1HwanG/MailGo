@@ -5,6 +5,8 @@ GitHub Release 页面会由 Actions 根据自上一个 Tag 以来的 Squash 提�
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-26
+
 ### Added
 - **新邮件消息通知**：支持 Bark、飞书机器人、Telegram Bot 和通用 Webhook，管理后台「消息通知」页可配置、保存并发送测试通知；队列本地投递与 SMTP 收件均会触发通知。
 - **域名 DNS 解析检测**：管理后台「域名与 DNS」支持一键检测 MX、SPF、DKIM 和 DMARC 记录，并展示期望值与实际解析结果。
