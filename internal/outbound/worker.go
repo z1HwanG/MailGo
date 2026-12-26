@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -17,19 +18,30 @@ import (
 	"github.com/emersion/go-sasl"
 	smtpclient "github.com/emersion/go-smtp"
 	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/notify"
 	"github.com/z1HwanG/MailGo/internal/store"
 )
 
 // Worker polls the PostgreSQL outbound_queue and sends mail over a single worker loop.
 type Worker struct {
-	cfg  config.Config
-	db   *store.DB
-	wake chan struct{}
+	cfg      config.Config
+	db       *store.DB
+	mail     *maildir.Store
+	notifier *notify.Notifier
+	wake     chan struct{}
 }
 
 // New creates a single-worker outbound loop (gentle on a 2-core host and remote MXs).
 func New(cfg config.Config, db *store.DB) *Worker {
 	return &Worker{cfg: cfg, db: db, wake: make(chan struct{}, 1)}
+}
+
+// EnableLocalDelivery lets the queue deliver local recipients directly so mixed
+// local+remote web submissions are atomic at enqueue time and never half-delivered.
+func (w *Worker) EnableLocalDelivery(mailStore *maildir.Store, notifier *notify.Notifier) {
+	w.mail = mailStore
+	w.notifier = notifier
 }
 
 // Notify wakes the worker so newly queued mail is attempted promptly.
@@ -68,27 +80,46 @@ func (w *Worker) tick(ctx context.Context) {
 	}
 	for _, it := range items {
 		itemCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		err := w.deliver(itemCtx, it)
+		remaining, permFailed, err := w.deliver(itemCtx, it)
 		cancel()
-		if err == nil {
+		if len(remaining) == 0 {
 			_ = os.Remove(it.SpoolPath)
-			if merr := w.db.MarkResult(ctx, it.ID, it.Attempts+1, "", true, 0); merr != nil {
+			note := combineErrText(err, permFailed)
+			if merr := w.db.MarkResult(ctx, it.ID, it.Attempts+1, note, true, 0); merr != nil {
 				log.Printf("queue mark delivered failed for #%d: %v", it.ID, merr)
 			}
 			continue
 		}
 		attempts := it.Attempts + 1
-		backoff := retryDelay(attempts)
+		errMsg := combineErrText(err, permFailed)
 		if attempts >= 10 {
-			if merr := w.db.MarkResult(ctx, it.ID, attempts, err.Error(), true, 0); merr != nil {
+			if merr := w.db.UpdateQueueRecipients(ctx, it.ID, remaining); merr != nil {
+				log.Printf("queue update recipients failed for #%d: %v", it.ID, merr)
+			}
+			if merr := w.db.MarkResult(ctx, it.ID, attempts, errMsg, true, 0); merr != nil {
 				log.Printf("queue mark failed for #%d: %v", it.ID, merr)
 			}
 		} else {
-			if merr := w.db.MarkResult(ctx, it.ID, attempts, err.Error(), false, backoff); merr != nil {
+			if merr := w.db.UpdateQueueRecipients(ctx, it.ID, remaining); merr != nil {
+				log.Printf("queue update recipients failed for #%d: %v", it.ID, merr)
+			}
+			if merr := w.db.MarkResult(ctx, it.ID, attempts, errMsg, false, retryDelay(attempts)); merr != nil {
 				log.Printf("queue reschedule failed for #%d: %v", it.ID, merr)
 			}
 		}
 	}
+}
+
+func combineErrText(err error, permFailed map[string]string) string {
+	var parts []string
+	if err != nil {
+		parts = append(parts, err.Error())
+	}
+	for rcpt, reason := range permFailed {
+		parts = append(parts, rcpt+": "+reason)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "; ")
 }
 
 func retryDelay(attempts int) int {
@@ -106,21 +137,60 @@ func retryDelay(attempts int) int {
 	}
 }
 
-func (w *Worker) deliver(ctx context.Context, it store.QueueItem) error {
-	recipients := make([]string, 0, len(it.Recipients))
+// deliver returns the recipients that still need retry plus permanently rejected recipients.
+// Already-delivered recipients are never returned, preventing duplicate mail on retries.
+func (w *Worker) deliver(ctx context.Context, it store.QueueItem) (remaining []string, permFailed map[string]string, err error) {
+	permFailed = map[string]string{}
+	normalized := make([]string, 0, len(it.Recipients))
 	for _, rcpt := range it.Recipients {
-		addr, err := normalizeAddress(rcpt)
-		if err != nil {
-			return err
+		addr, nerr := normalizeAddress(rcpt)
+		if nerr != nil {
+			permFailed[rcpt] = nerr.Error()
+			continue
 		}
-		recipients = append(recipients, addr)
+		normalized = append(normalized, addr)
+	}
+	delivered := map[string]bool{}
+	if w.mail != nil {
+		rawData, rerr := os.ReadFile(it.SpoolPath)
+		if rerr != nil {
+			// Keep all unprocessed recipients pending; never treat a read error as delivered.
+			return remainingRecipients(normalized, delivered, permFailed), permFailed, rerr
+		}
+		var remoteList []string
+		var localErrs []error
+		for _, addr := range normalized {
+			if permFailed[addr] != "" || delivered[addr] {
+				continue
+			}
+			if w.db.IsLocalUser(ctx, addr) {
+				if lerr := w.deliverLocal(ctx, it, addr, rawData); lerr != nil {
+					// Transient local delivery failure: keep pending for retry.
+					localErrs = append(localErrs, fmt.Errorf("%s: %w", addr, lerr))
+					continue
+				}
+				delivered[addr] = true
+			} else {
+				remoteList = append(remoteList, addr)
+			}
+		}
+		normalized = remoteList
+		if len(normalized) == 0 {
+			return nil, permFailed, errors.Join(localErrs...)
+		}
+		if len(localErrs) > 0 {
+			// Keep local errors in err result so last_error reflects them even if remote delivery succeeds.
+			defer func() {
+				err = errors.Join(err, errors.Join(localErrs...))
+			}()
+		}
 	}
 	if w.cfg.RelayHost != "" {
-		return w.deliverBatch(ctx, it, recipients, w.cfg.RelayHost, w.cfg.RelayPort, true)
+		batchErr := w.deliverBatch(ctx, it, normalized, w.cfg.RelayHost, w.cfg.RelayPort, true, delivered, permFailed)
+		return remainingRecipients(normalized, delivered, permFailed), permFailed, batchErr
 	}
-	// Group recipients by domain so each domain's MX records are resolved once.
 	byDomain := map[string][]string{}
-	for _, addr := range recipients {
+	for _, addr := range normalized {
 		d := domainOf(addr)
 		byDomain[d] = append(byDomain[d], addr)
 	}
@@ -136,24 +206,61 @@ func (w *Worker) deliver(ctx context.Context, it store.QueueItem) error {
 		}
 		sort.SliceStable(mxRecords, func(i, j int) bool { return mxRecords[i].Pref < mxRecords[j].Pref })
 		var domainErrs []error
-		delivered := false
+		domainOK := false
 		for _, mx := range mxRecords {
 			host := mx.Host
-			err = w.deliverBatch(ctx, it, rcpts, host, 25, false)
-			if err == nil {
-				delivered = true
+			pending := remainingRecipients(rcpts, delivered, permFailed)
+			if len(pending) == 0 {
+				domainOK = true
 				break
 			}
-			domainErrs = append(domainErrs, err)
+			batchErr := w.deliverBatch(ctx, it, pending, host, 25, false, delivered, permFailed)
+			if len(remainingRecipients(pending, delivered, permFailed)) == 0 {
+				domainOK = true
+				break
+			}
+			if batchErr != nil {
+				domainErrs = append(domainErrs, batchErr)
+			}
 		}
-		if !delivered && len(domainErrs) > 0 {
+		if !domainOK && len(domainErrs) > 0 {
 			errs = append(errs, domainErrs[len(domainErrs)-1])
 		}
 	}
-	return errors.Join(errs...)
+	return remainingRecipients(normalized, delivered, permFailed), permFailed, errors.Join(errs...)
 }
 
-func (w *Worker) deliverBatch(ctx context.Context, it store.QueueItem, recipients []string, host string, port int, relay bool) error {
+func (w *Worker) deliverLocal(ctx context.Context, it store.QueueItem, rcpt string, raw []byte) error {
+	if _, err := w.db.EnsureMailbox(ctx, rcpt, "INBOX"); err != nil {
+		return err
+	}
+	rel, size, err := w.mail.Deliver(rcpt, "INBOX", strings.NewReader(string(raw)))
+	if err != nil {
+		return err
+	}
+	if err := w.db.RecordMessage(ctx, rcpt, rel, it.Sender, []string{rcpt}, size); err != nil {
+		_ = w.mail.Remove(rcpt, rel)
+		return err
+	}
+	if w.notifier != nil {
+		w.notifier.NotifyNewMail(rcpt, raw)
+	}
+	return nil
+}
+
+func remainingRecipients(all []string, delivered map[string]bool, permFailed map[string]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, a := range all {
+		if !delivered[a] && permFailed[a] == "" && !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (w *Worker) deliverBatch(ctx context.Context, it store.QueueItem, recipients []string, host string, port int, relay bool, delivered map[string]bool, permFailed map[string]string) error {
 	dialer := &net.Dialer{Timeout: 20 * time.Second}
 	addr := net.JoinHostPort(host, itoa(port))
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
@@ -185,10 +292,28 @@ func (w *Worker) deliverBatch(ctx context.Context, it store.QueueItem, recipient
 	if err := c.Mail(it.Sender, nil); err != nil {
 		return err
 	}
+	var accepted []string
+	var rejected map[string]string
+	rejected = map[string]string{}
 	for _, rcpt := range recipients {
-		if err := c.Rcpt(rcpt, nil); err != nil {
-			return err
+		if rcptErr := c.Rcpt(rcpt, nil); rcptErr != nil {
+			var se *smtpclient.SMTPError
+			if errors.As(rcptErr, &se) && se.Code >= 500 && se.Code < 600 {
+				rejected[rcpt] = rcptErr.Error()
+				permFailed[rcpt] = rcptErr.Error()
+				continue
+			}
+			// Temporary 4xx or network failure for this RCPT: keep it pending and try next MX.
+			_ = c.Close()
+			return rcptErr
 		}
+		accepted = append(accepted, rcpt)
+	}
+	if len(accepted) == 0 {
+		if len(rejected) > 0 {
+			return nil
+		}
+		return errors.New("no recipients")
 	}
 	f, err := os.Open(it.SpoolPath)
 	if err != nil {
@@ -202,6 +327,11 @@ func (w *Worker) deliverBatch(ctx context.Context, it store.QueueItem, recipient
 	_, err = io.Copy(wc, f)
 	if closeErr := wc.Close(); err == nil {
 		err = closeErr
+	}
+	if err == nil {
+		for _, a := range accepted {
+			delivered[a] = true
+		}
 	}
 	_ = c.Quit()
 	return err

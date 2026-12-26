@@ -3,6 +3,8 @@ package webapi
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,6 +31,19 @@ func TestValidateRegistrationEmail(t *testing.T) {
 		if _, _, err := validateRegistrationEmail(bad); err == nil {
 			t.Fatalf("expected %q to be rejected", bad)
 		}
+	}
+}
+
+func TestClientIPUsesTrustedProxyHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/login", nil)
+	req.RemoteAddr = "10.0.0.1:1234"
+	req.Header.Set("X-Forwarded-For", "1.1.1.1, 2.2.2.2")
+	if got := clientIP(req); got != "2.2.2.2" {
+		t.Fatalf("clientIP should use the proxy-appended XFF entry, got %q", got)
+	}
+	req.Header.Set("X-Real-IP", "3.3.3.3")
+	if got := clientIP(req); got != "3.3.3.3" {
+		t.Fatalf("clientIP should prefer X-Real-IP, got %q", got)
 	}
 }
 
@@ -92,6 +107,38 @@ func TestSessionDropByAccountResetsSwitchedAdmin(t *testing.T) {
 	e, ok := s.get(adminTok)
 	if !ok || e.email != "admin@example.com" || !e.isAdmin {
 		t.Fatalf("admin session should fall back to own mailbox: %+v ok=%v", e, ok)
+	}
+}
+
+func TestSessionDropOthersByAccount(t *testing.T) {
+	s := newSessions()
+	keep := s.create("admin@example.com", "admin@example.com", true)
+	other := s.create("admin@example.com", "user@example.com", true)
+	userTok := s.create("user@example.com", "user@example.com", false)
+	s.dropOthersByAccount("admin@example.com", keep)
+	if _, ok := s.get(keep); !ok {
+		t.Fatal("current session must stay alive")
+	}
+	if _, ok := s.get(other); ok {
+		t.Fatal("other session of same account must be revoked")
+	}
+	if _, ok := s.get(userTok); !ok {
+		t.Fatal("unrelated account session must not be touched")
+	}
+}
+
+func TestIsSecureRequestBehindProxy(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://mailgo.internal/login", nil)
+	if isSecureRequest(r) {
+		t.Fatal("plain HTTP without proxy header must not be marked secure")
+	}
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if !isSecureRequest(r) {
+		t.Fatal("X-Forwarded-Proto https should mark request secure")
+	}
+	r2 := httptest.NewRequest(http.MethodGet, "https://mail.example.com/login", nil)
+	if !isSecureRequest(r2) {
+		t.Fatal("direct TLS request must be secure")
 	}
 }
 

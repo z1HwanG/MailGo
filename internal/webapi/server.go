@@ -26,6 +26,7 @@ import (
 	"github.com/z1HwanG/MailGo/internal/config"
 	"github.com/z1HwanG/MailGo/internal/dkim"
 	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/notify"
 	"github.com/z1HwanG/MailGo/internal/smtpsrv"
 	"github.com/z1HwanG/MailGo/internal/store"
 )
@@ -44,11 +45,12 @@ type Server struct {
 	dkim       *dkim.Manager
 	dns        dnsResolver
 	regLimiter regLimiter
+	notifier   *notify.Notifier
 }
 
 // New builds the web server.
 func New(cfg config.Config, db *store.DB, mail *maildir.Store, backups *backup.Service, inject *smtpsrv.Injector, dkimMgr *dkim.Manager) *Server {
-	return &Server{cfg: cfg, db: db, mail: mail, backups: backups, inject: inject, sess: newSessions(), dkim: dkimMgr, dns: net.DefaultResolver}
+	return &Server{cfg: cfg, db: db, mail: mail, backups: backups, inject: inject, sess: newSessions(), dkim: dkimMgr, dns: net.DefaultResolver, notifier: notify.New(db)}
 }
 
 // Handler wires all HTTP routes.
@@ -92,6 +94,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/admin/dns/check", s.admin(s.adminDNSCheck))
 	mux.HandleFunc("GET /api/admin/registration", s.admin(s.adminGetRegistration))
 	mux.HandleFunc("PUT /api/admin/registration", s.admin(s.adminPutRegistration))
+	mux.HandleFunc("GET /api/admin/notify", s.admin(s.adminGetNotify))
+	mux.HandleFunc("PUT /api/admin/notify", s.admin(s.adminPutNotify))
+	mux.HandleFunc("POST /api/admin/notify/test", s.admin(s.adminTestNotify))
 	mux.HandleFunc("GET /api/admin/queue", s.admin(s.adminListQueue))
 	mux.HandleFunc("POST /api/admin/queue/{id}/retry", s.admin(s.adminRetryQueue))
 	mux.HandleFunc("DELETE /api/admin/queue/{id}", s.admin(s.adminDeleteQueue))
@@ -167,6 +172,16 @@ func (s *Server) cookieSession(r *http.Request) (sessionEntry, string, bool) {
 	return e, c.Value, ok
 }
 
+// isSecureRequest reports whether the client reached MailGO over HTTPS, either directly
+// or through a TLS-terminating reverse proxy (e.g. 1Panel OpenResty).
+func isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]))
+	return proto == "https"
+}
+
 func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (sessionEntry, bool) {
 	if s.hasAdminToken(r) {
 		email := r.Header.Get("X-User-Email")
@@ -237,7 +252,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	s.regLimiter.clearLoginFail(ip)
 	token := s.sess.create(email, email, isAdmin)
-	secure := s.cfg.TLSCertPath != "" && r.TLS != nil
+	secure := isSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
 		Name: "session", Value: token, Path: "/", HttpOnly: true,
 		Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600,
@@ -272,6 +287,10 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	account := e.account
+	if account == "" {
+		account = e.email
+	}
 	var body struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
@@ -282,9 +301,12 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	if err := s.db.ChangeUserPassword(ctx, e.email, body.OldPassword, body.NewPassword); err != nil {
+	if err := s.db.ChangeUserPassword(ctx, account, body.OldPassword, body.NewPassword); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	if _, tok, hasCookie := s.cookieSession(r); hasCookie {
+		s.sess.dropOthersByAccount(account, tok)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -989,10 +1011,6 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 	allRecipients := append(append([]string{}, in.To...), in.Cc...)
 	allRecipients = append(allRecipients, in.Bcc...)
 
-	// Draft ID in Drafts folder: remove draft once the message is sent.
-	if in.DraftID > 0 {
-		defer s.deleteDraftByID(e.email, in.DraftID)
-	}
 	bccLine := ""
 	if len(in.Bcc) > 0 {
 		bccLine = strings.Join(in.Bcc, ", ")
@@ -1027,6 +1045,10 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 			_ = s.db.UpdateFlags(ctx, e.email, m.RelPath, m.Flags, flags)
 		}
 	}
+	// Remove the source draft only after delivery succeeded so failures never lose it.
+	if in.DraftID > 0 {
+		s.deleteDraftByID(e.email, in.DraftID)
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1042,14 +1064,6 @@ func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	if in.DraftID > 0 {
-		if old, err := s.db.GetMessageByUID(ctx, e.email, in.DraftID); err == nil && old.Folder == "Drafts" {
-			rel, err := s.db.DeleteMessageByUID(ctx, e.email, in.DraftID)
-			if err == nil {
-				_ = s.mail.Remove(e.email, rel)
-			}
-		}
-	}
 	raw, err := buildRichOutboundMessage(e.email, outboundOptions{
 		To: in.To, Cc: in.Cc, Subject: in.Subject, Text: in.Text, HTML: in.HTML, InReplyTo: in.InReplyTo,
 	}, attachments)
@@ -1067,8 +1081,17 @@ func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := s.db.InsertMessageAt(ctx, e.email, "Drafts", rel, []string{`\Seen`, `\Draft`}, size)
 	if err != nil {
+		_ = s.mail.Remove(e.email, rel)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	// Replace the previous draft only after the new one is safely stored.
+	if in.DraftID > 0 && uint32(in.DraftID) != id {
+		if old, oerr := s.db.GetMessageByUID(ctx, e.email, in.DraftID); oerr == nil && old.Folder == "Drafts" {
+			if _, derr := s.db.DeleteMessageByUID(ctx, e.email, in.DraftID); derr == nil {
+				_ = s.mail.Remove(e.email, old.RelPath)
+			}
+		}
 	}
 	_ = s.db.UpdateMessageHeaderIndex(ctx, e.email, rel, e.email, in.Subject)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
@@ -1242,11 +1265,19 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
+		if email != e.account {
+			s.sess.dropByAccount(email)
+		}
 	}
 	if body.Password != "" {
 		if err := s.db.AdminResetPassword(ctx, email, body.Password); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
+		}
+		if email != e.account {
+			s.sess.dropByAccount(email)
+		} else if _, tok, hasCookie := s.cookieSession(r); hasCookie {
+			s.sess.dropOthersByAccount(email, tok)
 		}
 	}
 	if body.Status != nil {

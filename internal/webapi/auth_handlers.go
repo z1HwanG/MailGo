@@ -46,7 +46,7 @@ func (s *Server) provisionMailbox(ctx context.Context, email string) {
 }
 
 var (
-	localPartRe  = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]{1,30}[a-z0-9])?$`)
+	localPartRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$`)
 	reservedName = map[string]bool{
 		"admin": true, "administrator": true, "postmaster": true, "abuse": true,
 		"root": true, "hostmaster": true, "webmaster": true, "security": true,
@@ -101,9 +101,13 @@ func validateRegistrationPassword(password, local string) error {
 }
 
 func clientIP(r *http.Request) string {
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+		return realIP
+	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
-			return first
+		parts := strings.Split(xff, ",")
+		if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+			return last
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -202,15 +206,13 @@ func (s *Server) registrationOptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	domains := []string{}
-	if settings.Enabled {
-		domains, err = s.db.ListRegistrationDomains(r.Context())
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
+	domains, err = s.db.ListRegistrationDomains(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":           settings.Enabled && len(domains) > 0,
+		"enabled":           len(domains) > 0,
 		"domains":           domains,
 		"invite_required":   settings.InviteCode != "",
 		"approval_required": settings.RequireApproval,
@@ -240,10 +242,6 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	settings, err := s.registrationSettings(ctx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !settings.Enabled {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "注册暂未开放"})
 		return
 	}
 	local, domain, err := validateRegistrationEmail(body.Email)
@@ -302,7 +300,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := s.sess.create(email, email, false)
-	secure := s.cfg.TLSCertPath != "" && r.TLS != nil
+	secure := isSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
 		Name: "session", Value: token, Path: "/", HttpOnly: true,
 		Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600,

@@ -75,10 +75,17 @@ Done in milestone 6 (full Webmail workbench and modern UI):
 
 Done in milestone 7 (accounts, deliverability and queue reliability):
 
-- **Registration & accounts**: the login page gains self-registration for domains explicitly opened by an admin. Restrictions are layered: global switch, per-domain switch, invite code, optional admin approval (`pending` accounts cannot log in), total user cap, reserved local parts (`admin`, `postmaster`, `abuse`, …), local-part format (3–32 chars, lowercase letters/digits/`. _ -`), password policy (8+ chars with letters and digits, not equal to the local part), and per-IP rate limits (10 attempts / 10 min, 3 created accounts / hour). Admins can approve, disable or re-enable accounts in the Users tab.
+- **Registration & accounts**: the login page opens self-registration as soon as at least one domain is enabled in Domains & DNS (the single switch controlling whether registration is available; Users & Registration only manages bulk open/close and limits). Restrictions are layered: per-domain switch, invite code, optional admin approval (`pending` accounts cannot log in), total user cap, reserved local parts (`admin`, `postmaster`, `abuse`, …), local-part format (3–32 chars, lowercase letters/digits/`. _ -`), password policy (8+ chars with letters and digits, not equal to the local part), and per-IP rate limits (10 attempts / 10 min, 3 created accounts / hour). Admins can approve, disable or re-enable accounts in the Users tab.
 - **Admin mailbox switching**: an admin session can switch the active mailbox from the sidebar without logging out, keeps admin console access, and can switch back to the login account. Mail sent or read after switching acts on the selected mailbox.
 - **Per-domain DKIM & DNS check**: generate/rotate a 2048-bit RSA DKIM key per domain from the Domains & DNS tab; the DNS guide shows the matching `<selector>._domainkey` TXT record. “检测解析” performs live MX, A/AAAA, SPF, DKIM and DMARC lookups and reports pass / warning / failure with expected vs. actual values.
 - **Outbound queue fixes**: recipients with display names (`Name <user@domain>`) are normalized to bare addresses before local delivery and queueing (this was why quick replies stayed queued); SMTP sessions have a 2-minute deadline; queue claims use an atomic lease so a stuck worker cannot block later mail forever; retry backoff is shorter and the queue view shows “等待重试”, next retry time and the last error.
+
+Done in milestone 8 (reading, registration and notifications):
+
+- **HTML / plain-text reading**: plain-text-only messages are rendered into the HTML view as formatted text, and messages whose HTML part is empty fall back to the plain-text body, so both view tabs always show content. The HTML sandbox keeps embedded `<style>` blocks (with `@import`, `url()`, `expression()` and `javascript:` stripped) so real HTML newsletters render properly while remote images remain blocked until explicitly loaded.
+- **Registration form**: users only type the local part and pick one of the admin-enabled domains from checkbox-style options.
+- **New-mail notifications**: admin console → 消息通知 configures Bark, Feishu bot, Telegram bot or a generic JSON webhook; notifications fire on new local mail delivery (inbound SMTP and webmail-to-local), with a “保存并发送测试” button. Settings live in PostgreSQL and never require a restart.
+- **HTML compose WAF fix**: reverse-proxy WAF must whitelist `/api/send` and `/api/drafts` from request-body XSS scanning (server-side 1Panel WAF configuration; not stored in this repository).
 
 ## Release & deployment workflow
 
@@ -108,3 +115,7 @@ On the production host (`1panel`), from the deployment directory `/opt/1panel/ap
 ```
 
 `update.sh` downloads the binary and `checksums.txt` from the GitHub Release, verifies SHA-256, caches versions under `releases/<tag>/`, atomically replaces `mail-server-linux-amd64`, rebuilds the Compose service, waits for `/healthz`, and records the active tag in `current-release`. Set `MAILGO_AUTO_ROLLBACK=1` only when you also want automatic rollback to the previous release if health checks fail.
+
+## License
+
+MailGO is released under the [MIT + No Capture License (MITNC-1.1)](LICENSE), a source-available license (not OSI open source). See `LICENSE` for the full terms.

@@ -198,9 +198,38 @@ function folderIcon(f) {
 }
 
 // --- Safe HTML rendering ---
+function sanitizeCSS(css, allowRemote = false) {
+  let out = String(css || '');
+  out = out.replace(/<\/style/gi, '<\\/style');
+  out = out.replace(/@import[^;]+;?/gi, '');
+  out = out.replace(/expression\s*\([^)]*\)/gi, '');
+  out = out.replace(/javascript\s*:/gi, '');
+  out = out.replace(/-moz-binding\s*:[^;]+;?/gi, '');
+  out = out.replace(/behavior\s*:[^;]+;?/gi, '');
+  if (!allowRemote) out = out.replace(/url\s*\([^)]*\)/gi, 'none');
+  else out = out.replace(/url\s*\(\s*['"]?\s*javascript:[^)]*\)/gi, 'none');
+  return out;
+}
+
+function plainTextToEmailHTML(text) {
+  return `<div style="white-space:pre-wrap;word-break:break-word;font:14.5px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;color:#1e293b">${esc(text || '')}</div>`;
+}
+
+function htmlHasVisibleContent(html) {
+  if (!html || !html.trim()) return false;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  if (doc.body.querySelector('img,table,hr,svg,video,canvas')) return true;
+  doc.body.querySelectorAll('style,script,noscript').forEach((el) => el.remove());
+  return (doc.body.textContent || '').trim().length > 0;
+}
+
 function safeEmailHTML(html, allowRemote = false) {
   const doc = new DOMParser().parseFromString(html || '', 'text/html');
-  doc.querySelectorAll('script, iframe, frame, object, embed, form, input, button, textarea, select, option, meta, link, base, style, audio, video').forEach((el) => el.remove());
+  doc.querySelectorAll('script, iframe, frame, object, embed, form, input, button, textarea, select, option, meta, link, base, audio, video').forEach((el) => el.remove());
+  const styleText = [...doc.querySelectorAll('style')].map((el) => sanitizeCSS(el.textContent, allowRemote)).filter((s) => s.trim()).join('\n');
+  doc.querySelectorAll('style').forEach((el) => {
+    el.remove();
+  });
   doc.body.querySelectorAll('*').forEach((el) => {
     for (const attr of [...el.attributes]) {
       const name = attr.name.toLowerCase();
@@ -209,8 +238,7 @@ function safeEmailHTML(html, allowRemote = false) {
         el.removeAttribute(attr.name);
       }
       if (name === 'style') {
-        const safeProps = /^(text-align|font-weight|font-style|text-decoration|color|background-color|font-size|margin-left|padding-left|border-left|max-width|width)\s*:[^;]+$/i;
-        const kept = value.split(';').map(s => s.trim()).filter(s => safeProps.test(s) && !/url\(|expression\(|@import/i.test(s)).join('; ');
+        const kept = sanitizeCSS(value, allowRemote).trim();
         if (kept) el.setAttribute('style', kept); else el.removeAttribute('style');
       }
       if (name === 'href' || name === 'xlink:href') {
@@ -238,7 +266,7 @@ function safeEmailHTML(html, allowRemote = false) {
     blockquote{border-left:3px solid #c7d2fe;margin:10px 0;padding:4px 12px;color:#475569}
     table{max-width:100%;border-collapse:collapse}pre{white-space:pre-wrap}hr{border:0;border-top:1px solid #e2e8f0}
   </style>`;
-  return `<!doctype html><html><head><meta charset="utf-8">${csp}${baseStyle}</head><body>${doc.body.innerHTML}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${csp}${baseStyle}${styleText ? `<style>${styleText}</style>` : ''}</head><body>${doc.body.innerHTML}</body></html>`;
 }
 
 function extractTextFromHTML(html) {
@@ -290,9 +318,9 @@ function showLogin() {
 function showApp() {
   $('loginView').classList.add('hidden');
   $('appView').classList.remove('hidden');
-  $('currentUser').textContent = state.email;
-  $('currentUser').title = state.email;
-  $('userAvatar').textContent = initialsFromEmail(state.email);
+  $('currentUser').textContent = state.account || state.email;
+  $('currentUser').title = '登录账户：' + (state.account || state.email);
+  $('userAvatar').textContent = initialsFromEmail(state.account || state.email);
   $('userAvatar').style.background = avatarColor(state.email);
   $('adminNavWrap').classList.toggle('hidden', !state.isAdmin);
   setupMailboxSwitcher();
@@ -336,13 +364,25 @@ async function loadRegisterOptions() {
     if (!o.enabled) {
       $('registerTabBtn').disabled = true;
       hint.textContent = '管理员尚未开放自助注册';
+      $('registerDomains').innerHTML = '';
       inviteWrap.classList.add('hidden');
       return;
     }
     $('registerTabBtn').disabled = false;
-    $('registerEmail').placeholder = '用户名@' + (o.domains[0] || 'example.com');
-    hint.textContent = '可注册域名：' + o.domains.join('、')
-      + (o.approval_required ? ' · 注册后需管理员审核' : '')
+    const domains = o.domains || [];
+    $('registerDomains').innerHTML = domains.map((d, i) => `<label class="domain-check">
+      <input type="checkbox" value="${esc(d)}" ${i === 0 ? 'checked' : ''}>
+      <span>@${esc(d)}</span>
+    </label>`).join('') || '<span class="muted small">暂无可注册域名</span>';
+    $('registerDomains').querySelectorAll('input[type=checkbox]').forEach((cb) => {
+      cb.onchange = () => {
+        if (!cb.checked) return;
+        $('registerDomains').querySelectorAll('input[type=checkbox]').forEach((other) => {
+          if (other !== cb) other.checked = false;
+        });
+      };
+    });
+    hint.textContent = (o.approval_required ? '注册后需管理员审核' : '注册后可直接登录')
       + (o.invite_required ? ' · 需要邀请码' : '');
     inviteWrap.classList.toggle('hidden', !o.invite_required);
     $('registerInvite').required = !!o.invite_required;
@@ -354,7 +394,14 @@ async function loadRegisterOptions() {
 $('registerForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   $('registerErr').textContent = '';
-  const email = $('registerEmail').value.trim();
+  const local = $('registerLocal').value.trim().toLowerCase();
+  const picked = $('registerDomains').querySelector('input[type=checkbox]:checked');
+  if (!/^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$/.test(local) || local.includes('..')) {
+    $('registerErr').textContent = '邮箱名称需为 3-32 位小写字母、数字或 . _ -，且以字母或数字开头结尾';
+    return;
+  }
+  if (!picked) { $('registerErr').textContent = '请选择要注册的域名'; return; }
+  const email = local + '@' + picked.value;
   const pass = $('registerPass').value;
   if (pass.length < 8) { $('registerErr').textContent = '密码长度至少 8 位'; return; }
   if (pass !== $('registerPass2').value) { $('registerErr').textContent = '两次输入的密码不一致'; return; }
@@ -395,17 +442,21 @@ async function setupMailboxSwitcher() {
     const data = await api('/api/mailboxes');
     const list = data.mailboxes || [];
     if (!list.includes(state.email)) list.unshift(state.email);
-    sel.innerHTML = list.map((em) => `<option value="${esc(em)}" ${em === state.email ? 'selected' : ''}>${esc(em)}</option>`).join('');
+    const account = state.account || state.email;
+    sel.innerHTML = list.map((em) => `<option value="${esc(em)}" ${em === state.email ? 'selected' : ''}>${esc(em)}${em === account ? '（我的）' : ''}</option>`).join('');
     const label = wrap.querySelector('label');
-    if (label) label.textContent = '切换邮箱（管理员 ' + state.account + '）';
+    if (label) label.textContent = '切换查看邮箱';
+    const viewingOther = state.email !== account;
+    $('accountBadge').classList.toggle('hidden', !viewingOther);
+    $('backToMyMailboxBtn').classList.toggle('hidden', !viewingOther);
+    $('ownerAccountLabel').textContent = account;
     wrap.classList.remove('hidden');
   } catch (_) {
     wrap.classList.add('hidden');
   }
 }
 
-$('mailboxSwitch').onchange = async () => {
-  const target = $('mailboxSwitch').value;
+async function switchToMailbox(target) {
   if (!target || target === state.email) return;
   try {
     await api('/api/switch-mailbox', { method: 'POST', body: { email: target } });
@@ -426,7 +477,22 @@ $('mailboxSwitch').onchange = async () => {
     toast(err.message, 'error');
     $('mailboxSwitch').value = state.email;
   }
-};
+}
+
+$('mailboxSwitch').onchange = () => switchToMailbox($('mailboxSwitch').value);
+$('backToMyMailboxBtn').onclick = () => switchToMailbox(state.account || state.email);
+$('mailWorkspaceBtn').onclick = () => { showMailMode(); closeMobileSidebar(); };
+$('adminBackToMailBtn').onclick = () => showMailMode();
+
+function stepMessage(delta) {
+  if (!state.messages.length) return;
+  const idx = state.messages.findIndex((m) => m.id === state.selectedId);
+  const base = idx === -1 ? (delta > 0 ? -1 : 0) : idx;
+  const next = Math.max(0, Math.min(state.messages.length - 1, base + delta));
+  if (state.messages[next]) openMessage(state.messages[next].id);
+}
+$('prevMsgBtn').onclick = () => stepMessage(-1);
+$('nextMsgBtn').onclick = () => stepMessage(1);
 
 $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -532,6 +598,9 @@ function renderFolderNav() {
     btn.classList.toggle('active', state.mode === 'mail' && state.quickView === btn.dataset.quickview);
   });
   $('adminTabBtn').classList.toggle('active', state.mode === 'admin');
+  $('mailWorkspaceBtn').classList.toggle('active', state.mode === 'mail');
+  $('composeBtn').classList.toggle('hidden', state.mode === 'admin');
+  $('mailboxSwitchWrap').classList.toggle('admin-dim', state.mode === 'admin');
 }
 
 $('newFolderBtn').onclick = async () => {
@@ -572,6 +641,7 @@ function showMailMode() {
   state.mode = 'mail';
   $('mailView').classList.remove('hidden');
   $('adminView').classList.add('hidden');
+  $('mailNavScroll').classList.remove('hidden');
   document.querySelectorAll('.admin-tab').forEach((b) => b.classList.toggle('active', b.dataset.atab === state.adminTab));
   updateFolderHeader();
   renderFolderNav();
@@ -785,7 +855,13 @@ async function openMessage(id) {
   try {
     const m = await api('/api/messages/' + id);
     state.currentMsg = m;
-    state.htmlBody = m.html || '';
+    const posIdx = state.messages.findIndex((item) => item.id === m.id);
+    $('msgPositionText').textContent = posIdx >= 0 ? `${posIdx + 1} / ${state.messages.length}` : `${state.messages.length} 封`;
+    $('prevMsgBtn').disabled = posIdx <= 0;
+    $('nextMsgBtn').disabled = posIdx === -1 || posIdx >= state.messages.length - 1;
+    const rawHtml = (m.html || '').trim();
+    const plainText = m.body || (rawHtml ? extractTextFromHTML(rawHtml) : '');
+    state.htmlBody = htmlHasVisibleContent(rawHtml) ? rawHtml : plainTextToEmailHTML(plainText || '(无正文内容)');
     $('dSubject').textContent = m.subject || '(无主题)';
     $('dFromName').textContent = m.from || '未知发件人';
     $('dFromAddr').textContent = '';
@@ -803,9 +879,9 @@ async function openMessage(id) {
     $('dRecipients').textContent = recips.join('  ·  ');
     $('dDate').textContent = formatDateFull(m.date || new Date().toISOString());
     renderAuthBadges(m.auth);
-    $('dBody').textContent = m.body || (m.html ? extractTextFromHTML(m.html) : '(无正文内容)');
-    $('viewSwitch').classList.toggle('hidden', !state.htmlBody);
-    if (state.htmlBody) showHTMLBody(); else showPlainBody();
+    $('dBody').textContent = plainText || '(无正文内容)';
+    $('viewSwitch').classList.remove('hidden');
+    showHTMLBody();
     renderAttachments(m);
     updateStarBtn(m);
     $('quickReplyInput').value = '';
@@ -1247,18 +1323,35 @@ document.querySelectorAll('.admin-tab').forEach((btn) => {
   btn.onclick = () => { state.adminTab = btn.dataset.atab; loadAdminTab(); };
 });
 $('adminTabBtn').onclick = () => {
+  openAdminMode();
+};
+
+const ADMIN_META = {
+  overview: ['系统概览', '查看服务运行状态、收发配置与客户端接入信息'],
+  users: ['用户与注册', '管理本地邮箱账户、配额、审核与自助注册策略'],
+  domains: ['域名与 DNS', '配置邮件域名、DKIM 签名与 MX/SPF/DMARC 解析检测'],
+  queue: ['投递队列', '查看外发邮件投递状态、失败原因与重投任务'],
+  notify: ['消息通知', '配置 Bark、飞书、Telegram 或 Webhook 新邮件推送'],
+  backups: ['备份与恢复', '创建 Maildir 备份、查看历史备份与恢复数据'],
+};
+
+function openAdminMode() {
   state.mode = 'admin';
   $('mailView').classList.add('hidden');
   $('adminView').classList.remove('hidden');
+  $('mailNavScroll').classList.add('hidden');
   closeMobileSidebar();
   renderFolderNav();
   loadAdminTab();
-};
+}
 $('adminRefreshBtn').onclick = () => loadAdminTab();
 
 function loadAdminTab() {
   document.querySelectorAll('.admin-tab').forEach((b) => b.classList.toggle('active', b.dataset.atab === state.adminTab));
-  const map = { overview: renderAdminOverview, users: renderAdminUsers, domains: renderAdminDomains, queue: renderAdminQueue, backups: renderAdminBackups };
+  const meta = ADMIN_META[state.adminTab] || ADMIN_META.overview;
+  $('adminPageTitle').textContent = meta[0];
+  $('adminPageDesc').textContent = meta[1];
+  const map = { overview: renderAdminOverview, users: renderAdminUsers, domains: renderAdminDomains, queue: renderAdminQueue, notify: renderAdminNotify, backups: renderAdminBackups };
   (map[state.adminTab] || renderAdminOverview)();
 }
 
@@ -1301,18 +1394,23 @@ async function renderAdminOverview() {
 
 async function renderAdminUsers() {
   try {
-    const [users, reg] = await Promise.all([api('/api/admin/users'), api('/api/admin/registration')]);
+    const [users, reg, allDomains] = await Promise.all([api('/api/admin/users'), api('/api/admin/registration'), api('/api/admin/domains')]);
     $('adminContent').innerHTML = `
       <div class="card">
-        <div class="card-head"><h3>自助注册设置</h3><span class="muted small">仅管理员已开放的域名允许注册</span></div>
+        <div class="card-head"><h3>自助注册限制</h3><span class="muted small">是否开放注册只由「域名与 DNS」中勾选的域名决定</span></div>
         <div class="form-row">
-          <label class="check-label"><input type="checkbox" id="regEnabled" ${reg.enabled ? 'checked' : ''}> 开放注册</label>
           <label class="check-label"><input type="checkbox" id="regApproval" ${reg.approval_required ? 'checked' : ''}> 注册后需管理员审核</label>
           <input id="regInvite" placeholder="邀请码（留空则不需要）" value="${esc(reg.invite_code || '')}">
           <input id="regMaxUsers" type="number" min="0" placeholder="用户总数上限（0 不限）" value="${reg.max_users || 0}">
-          <button id="admSaveRegBtn" class="btn primary">保存注册设置</button>
+          <button id="admSaveRegBtn" class="btn primary">保存限制条件</button>
         </div>
-        <p class="muted small" style="margin:8px 0 0">限制：仅已添加且开启注册的域名；邮箱前缀 3-32 位，禁用 admin/postmaster 等保留名；密码至少 8 位且含字母和数字；同一 IP 每小时最多创建 3 个账号；可叠加邀请码、管理员审核与用户总数上限。</p>
+        <div class="form-row" style="margin-top:10px">
+          <span class="muted small">当前可注册域名：${(allDomains || []).filter((d) => d.registration_enabled).map((d) => esc(d.name)).join('、') || '无（登录页暂不开放注册）'}</span>
+          <div class="spacer"></div>
+          <button id="regOpenAllBtn" class="btn ghost sm">全部域名开放注册</button>
+          <button id="regCloseAllBtn" class="btn ghost sm">全部关闭</button>
+        </div>
+        <p class="muted small" style="margin:8px 0 0">限制：邮箱前缀 3-32 位，禁用 admin/postmaster 等保留名；密码至少 8 位且含字母和数字；同一 IP 每小时最多创建 3 个账号；可叠加邀请码、管理员审核与用户总数上限。</p>
       </div>
       <div class="card">
         <div class="card-head"><h3>创建新邮箱用户</h3></div>
@@ -1347,15 +1445,26 @@ async function renderAdminUsers() {
         await api('/api/admin/registration', {
           method: 'PUT',
           body: {
-            enabled: $('regEnabled').checked,
             approval_required: $('regApproval').checked,
             invite_code: $('regInvite').value.trim(),
             max_users: Number($('regMaxUsers').value) || 0,
           },
         });
-        toast('注册设置已保存');
+        toast('注册限制条件已保存');
       } catch (e) { toast(e.message, 'error'); }
     };
+    async function setAllDomainsRegistration(open) {
+      if (!allDomains.length) { toast('尚未添加任何域名', 'warn'); return; }
+      try {
+        for (const d of allDomains) {
+          await api('/api/admin/domains/' + encodeURIComponent(d.name), { method: 'PATCH', body: { registration_enabled: open } });
+        }
+        toast(open ? '已全部开放域名注册' : '已全部关闭域名注册');
+        renderAdminUsers();
+      } catch (e) { toast(e.message, 'error'); }
+    }
+    $('regOpenAllBtn').onclick = () => setAllDomainsRegistration(true);
+    $('regCloseAllBtn').onclick = () => setAllDomainsRegistration(false);
     document.querySelectorAll('[data-approve-user]').forEach((btn) => {
       btn.onclick = async () => {
         try {
@@ -1484,7 +1593,9 @@ async function renderAdminDomains() {
       el.onchange = async () => {
         try {
           await api('/api/admin/domains/' + encodeURIComponent(el.dataset.regDomain), { method: 'PATCH', body: { registration_enabled: el.checked } });
-          toast(el.checked ? '已允许该域名注册' : '已关闭该域名注册');
+          toast(el.checked
+            ? '已允许该域名注册，登录页已可注册该域名邮箱'
+            : '已关闭该域名注册（如不再有任何域名开放，登录页将隐藏注册入口）');
         } catch (e) { toast(e.message, 'error'); el.checked = !el.checked; }
       };
     });
@@ -1584,6 +1695,86 @@ async function renderAdminQueue() {
   } catch (e) { adminErr(e); }
 }
 
+async function renderAdminNotify() {
+  try {
+    const c = await api('/api/admin/notify');
+    const provider = c.provider || 'bark';
+    $('adminContent').innerHTML = `
+      <div class="card">
+        <div class="card-head"><h3>新邮件消息通知</h3><span class="muted small">收到新邮件时推送到 Bark / 飞书 / Telegram / Webhook</span></div>
+        <div class="form-row">
+          <label class="check-label"><input type="checkbox" id="notifyEnabled" ${c.enabled ? 'checked' : ''}> 启用通知</label>
+          <select id="notifyProvider">
+            <option value="bark" ${provider === 'bark' ? 'selected' : ''}>Bark（iOS）</option>
+            <option value="feishu" ${provider === 'feishu' ? 'selected' : ''}>飞书机器人</option>
+            <option value="telegram" ${provider === 'telegram' ? 'selected' : ''}>Telegram Bot</option>
+            <option value="webhook" ${provider === 'webhook' ? 'selected' : ''}>通用 Webhook</option>
+          </select>
+        </div>
+        <div class="notify-fields" data-nprovider="bark">
+          <label class="field">Bark 推送地址
+            <input id="notifyBarkUrl" type="url" placeholder="https://api.day.app/你的设备Key" value="${esc(c.bark_url || '')}">
+          </label>
+          <p class="muted small" style="margin:0">填写包含设备 Key 的 Bark 地址，MailGO 会向该地址 POST JSON（title/body/group）。</p>
+        </div>
+        <div class="notify-fields" data-nprovider="feishu">
+          <label class="field">飞书机器人 Webhook
+            <input id="notifyFeishuUrl" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." value="${esc(c.feishu_url || '')}">
+          </label>
+        </div>
+        <div class="notify-fields" data-nprovider="telegram">
+          <label class="field">Bot Token
+            <input id="notifyTelegramToken" type="text" placeholder="123456:ABC-DEF..." value="${esc(c.telegram_token || '')}">
+          </label>
+          <label class="field">Chat ID
+            <input id="notifyTelegramChat" type="text" placeholder="你的用户 ID 或群组 ID（如 -1001234567890）" value="${esc(c.telegram_chat_id || '')}">
+          </label>
+        </div>
+        <div class="notify-fields" data-nprovider="webhook">
+          <label class="field">Webhook 地址
+            <input id="notifyWebhookUrl" type="url" placeholder="https://example.com/hook" value="${esc(c.webhook_url || '')}">
+          </label>
+          <p class="muted small" style="margin:0">POST JSON：event=new_mail、title、text、mailbox、from、subject、preview。</p>
+        </div>
+        <div class="form-row" style="margin-top:14px">
+          <button id="notifySaveBtn" class="btn primary">保存设置</button>
+          <button id="notifyTestBtn" class="btn ghost">保存并发送测试</button>
+        </div>
+      </div>`;
+    const syncFields = () => {
+      const p = $('notifyProvider').value;
+      document.querySelectorAll('[data-nprovider]').forEach((el) => el.classList.toggle('hidden', el.dataset.nprovider !== p));
+    };
+    $('notifyProvider').onchange = syncFields;
+    syncFields();
+    const collect = () => ({
+      enabled: $('notifyEnabled').checked,
+      provider: $('notifyProvider').value,
+      bark_url: $('notifyBarkUrl').value.trim(),
+      feishu_url: $('notifyFeishuUrl').value.trim(),
+      telegram_token: $('notifyTelegramToken').value.trim(),
+      telegram_chat_id: $('notifyTelegramChat').value.trim(),
+      webhook_url: $('notifyWebhookUrl').value.trim(),
+    });
+    $('notifySaveBtn').onclick = async () => {
+      try {
+        await api('/api/admin/notify', { method: 'PUT', body: collect() });
+        toast('通知设置已保存');
+      } catch (e) { toast(e.message, 'error'); }
+    };
+    $('notifyTestBtn').onclick = async () => {
+      const btn = $('notifyTestBtn');
+      btn.disabled = true;
+      try {
+        await api('/api/admin/notify', { method: 'PUT', body: collect() });
+        await api('/api/admin/notify/test', { method: 'POST' });
+        toast('测试通知已发送，请检查接收端');
+      } catch (e) { toast(e.message, 'error'); }
+      finally { btn.disabled = false; }
+    };
+  } catch (e) { adminErr(e); }
+}
+
 async function renderAdminBackups() {
   try {
     const backups = await api('/api/admin/backups');
@@ -1672,9 +1863,8 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'c' || e.key === 'C') { e.preventDefault(); openCompose({}); }
   else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); loadMessages(); }
   else if ((e.key === 'j' || e.key === 'k') && state.messages.length) {
-    const idx = state.messages.findIndex((m) => m.id === state.selectedId);
-    const next = e.key === 'j' ? Math.min(state.messages.length - 1, idx + 1) : Math.max(0, idx <= 0 ? 0 : idx - 1);
-    openMessage(state.messages[next].id);
+    e.preventDefault();
+    stepMessage(e.key === 'j' ? 1 : -1);
   }
 });
 

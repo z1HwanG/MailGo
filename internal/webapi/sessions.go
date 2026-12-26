@@ -68,6 +68,18 @@ func (s *SessionStore) drop(token string) {
 	s.mu.Unlock()
 }
 
+// dropOthersByAccount revokes all sessions of an account except keepToken (the current browser).
+func (s *SessionStore) dropOthersByAccount(account, keepToken string) {
+	account = strings.ToLower(strings.TrimSpace(account))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for token, e := range s.m {
+		if token != keepToken && e.account == account {
+			delete(s.m, token)
+		}
+	}
+}
+
 // dropByAccount invalidates sessions owned by an account. Admin sessions that were
 // switched into the account's mailbox fall back to their own login mailbox.
 func (s *SessionStore) dropByAccount(email string) {

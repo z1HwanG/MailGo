@@ -107,13 +107,40 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          if ! printf '%s' "$TAG_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'; then
+            echo "Tag $TAG_NAME is not a valid semantic version (expected vMAJOR.MINOR.PATCH, optionally with a suffix)." >&2
+            exit 1
+          fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             echo "Release $TAG_NAME already exists. Tags and releases are immutable; bump a new version tag instead." >&2
             exit 1
           fi
           python3 - <<'PY'
-          import os, subprocess
+          import os, re, subprocess
+
           tag = os.environ["TAG_NAME"]
+          try:
+              with open("CHANGELOG.md", encoding="utf-8") as handle:
+                  changelog = handle.read()
+          except FileNotFoundError:
+              raise SystemExit("CHANGELOG.md is required for tag releases. Finalize it before tagging.")
+
+          headings = list(
+              re.finditer(r"^##\s+\[([^\]]+)\](?:\s*-\s*[^\n]+)?\s*$", changelog, re.M)
+          )
+          candidates = {tag, tag[1:] if tag.startswith("v") else f"v{tag}"}
+          section = None
+          for index, heading in enumerate(headings):
+              if heading.group(1).strip() in candidates:
+                  start = heading.end()
+                  end = headings[index + 1].start() if index + 1 < len(headings) else len(changelog)
+                  section = changelog[start:end].strip()
+                  break
+          if not section:
+              raise SystemExit(
+                  f"CHANGELOG.md has no section for {tag}. Finalize CHANGELOG.md before tagging."
+              )
+
           tags = subprocess.check_output(
               ["git", "tag", "--merged", "HEAD", "--sort=-version:refname"], text=True
           ).splitlines()
@@ -130,7 +157,7 @@ jobs:
                   groups["### Fixes"].append(line)
               else:
                   groups["### Maintenance & Other"].append(line)
-          out = [f"Commit: `{os.environ['COMMIT_SHA']}`", ""]
+          out = [f"Commit: `{os.environ['COMMIT_SHA']}`", "", section, "", "### Commits", ""]
           for title, items in groups.items():
               if items:
                   out.append(title)
