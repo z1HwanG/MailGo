@@ -70,7 +70,7 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o mail-server-linux-amd64 ./cmd/server
           sha256sum mail-server-linux-amd64 > checksums.txt
       - name: Upload immutable build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mail-server-linux-amd64-${{ github.sha }}
           path: |
