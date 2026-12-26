@@ -34,4 +34,3 @@ func (d *DB) ListAllUserMessages(ctx context.Context, owner string) ([]MessageMe
 	}
 	return out, rows.Err()
 }
-

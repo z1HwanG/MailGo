@@ -20,8 +20,8 @@ import (
 
 // Worker polls the PostgreSQL outbound_queue and sends mail over a single worker loop.
 type Worker struct {
-	cfg config.Config
-	db  *store.DB
+	cfg  config.Config
+	db   *store.DB
 	wake chan struct{}
 }
 

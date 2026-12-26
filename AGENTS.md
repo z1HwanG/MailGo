@@ -13,41 +13,113 @@ Run static checks only — do not start a local web preview server or open headl
 - `node --check internal/webapi/static/app.js`
 - Linux cross-compile check: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (do not leave untracked binaries in the repo).
 
-## Dual Remotes (GitHub + Gitea)
+## Branch Model (Trunk-Based — No Permanent `dev`)
 
-Push every shipped change to **both** remotes on `main` (do not rely on a one-click script; run the git and SSH commands explicitly):
+- `main` is the **only** long-lived branch. Never `git push --force` to `main` on either remote.
+- Do **not** create a permanent `dev` branch (there is only one production environment; `dev` would just duplicate merges without a staging server).
+- Use short-lived topic branches (aim ≤ 1–2 days, ≤ ~400 effective lines per PR, one concern per PR):
+  - `feat/<issue>-<desc>` (new features), `fix/<issue>-<desc>` (bugs), `refactor/<desc>`, `chore/<desc>`, `docs/<desc>`
+  - `hotfix/<desc>`: urgent production fix. If `main` contains unreleasable work, branch from the last production tag (`git checkout -b hotfix/x v0.6.0`), release `v0.6.1` from it, then **merge `hotfix/x` back into `main`** so the fix is not lost in the next release.
+- Merge via **Squash Merge** on GitHub (`Closes #<issue>` in PR body auto-closes the linked issue). Branch commits inside a PR can be WIP; the squashed commit on `main` uses Conventional Commits (`feat(scope): ...`, `fix(scope): ...`).
+- GitHub repository settings: squash merge only, `Automatically delete head branches` enabled. `Dependabot` is enabled weekly for Go modules and GitHub Actions.
+- Line endings: `.gitattributes` forces `eol=lf` for shell scripts and text files (`*.ps1`/`*.bat` stay CRLF). Never commit CRLF shell scripts.
 
-- `origin` -> `https://github.com/z1HwanG/MailGO.git` (`https://github.com/z1HwanG/MailGo`)
-- `gitea` -> `https://git.z1hwang.cn/Zeehow/MailGo.git`
+## Dual Remotes (GitHub = Source of Truth, Gitea = Mirror + Private Runner)
 
-Git on this Windows machine uses global proxy `http://127.0.0.1:7897`. If direct DNS/proxy routing to Gitea misbehaves, bypass proxy per command with:
+- `origin` -> `https://github.com/z1HwanG/MailGo.git` — **only place for Issues, Milestones, Labels, PRs and Releases.** Topic branches are pushed only to `origin`.
+- `gitea` -> `https://git.z1hwang.cn/Zeehow/MailGo.git` (`Zeehow/MailGo`) — receives `main` and tags after they are merged on GitHub. Never open separate PRs on Gitea (GitHub PRs do not trigger Gitea `pull_request` runs). Do not enable Gitea's periodic mirror pull on top of manual push; manual push keeps Gitea Action triggers predictable.
+
+Sync `main` and tags to Gitea after merging on GitHub:
 
 ```powershell
+git checkout main
+git pull origin main
+git push gitea main
+# or, if local proxy (127.0.0.1:7897) interferes with Gitea:
 git -c http.proxy= -c https.proxy= push gitea main
 ```
 
-Gitea HTTPS push works through 1Panel OpenResty WAF (`1pwaf`): `defaultUrlBlack.json` rule `000001` had `git|` removed on the server (so `*.git/...` URLs are not blocked), and `urlWhite.json` has whitelist rules for `*.git/info/refs`, `git-upload-pack`/`git-receive-pack`, and `/api/v1/repos/.../contents/`. Do not re-enable a bare `\.git` blacklist rule for Gitea. SSH to the server via alias `1panel` (`ssh.z1hwang.cn`); if local DNS fails for `z1hwang.cn`, connect with `ssh -o HostName=85.189.55.35 1panel ...`.
+Gitea HTTPS push works through 1Panel OpenResty WAF (`1pwaf`): `defaultUrlBlack.json` rule `000001` had `git|` removed on the server (so `*.git/...` URLs are not blocked), and `urlWhite.json` has whitelist rules for `*.git/info/refs`, `git-upload-pack`/`git-receive-pack`, and `/api/v1/repos/.../contents/`. Do not re-enable a bare `\.git` blacklist rule for Gitea.
 
-## CI Workflows (GitHub Actions + Gitea Actions)
+SSH to the server via alias `1panel` (`ssh.z1hwang.cn`); if local DNS fails for `z1hwang.cn`, connect with `ssh -o HostName=85.189.55.35 1panel ...`.
+
+## CI Workflows & Three Quality Gates
 
 Keep both workflow files in their respective directories — GitHub reads `.github/workflows/`, Gitea reads `.gitea/workflows/`:
 
-- **GitHub Actions** — `.github/workflows/build.yml`:
-  - `runs-on: ubuntu-latest`.
-  - Runs `go test ./...`, cross-compiles `mail-server-linux-amd64`, uploads an artifact, and refreshes GitHub Release tag `latest` (the production `update.sh` downloads this exact release binary).
-- **Gitea Actions** — `.gitea/workflows/build.yml`:
-  - Job `build` **must use `runs-on: stoke-2cpu`** (the user's self-hosted runner label).
-  - That runner is a `hostexecutor` runner (`stoke`, v13.2.2-stoke.2): no Docker step isolation, user `runner` (in `docker` group), with `git`, `curl`, `node` v22 preinstalled, **but Go is not preinstalled in `PATH`** and outbound HTTPS to `dl.google.com` works.
-  - The workflow checks out via `git init` + `git fetch --depth 1 https://git.z1hwang.cn/<repo>.git <sha>` (avoids needing `actions/checkout` from github.com), installs/caches Go `1.26.0` under `$HOME/.cache/mailgo-toolchain/`, then runs `go test ./...`, `go vet ./...`, and builds `mail-server-linux-amd64`.
+- **GitHub Actions** (`.github/workflows/build.yml`, `ubuntu-latest`):
+  - Job `test`: checks `gofmt -l .` (must be empty), `go vet ./...`, `go test -race -count=1 ./...`, `node --check internal/webapi/static/app.js`, and verifies JS/CSS references in `index.html` exist.
+  - Job `build`: `needs: test`, cross-compiles `mail-server-linux-amd64`, writes `checksums.txt` (SHA-256), uploads a per-SHA artifact (`retention-days: 14`).
+  - On `v*` tag push: `build` publishes an **immutable** GitHub Release named `$TAG_NAME` with `mail-server-linux-amd64`, `checksums.txt` and auto-grouped release notes (`-rc`/suffix tags become GitHub prereleases). It fails if that release already exists — **never delete and re-tag an existing release**.
+  - Branch push (`main`) and PRs do **not** publish any `latest` release anymore.
+- **Gitea Actions** (`.gitea/workflows/build.yml`):
+  - Job `build` **must use `runs-on: stoke-2cpu`**.
+  - Runner facts: `hostexecutor` runner (`stoke` v13.2.2-stoke.2), user `runner` (in `docker` group), `git`, `curl`, `node` v22 preinstalled, **Go is not preinstalled in `PATH`**; outbound HTTPS to `dl.google.com` works.
+  - Workflow checks out via `git init` + `git fetch --depth 1 https://git.z1hwang.cn/<repo>.git <sha>`, installs/caches Go `1.26.0` under `$HOME/.cache/mailgo-toolchain/`, then runs `gofmt` check, `go test -count=1 ./...`, `go vet ./...`, `node --check` and builds `mail-server-linux-amd64`.
+  - `push` triggers on **all branches** on Gitea (so pushing a topic branch to Gitea on demand gives a pre-merge `stoke-2cpu` check for risky changes; delete the Gitea branch after).
 
-## Release & Deployment Chain (Manual Steps)
+Gate rules:
+1. **L1 Local static gate** (before pushing a topic branch — never start a local server or browser preview):
+   `gofmt -l .` (empty), `go vet ./...`, `go test ./...`, `node --check internal/webapi/static/app.js`, `git diff --check`.
+2. **L2 Merge gate** (before merging PR to `main` on GitHub): GitHub `test` and `build` jobs pass on the PR. Optionally push the branch to Gitea for a `stoke-2cpu` pre-check on high-risk protocol/storage changes.
+3. **L3 Release gate** (before tagging a production release): GitHub `main` is green **and** Gitea `main` on `stoke-2cpu` is green for the same commit.
 
-For every completed feature/fix the user asks to ship:
+## Branch Protection Rules
 
-1. Local static checks only: `go test ./...`, `go vet ./...`, `node --check internal/webapi/static/app.js`. Do **not** start a local preview server or browser debugging.
-2. Commit and push `main` to GitHub: `git push origin main`.
-3. Push `main` to Gitea: `git -c http.proxy= -c https.proxy= push gitea main` (or plain `git push gitea main` when proxy routes correctly).
-4. Wait for GitHub Actions `build` for the pushed commit SHA to complete with `success` (it publishes the `latest` release binary). Also verify Gitea Actions run for that commit succeeds on `stoke-2cpu`.
-5. Deploy on `1panel` over SSH:
-   `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh"`
-6. Verify over SSH: container status, recent `docker compose logs --tail`, and `curl -s http://127.0.0.1:18080/healthz` (expect `ok`). If only docs/CI changed and server code is unchanged, deployment can be skipped after Actions pass.
+- **GitHub `main`** (configured via API): require PR, required status checks `test` and `build`, strict up-to-date check, linear history, no force push / deletion. `required_approving_review_count: 0` (solo maintainer). Admin bypass is kept enabled so urgent solo hotfixes/docs are not deadlocked.
+- **Gitea `main`** (configured via API): branch protection enabled blocking **force push and branch deletion only** (`enable_push: true` / direct push allowed, `required_approvals: 0`). Do **not** require PR or status checks on Gitea, otherwise manual `git push gitea main` sync from GitHub will be blocked.
+
+## Database & Storage Safety (Expand-Contract)
+
+- Any PR changing PostgreSQL schema gets label `risk:db` and fills the DB section of `.github/pull_request_template.md`.
+- A release may only ship **backward-compatible (expand)** schema changes: new tables, new nullable columns, columns with defaults. Old binaries must still work on the new schema so rollback is safe.
+- Never drop/rename columns in the same release that removes their usage. Do destructive cleanup (contract) in a **later** release after confirming no rollback to the old binary is needed.
+- Maildir filenames/flags and spool file formats must stay backward-readable by the previous binary.
+
+## Release & Deployment Chain (Manual Steps — No One-Click Script)
+
+### Normal feature release
+
+1. Open GitHub Issue, add to Milestone (e.g. `v0.7.0`), apply labels (`feat`/`fix`, optional `risk:db`/`risk:protocol`).
+2. Branch and verify locally (L1):
+   `git checkout main && git pull origin main`
+   `git checkout -b feat/42-short-desc`
+   ... edit ...
+   `gofmt -l .` / `go vet ./...` / `go test ./...` / `node --check internal/webapi/static/app.js`
+3. Commit and push topic branch to GitHub, open PR (use `gh` if installed, or GitHub web UI / API):
+   `git push -u origin feat/42-short-desc`
+   PR body includes `Closes #42` and fills the template checklist.
+4. Wait for GitHub `test` and `build` checks to pass -> Squash Merge on GitHub -> topic branch auto-deleted.
+5. Sync `main` to Gitea and pass L3:
+   `git checkout main && git pull origin main && git push gitea main`
+   Confirm Gitea Actions run for this SHA succeeds on `stoke-2cpu`.
+6. Tag and push immutable release (`-` suffix like `-rc.1` creates a GitHub prerelease):
+   `git tag -a v0.7.0 -m "Release v0.7.0"`
+   `git push origin v0.7.0`
+   `git push gitea v0.7.0`
+7. Wait for GitHub Actions `build` on tag `v0.7.0` to succeed and create the GitHub Release with `mail-server-linux-amd64` and `checksums.txt`.
+8. Deploy that specific version on `1panel` (run explicitly over SSH):
+   `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh v0.7.0"`
+   Then run smoke check:
+   `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/smoke-check.sh"`
+9. Also do a real end-to-end check: send/receive one test email and confirm it lands in Inbox / Sent and outbound queue drains.
+
+### Server layout and `update.sh` behavior
+
+- Production dir on `1panel`: `/opt/1panel/apps/mailgo/mailgo`.
+- Multi-version storage:
+  - `releases/<tag>/mail-server-linux-amd64` + `checksums.txt` (cached verified downloads, keeps last 5 tags by default via `MAILGO_KEEP_RELEASES`, always keeps active and previous tag).
+  - `current-release`: text file recording the currently active tag.
+  - `mail-server-linux-amd64`: atomically replaced copy used by the existing `docker compose` build (`Dockerfile` does `COPY mail-server-linux-amd64 ...`). `docker-compose.yml` on the server contains 1Panel-specific config (network `1panel-network`, cert volume, env vars) and is **never** overwritten by `update.sh`.
+  - `releases/pre-tags/mail-server-linux-amd64`: automatic one-time backup of the pre-versioning binary on the first new-script run.
+- `./update.sh` (no args) queries GitHub `/releases/latest` API (which automatically returns the latest **stable** release, skipping `-rc` prereleases).
+- `./update.sh vX.Y.Z` deploys a specific tag. `./update.sh status` shows current and local versions.
+- `MAILGO_AUTO_ROLLBACK=1` (off by default): if health checks fail within ~50s, automatically re-deploys the previous release from `releases/`. Otherwise prints the exact manual rollback command.
+
+### Rollback procedure
+
+1. Check if the problematic version changed DB schema (`risk:db`). If expand-only, binary rollback is safe:
+   `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh v0.6.3"` (use `./update.sh status` to list local versions under `releases/`).
+   To restore the pre-versioning binary snapshot taken before the first tagged release: `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh pre-tags"`.
+2. Re-run `smoke-check.sh`.
+3. Fix forward on `main` (or `hotfix/*` branched from the last good tag, then merged back into `main`) and release a new patch version `vX.Y.(Z+1)` — never overwrite an old tag.

@@ -2,7 +2,6 @@ name: build
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 jobs:
@@ -12,10 +11,13 @@ jobs:
       - name: Checkout repository
         run: |
           set -eu
-          git init .
-          git remote add origin "https://git.z1hwang.cn/${{ github.repository }}.git"
+          git -c init.defaultBranch=main init .
+          if ! git remote get-url origin >/dev/null 2>&1; then
+            git remote add origin "https://git.z1hwang.cn/${{ github.repository }}.git"
+          fi
           git fetch --depth 1 origin "${{ github.sha }}"
           git checkout --detach FETCH_HEAD
+          git clean -ffdx
           git log -1 --oneline
 
       - name: Setup Go toolchain
@@ -26,7 +28,7 @@ jobs:
           if [ ! -x "$GO_DIR/bin/go" ]; then
             mkdir -p "$HOME/.cache/mailgo-toolchain"
             tmp_tar="$(mktemp /tmp/go-toolchain-XXXX.tar.gz)"
-            curl -fL --retry 3 "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz" -o "$tmp_tar"
+            curl -fsSL --retry 3 "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz" -o "$tmp_tar"
             rm -rf "${GO_DIR}.tmp"
             mkdir -p "${GO_DIR}.tmp"
             tar -C "${GO_DIR}.tmp" --strip-components=1 -xzf "$tmp_tar"
@@ -44,8 +46,10 @@ jobs:
           export GOPATH="$HOME/.cache/mailgo-gopath"
           export GOCACHE="$HOME/.cache/mailgo-gocache"
           go version
-          go test ./...
+          test -z "$(gofmt -l .)"
+          go test -count=1 ./...
           go vet ./...
+          node --check internal/webapi/static/app.js
 
       - name: Build Linux amd64 binary
         run: |

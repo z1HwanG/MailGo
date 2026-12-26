@@ -3,41 +3,130 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+    branches: [main]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  binary:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
           cache: true
-      - name: Test
-        run: go test ./...
-      - name: Cross-compile Linux static binary
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o mail-server-linux-amd64 ./cmd/server
-      - uses: actions/upload-artifact@v4
+      - name: Check formatting and vet
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+          go vet ./...
+      - name: Run tests with race detector
+        run: go test -race -count=1 ./...
+      - name: Check frontend syntax and static references
+        run: |
+          set -euo pipefail
+          node --check internal/webapi/static/app.js
+          python3 - <<'PY'
+          import pathlib, re
+          static = pathlib.Path("internal/webapi/static")
+          html = (static / "index.html").read_text(encoding="utf-8")
+          refs = re.findall(r'(?:src|href)=["\']([^"\']+\.(?:js|css))["\']', html)
+          assert refs, "No JS/CSS asset references found in index.html"
+          missing = [r for r in refs if not (static / r.lstrip("/")).is_file()]
+          assert not missing, f"Missing static assets referenced by index.html: {missing}"
+          print(f"Verified {len(refs)} static asset references.")
+          PY
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: mail-server-linux-amd64
-          path: mail-server-linux-amd64
-      - name: Publish latest main build
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - name: Cross-compile Linux static binary
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o mail-server-linux-amd64 ./cmd/server
+          sha256sum mail-server-linux-amd64 > checksums.txt
+      - name: Upload immutable build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mail-server-linux-amd64-${{ github.sha }}
+          path: |
+            mail-server-linux-amd64
+            checksums.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Publish immutable tag release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          notes="Automated Linux amd64 build for commit ${GITHUB_SHA}."
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest mail-server-linux-amd64 --clobber
-            gh release edit latest --title "Latest main build" --notes "$notes"
-          else
-            gh release create latest mail-server-linux-amd64 \
-              --target "$GITHUB_SHA" \
-              --title "Latest main build" \
-              --notes "$notes"
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME already exists. Tags and releases are immutable; bump a new version tag instead." >&2
+            exit 1
           fi
+          python3 - <<'PY'
+          import os, subprocess
+          tag = os.environ["TAG_NAME"]
+          tags = subprocess.check_output(
+              ["git", "tag", "--merged", "HEAD", "--sort=-version:refname"], text=True
+          ).splitlines()
+          all_tags = [t for t in tags if t != tag and t.startswith("v")]
+          prev = all_tags[0] if all_tags else ""
+          rev_range = f"{prev}..HEAD" if prev else "HEAD"
+          lines = subprocess.check_output(["git", "log", "--no-merges", "--pretty=%s (%h)", rev_range], text=True).splitlines()
+          groups = {"### Features": [], "### Fixes": [], "### Maintenance & Other": []}
+          for line in lines:
+              s = line.lower()
+              if s.startswith("feat"):
+                  groups["### Features"].append(line)
+              elif s.startswith("fix"):
+                  groups["### Fixes"].append(line)
+              else:
+                  groups["### Maintenance & Other"].append(line)
+          out = [f"Commit: `{os.environ['COMMIT_SHA']}`", ""]
+          for title, items in groups.items():
+              if items:
+                  out.append(title)
+                  out.extend(f"- {i}" for i in items)
+                  out.append("")
+          out += [
+              "### Deployment",
+              "```bash",
+              f"./update.sh {tag}",
+              "```",
+          ]
+          open("release-notes.md", "w", encoding="utf-8").write("\n".join(out))
+          PY
+          args=("$TAG_NAME" mail-server-linux-amd64 checksums.txt --title "$TAG_NAME" --notes-file release-notes.md)
+          if [[ "$TAG_NAME" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
