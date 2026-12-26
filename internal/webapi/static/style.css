@@ -364,3 +364,14 @@ kbd { background: var(--surface); border: 1px solid var(--border-strong); border
 @media (min-width: 861px) {
   .mobile-back { display: none; }
 }
+
+.login-tabs { display: flex; gap: 6px; margin-bottom: 18px; background: var(--surface-2, rgba(148,163,184,.12)); padding: 4px; border-radius: 10px; }
+.login-tab { flex: 1; border: none; background: transparent; padding: 9px 10px; border-radius: 8px; cursor: pointer; font: inherit; color: var(--muted, #64748b); font-weight: 600; }
+.login-tab.active { background: var(--surface, #fff); color: var(--text, #0f172a); box-shadow: 0 1px 3px rgba(15,23,42,.12); }
+.login-card form.hidden { display: none; }
+.mailbox-switch { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; margin-bottom: 10px; border-radius: 10px; background: var(--surface-2, rgba(148,163,184,.12)); }
+.mailbox-switch select { width: 100%; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border, rgba(148,163,184,.35)); background: var(--surface, #fff); color: inherit; font: inherit; font-size: 13px; }
+.dns-check-list { display: flex; flex-direction: column; gap: 10px; }
+.dns-check-item { border: 1px solid var(--border, rgba(148,163,184,.3)); border-radius: 10px; padding: 12px 14px; }
+.dns-check-item .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dns-check-item .found { margin-top: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; color: var(--muted, #64748b); }

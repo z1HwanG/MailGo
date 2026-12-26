@@ -20,6 +20,8 @@ const ICONS = {
 
 const state = {
   email: '',
+  account: '',
+  canSwitch: false,
   isAdmin: false,
   folder: 'INBOX',
   quickView: '',
@@ -277,8 +279,12 @@ function showPlainBody() {
 // --- Auth ---
 function showLogin() {
   state.email = '';
+  state.account = '';
+  state.canSwitch = false;
   $('appView').classList.add('hidden');
   $('loginView').classList.remove('hidden');
+  switchLoginTab('login');
+  loadRegisterOptions();
 }
 
 function showApp() {
@@ -289,12 +295,15 @@ function showApp() {
   $('userAvatar').textContent = initialsFromEmail(state.email);
   $('userAvatar').style.background = avatarColor(state.email);
   $('adminNavWrap').classList.toggle('hidden', !state.isAdmin);
+  setupMailboxSwitcher();
   showMailMode();
 }
 
 async function refreshMe() {
   const me = await api('/api/me');
   state.email = me.email;
+  state.account = me.account || me.email;
+  state.canSwitch = !!me.can_switch;
   state.isAdmin = me.is_admin;
   const quota = Number(me.quota_bytes || 0);
   const used = Number(me.used_bytes || 0);
@@ -303,6 +312,121 @@ async function refreshMe() {
   $('storageBarFill').style.width = pct + '%';
   return me;
 }
+
+function switchLoginTab(tab) {
+  const isLogin = tab === 'login';
+  $('loginTabBtn').classList.toggle('active', isLogin);
+  $('registerTabBtn').classList.toggle('active', !isLogin);
+  $('loginForm').classList.toggle('hidden', !isLogin);
+  $('registerForm').classList.toggle('hidden', isLogin);
+  $('loginTitle').textContent = isLogin ? '欢迎回来' : '注册新邮箱';
+  $('loginSubtitle').textContent = isLogin ? '登录你的 MailGO 邮箱账户' : '使用管理员已开放的域名注册邮箱';
+  $('loginErr').textContent = '';
+  $('registerErr').textContent = '';
+}
+
+$('loginTabBtn').onclick = () => switchLoginTab('login');
+$('registerTabBtn').onclick = () => switchLoginTab('register');
+
+async function loadRegisterOptions() {
+  const hint = $('registerHint');
+  const inviteWrap = $('registerInviteWrap');
+  try {
+    const o = await api('/api/registration/options');
+    if (!o.enabled) {
+      $('registerTabBtn').disabled = true;
+      hint.textContent = '管理员尚未开放自助注册';
+      inviteWrap.classList.add('hidden');
+      return;
+    }
+    $('registerTabBtn').disabled = false;
+    $('registerEmail').placeholder = '用户名@' + (o.domains[0] || 'example.com');
+    hint.textContent = '可注册域名：' + o.domains.join('、')
+      + (o.approval_required ? ' · 注册后需管理员审核' : '')
+      + (o.invite_required ? ' · 需要邀请码' : '');
+    inviteWrap.classList.toggle('hidden', !o.invite_required);
+    $('registerInvite').required = !!o.invite_required;
+  } catch (_) {
+    hint.textContent = '';
+  }
+}
+
+$('registerForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('registerErr').textContent = '';
+  const email = $('registerEmail').value.trim();
+  const pass = $('registerPass').value;
+  if (pass.length < 8) { $('registerErr').textContent = '密码长度至少 8 位'; return; }
+  if (pass !== $('registerPass2').value) { $('registerErr').textContent = '两次输入的密码不一致'; return; }
+  const btn = $('registerBtn');
+  btn.disabled = true;
+  btn.textContent = '正在注册…';
+  try {
+    const data = await api('/api/register', {
+      method: 'POST',
+      body: { email, 'password': pass, invite_code: $('registerInvite').value.trim() },
+    });
+    $('registerPass').value = '';
+    $('registerPass2').value = '';
+    if (data.logged_in) {
+      Object.assign(state, { email: data.email, isAdmin: false, folder: 'INBOX', quickView: '', filter: 'all', query: '' });
+      $('searchInput').value = '';
+      await refreshMe();
+      showApp();
+      toast('注册成功，已自动登录');
+    } else {
+      toast(data.message || '注册成功，请等待管理员审核', 'success', 5200);
+      switchLoginTab('login');
+      $('loginEmail').value = email;
+    }
+  } catch (err) {
+    $('registerErr').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '注册邮箱';
+  }
+});
+
+async function setupMailboxSwitcher() {
+  const wrap = $('mailboxSwitchWrap');
+  const sel = $('mailboxSwitch');
+  if (!state.canSwitch) { wrap.classList.add('hidden'); return; }
+  try {
+    const data = await api('/api/mailboxes');
+    const list = data.mailboxes || [];
+    if (!list.includes(state.email)) list.unshift(state.email);
+    sel.innerHTML = list.map((em) => `<option value="${esc(em)}" ${em === state.email ? 'selected' : ''}>${esc(em)}</option>`).join('');
+    const label = wrap.querySelector('label');
+    if (label) label.textContent = '切换邮箱（管理员 ' + state.account + '）';
+    wrap.classList.remove('hidden');
+  } catch (_) {
+    wrap.classList.add('hidden');
+  }
+}
+
+$('mailboxSwitch').onchange = async () => {
+  const target = $('mailboxSwitch').value;
+  if (!target || target === state.email) return;
+  try {
+    await api('/api/switch-mailbox', { method: 'POST', body: { email: target } });
+    toast('已切换到 ' + target);
+    state.folder = 'INBOX';
+    state.quickView = '';
+    state.filter = 'all';
+    state.query = '';
+    state.offset = 0;
+    state.selectedId = null;
+    state.currentMsg = null;
+    $('searchInput').value = '';
+    await refreshMe();
+    showApp();
+    await loadFolders();
+    await loadMessages(true);
+  } catch (err) {
+    toast(err.message, 'error');
+    $('mailboxSwitch').value = state.email;
+  }
+};
 
 $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1177,8 +1301,19 @@ async function renderAdminOverview() {
 
 async function renderAdminUsers() {
   try {
-    const users = await api('/api/admin/users');
+    const [users, reg] = await Promise.all([api('/api/admin/users'), api('/api/admin/registration')]);
     $('adminContent').innerHTML = `
+      <div class="card">
+        <div class="card-head"><h3>自助注册设置</h3><span class="muted small">仅管理员已开放的域名允许注册</span></div>
+        <div class="form-row">
+          <label class="check-label"><input type="checkbox" id="regEnabled" ${reg.enabled ? 'checked' : ''}> 开放注册</label>
+          <label class="check-label"><input type="checkbox" id="regApproval" ${reg.approval_required ? 'checked' : ''}> 注册后需管理员审核</label>
+          <input id="regInvite" placeholder="邀请码（留空则不需要）" value="${esc(reg.invite_code || '')}">
+          <input id="regMaxUsers" type="number" min="0" placeholder="用户总数上限（0 不限）" value="${reg.max_users || 0}">
+          <button id="admSaveRegBtn" class="btn primary">保存注册设置</button>
+        </div>
+        <p class="muted small" style="margin:8px 0 0">限制：仅已添加且开启注册的域名；邮箱前缀 3-32 位，禁用 admin/postmaster 等保留名；密码至少 8 位且含字母和数字；同一 IP 每小时最多创建 3 个账号；可叠加邀请码、管理员审核与用户总数上限。</p>
+      </div>
       <div class="card">
         <div class="card-head"><h3>创建新邮箱用户</h3></div>
         <div class="form-row">
@@ -1191,19 +1326,55 @@ async function renderAdminUsers() {
       <div class="card">
         <div class="card-head"><h3>现有用户（${users.length}）</h3></div>
         <div class="table-wrap"><table class="data-table">
-          <thead><tr><th>邮箱</th><th>角色</th><th>用量 / 配额</th><th>邮件数</th><th style="text-align:right">操作</th></tr></thead>
+          <thead><tr><th>邮箱</th><th>角色 / 状态</th><th>用量 / 配额</th><th>邮件数</th><th style="text-align:right">操作</th></tr></thead>
           <tbody>${users.map((u) => `<tr>
             <td><strong>${esc(u.email)}</strong></td>
-            <td><span class="tag ${u.is_admin ? 'blue' : ''}">${u.is_admin ? '管理员' : '普通用户'}</span></td>
+            <td><span class="tag ${u.is_admin ? 'blue' : ''}">${u.is_admin ? '管理员' : '普通用户'}</span>
+              ${u.status === 'pending' ? '<span class="tag amber">待审核</span>' : u.status === 'disabled' ? '<span class="tag red">已禁用</span>' : '<span class="tag green">正常</span>'}</td>
             <td>${formatBytes(u.used_bytes)} / ${formatBytes(u.quota_bytes)}<span class="progress-mini"><div style="width:${Math.min(100, (u.used_bytes / u.quota_bytes) * 100)}%"></div></span></td>
             <td>${u.message_count || 0}</td>
             <td style="text-align:right;white-space:nowrap">
+              ${u.status === 'pending' ? `<button class="btn primary sm" data-approve-user="${esc(u.email)}">通过</button>` : ''}
+              ${u.email !== state.account && u.status !== 'pending' ? `<button class="btn ghost sm" data-toggle-user="${esc(u.email)}" data-status="${u.status || 'active'}">${u.status === 'disabled' ? '启用' : '禁用'}</button>` : ''}
               <button class="btn ghost sm" data-edit-user="${esc(u.email)}" data-admin="${u.is_admin ? 1 : 0}" data-quota="${Math.round((u.quota_bytes || 0) / 1048576)}">管理</button>
-              ${u.email !== state.email ? `<button class="btn danger sm" data-del-user="${esc(u.email)}">删除</button>` : ''}
+              ${u.email !== state.account ? `<button class="btn danger sm" data-del-user="${esc(u.email)}">删除</button>` : ''}
             </td>
           </tr>`).join('')}</tbody>
         </table></div>
       </div>`;
+    $('admSaveRegBtn').onclick = async () => {
+      try {
+        await api('/api/admin/registration', {
+          method: 'PUT',
+          body: {
+            enabled: $('regEnabled').checked,
+            approval_required: $('regApproval').checked,
+            invite_code: $('regInvite').value.trim(),
+            max_users: Number($('regMaxUsers').value) || 0,
+          },
+        });
+        toast('注册设置已保存');
+      } catch (e) { toast(e.message, 'error'); }
+    };
+    document.querySelectorAll('[data-approve-user]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api('/api/admin/users/' + encodeURIComponent(btn.dataset.approveUser), { method: 'PATCH', body: { status: 'active' } });
+          toast('已通过审核');
+          renderAdminUsers();
+        } catch (e) { toast(e.message, 'error'); }
+      };
+    });
+    document.querySelectorAll('[data-toggle-user]').forEach((btn) => {
+      btn.onclick = async () => {
+        const next = btn.dataset.status === 'disabled' ? 'active' : 'disabled';
+        try {
+          await api('/api/admin/users/' + encodeURIComponent(btn.dataset.toggleUser), { method: 'PATCH', body: { status: next } });
+          toast(next === 'disabled' ? '账号已禁用' : '账号已启用');
+          renderAdminUsers();
+        } catch (e) { toast(e.message, 'error'); }
+      };
+    });
     $('admCreateUserBtn').onclick = async () => {
       try {
         await api('/api/admin/users', { method: 'POST', body: { email: $('admNewEmail').value.trim(), 'password': $('admNewPass').value, is_admin: $('admNewAdmin').checked } });
@@ -1261,18 +1432,23 @@ async function renderAdminDomains() {
       <div class="card">
         <div class="card-head"><h3>已配置域名（${domains.length}）</h3></div>
         <div class="table-wrap"><table class="data-table">
-          <thead><tr><th>域名</th><th>邮箱账户数</th><th>添加时间</th><th style="text-align:right">操作</th></tr></thead>
+          <thead><tr><th>域名</th><th>账户数</th><th>DKIM</th><th>开放注册</th><th>添加时间</th><th style="text-align:right">操作</th></tr></thead>
           <tbody>${domains.map((d) => `<tr>
             <td><strong>${esc(d.name)}</strong></td>
             <td>${d.user_count}</td>
+            <td>${d.dkim_enabled ? `<span class="tag green">已生成</span><div class="muted small">${esc(d.dkim_selector || 'mailgo')}._domainkey</div>` : '<span class="tag amber">未生成</span>'}</td>
+            <td><label class="check-label"><input type="checkbox" data-reg-domain="${esc(d.name)}" ${d.registration_enabled ? 'checked' : ''}> 允许</label></td>
             <td>${formatDateShort(d.created_at)}</td>
-            <td style="text-align:right">
-              <button class="btn ghost sm" data-dns="${esc(d.name)}">DNS 解析指引</button>
+            <td style="text-align:right;white-space:nowrap">
+              <button class="btn ghost sm" data-dns="${esc(d.name)}">DNS 指引</button>
+              <button class="btn ghost sm" data-check-dns="${esc(d.name)}">检测解析</button>
+              <button class="btn ghost sm" data-dkim="${esc(d.name)}">${d.dkim_enabled ? '轮换 DKIM' : '生成 DKIM'}</button>
               <button class="btn danger sm" data-del-domain="${esc(d.name)}">删除</button>
             </td>
-          </tr>`).join('') || '<tr><td colspan="4" class="muted">暂无域名记录</td></tr>'}</tbody>
+          </tr>`).join('') || '<tr><td colspan="6" class="muted">暂无域名记录</td></tr>'}</tbody>
         </table></div>
       </div>
+      <div id="dnsCheckBox"></div>
       <div id="dnsGuideBox"></div>`;
     $('admAddDomainBtn').onclick = async () => {
       try { await api('/api/admin/domains', { method: 'POST', body: { domain: $('admNewDomain').value.trim() } }); toast('域名已添加'); renderAdminDomains(); }
@@ -1288,7 +1464,31 @@ async function renderAdminDomains() {
     document.querySelectorAll('[data-dns]').forEach((btn) => {
       btn.onclick = () => showDNSGuide(btn.dataset.dns);
     });
-    if (domains.length) showDNSGuide(domains[0].name);
+    document.querySelectorAll('[data-check-dns]').forEach((btn) => {
+      btn.onclick = () => showDNSCheck(btn.dataset.checkDns);
+    });
+    document.querySelectorAll('[data-dkim]').forEach((btn) => {
+      btn.onclick = async () => {
+        const domain = btn.dataset.dkim;
+        if (!(await confirmBox('生成 DKIM 密钥', `将为 ${domain} 生成新的 2048 位 RSA 密钥并替换旧密钥，旧 DNS 记录需同步更新。确定继续吗？`, '生成'))) return;
+        try {
+          await api('/api/admin/domains/' + encodeURIComponent(domain) + '/dkim', { method: 'POST', body: { selector: 'mailgo' } });
+          toast('DKIM 密钥已生成，请将新的 TXT 记录添加到 DNS');
+          await renderAdminDomains();
+          await showDNSGuide(domain);
+          $('dnsGuideBox').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } catch (e) { toast(e.message, 'error'); }
+      };
+    });
+    document.querySelectorAll('[data-reg-domain]').forEach((el) => {
+      el.onchange = async () => {
+        try {
+          await api('/api/admin/domains/' + encodeURIComponent(el.dataset.regDomain), { method: 'PATCH', body: { registration_enabled: el.checked } });
+          toast(el.checked ? '已允许该域名注册' : '已关闭该域名注册');
+        } catch (e) { toast(e.message, 'error'); el.checked = !el.checked; }
+      };
+    });
+    if (domains.length) await showDNSGuide(domains[0].name);
   } catch (e) { adminErr(e); }
 }
 
@@ -1310,6 +1510,30 @@ async function showDNSGuide(domain) {
   } catch (e) { toast(e.message, 'error'); }
 }
 
+async function showDNSCheck(domain) {
+  const box = $('dnsCheckBox');
+  box.innerHTML = `<div class="card"><div class="card-head"><h3>${esc(domain)} 的 DNS 解析检测</h3><span class="muted small">正在查询 DNS…</span></div></div>`;
+  try {
+    const data = await api('/api/admin/dns/check?domain=' + encodeURIComponent(domain));
+    const s = data.summary || {};
+    const statusTag = { ok: '<span class="tag green">通过</span>', warn: '<span class="tag amber">警告</span>', fail: '<span class="tag red">未通过</span>' };
+    box.innerHTML = `<div class="card">
+      <div class="card-head">
+        <h3>${esc(domain)} 的 DNS 解析检测</h3>
+        <span class="muted small">通过 ${s.ok || 0} · 警告 ${s.warn || 0} · 未通过 ${s.fail || 0} · ${esc(data.checked_at || '')}</span>
+      </div>
+      <div class="dns-check-list">${(data.items || []).map((it) => `<div class="dns-check-item">
+        <div class="head">${statusTag[it.status] || ''}<strong>${esc(it.label)}</strong><span class="muted small">${esc(it.detail || '')}</span></div>
+        ${it.expected ? `<div class="found">期望：${esc(it.expected)}</div>` : ''}
+        ${(it.found && it.found.length) ? `<div class="found">实际：${it.found.map((v) => esc(v)).join('<br>')}</div>` : ''}
+      </div>`).join('')}</div>
+    </div>`;
+  } catch (e) {
+    box.innerHTML = '';
+    toast(e.message, 'error');
+  }
+}
+
 async function renderAdminQueue() {
   try {
     const data = await api('/api/admin/queue?limit=100');
@@ -1323,18 +1547,25 @@ async function renderAdminQueue() {
       </div>
       <div class="card">
         <div class="card-head"><h3>外发队列详情</h3><span class="muted small">后台每 15 秒自动轮询，新提交邮件会立即唤醒投递</span></div>
+        <p class="muted small" style="margin:0 0 10px">若反复出现 <code>i/o timeout</code> 或连接失败，通常是服务器/云厂商封禁了 25 端口出站，请在部署环境配置 <code>RELAY_HOST</code>（587 中继）后重试。</p>
         <div class="table-wrap"><table class="data-table">
           <thead><tr><th>ID</th><th>发件人 → 收件人</th><th>状态</th><th>重试次数 / 最后错误</th><th style="text-align:right">操作</th></tr></thead>
-          <tbody>${items.map((q) => `<tr>
+          <tbody>${items.map((q) => {
+            const statusTag = q.done
+              ? (q.last_error ? '<span class="tag red">失败终止</span>' : '<span class="tag green">已投递</span>')
+              : (q.last_error ? '<span class="tag amber">等待重试</span>' : '<span class="tag amber">排队中</span>');
+            const nextHint = !q.done && q.last_error && q.next_attempt_at ? `<div class="muted small">下次重试：${esc(formatDateFull(q.next_attempt_at))}</div>` : '';
+            return `<tr>
             <td>#${q.id}</td>
             <td><div>${esc(q.sender)}</div><div class="muted small">→ ${esc((q.recipients || []).join(', '))}</div></td>
-            <td>${!q.done ? '<span class="tag amber">排队中</span>' : q.last_error ? '<span class="tag red">失败终止</span>' : '<span class="tag green">已投递</span>'}</td>
+            <td>${statusTag}${nextHint}</td>
             <td><div>${q.attempts} 次</div><div class="muted small" style="max-width:300px;word-break:break-all">${esc(q.last_error || '—')}</div></td>
             <td style="text-align:right;white-space:nowrap">
               <button class="btn ghost sm" data-retry-q="${q.id}">重投</button>
               <button class="btn danger sm" data-del-q="${q.id}">删除</button>
             </td>
-          </tr>`).join('') || '<tr><td colspan="5" class="muted">外发队列为空</td></tr>'}</tbody>
+          </tr>`;
+          }).join('') || '<tr><td colspan="5" class="muted">外发队列为空</td></tr>'}</tbody>
         </table></div>
       </div>`;
     document.querySelectorAll('[data-retry-q]').forEach((btn) => {
@@ -1460,4 +1691,5 @@ api('/api/me').then(async (me) => {
   await refreshMe();
   showApp();
   loadMessages();
-}).catch(() => {});
+}).catch(() => { showLogin(); });
+loadRegisterOptions();

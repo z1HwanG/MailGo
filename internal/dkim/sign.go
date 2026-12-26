@@ -22,6 +22,7 @@ type Signer struct {
 	key      *rsa.PrivateKey
 	Domain   string
 	Selector string
+	pubTXT   string
 }
 
 // LoadSigner reads a PKCS#1 or PKCS#8 RSA private key file. Missing path returns nil (disabled).
@@ -33,12 +34,24 @@ func LoadSigner(path, domain, selector string) (*Signer, error) {
 	if err != nil {
 		return nil, err
 	}
+	key, err := parsePrivateKeyPEM(raw)
+	if err != nil {
+		return nil, err
+	}
+	pub, err := PublicKeyFromPEM(string(raw))
+	if err != nil {
+		return nil, err
+	}
+	return &Signer{key: key, Domain: domain, Selector: selector, pubTXT: pub}, nil
+}
+
+func parsePrivateKeyPEM(raw []byte) (*rsa.PrivateKey, error) {
 	block, _ := pem.Decode(raw)
 	if block == nil {
 		return nil, fmt.Errorf("invalid PEM private key")
 	}
 	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
-		return &Signer{key: k, Domain: domain, Selector: selector}, nil
+		return k, nil
 	}
 	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
@@ -48,7 +61,7 @@ func LoadSigner(path, domain, selector string) (*Signer, error) {
 	if !ok {
 		return nil, fmt.Errorf("private key is not RSA")
 	}
-	return &Signer{key: k, Domain: domain, Selector: selector}, nil
+	return k, nil
 }
 
 // PublicKeyTXT extracts the DKIM TXT public key value (v=DKIM1; k=rsa; p=...) for a PEM private key file.
@@ -60,7 +73,12 @@ func PublicKeyTXT(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	block, _ := pem.Decode(raw)
+	return PublicKeyFromPEM(string(raw))
+}
+
+// PublicKeyFromPEM returns the DKIM TXT public key value for a PEM-encoded RSA private key.
+func PublicKeyFromPEM(pemText string) (string, error) {
+	block, _ := pem.Decode([]byte(pemText))
 	if block == nil {
 		return "", fmt.Errorf("invalid PEM private key")
 	}
@@ -80,6 +98,24 @@ func PublicKeyTXT(path string) (string, error) {
 	}
 	der := x509.MarshalPKCS1PublicKey(&key.PublicKey)
 	return "v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(der), nil
+}
+
+// GenerateKey creates a new RSA private key in PKCS#8 PEM form plus its DKIM TXT record value.
+func GenerateKey(bits int) (pemText string, txt string, err error) {
+	if bits < 2048 {
+		bits = 2048
+	}
+	key, err := rsa.GenerateKey(rand.Reader, bits)
+	if err != nil {
+		return "", "", err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return "", "", err
+	}
+	pemText = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	txt, err = PublicKeyFromPEM(pemText)
+	return pemText, txt, err
 }
 
 // Sign returns raw RFC 5322 bytes with a DKIM-Signature header prepended.

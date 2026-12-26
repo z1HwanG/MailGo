@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,17 +35,20 @@ var staticFS embed.FS
 
 // Server holds dependencies for the web UI and user-facing API.
 type Server struct {
-	cfg     config.Config
-	db      *store.DB
-	mail    *maildir.Store
-	backups *backup.Service
-	inject  *smtpsrv.Injector
-	sess    *SessionStore
+	cfg        config.Config
+	db         *store.DB
+	mail       *maildir.Store
+	backups    *backup.Service
+	inject     *smtpsrv.Injector
+	sess       *SessionStore
+	dkim       *dkim.Manager
+	dns        dnsResolver
+	regLimiter regLimiter
 }
 
 // New builds the web server.
-func New(cfg config.Config, db *store.DB, mail *maildir.Store, backups *backup.Service, inject *smtpsrv.Injector) *Server {
-	return &Server{cfg: cfg, db: db, mail: mail, backups: backups, inject: inject, sess: newSessions()}
+func New(cfg config.Config, db *store.DB, mail *maildir.Store, backups *backup.Service, inject *smtpsrv.Injector, dkimMgr *dkim.Manager) *Server {
+	return &Server{cfg: cfg, db: db, mail: mail, backups: backups, inject: inject, sess: newSessions(), dkim: dkimMgr, dns: net.DefaultResolver}
 }
 
 // Handler wires all HTTP routes.
@@ -52,8 +56,12 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
 	mux.HandleFunc("POST /api/login", s.login)
+	mux.HandleFunc("POST /api/register", s.register)
+	mux.HandleFunc("GET /api/registration/options", s.registrationOptions)
 	mux.HandleFunc("POST /api/logout", s.logout)
 	mux.HandleFunc("GET /api/me", s.me)
+	mux.HandleFunc("POST /api/switch-mailbox", s.switchMailbox)
+	mux.HandleFunc("GET /api/mailboxes", s.listMailboxes)
 	mux.HandleFunc("POST /api/password", s.changePassword)
 	mux.HandleFunc("GET /api/folders", s.listFolders)
 	mux.HandleFunc("POST /api/folders", s.createFolder)
@@ -77,8 +85,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/admin/users/{email}", s.admin(s.adminDeleteUser))
 	mux.HandleFunc("GET /api/admin/domains", s.admin(s.adminListDomains))
 	mux.HandleFunc("POST /api/admin/domains", s.admin(s.adminCreateDomain))
+	mux.HandleFunc("PATCH /api/admin/domains/{domain}", s.admin(s.adminUpdateDomain))
 	mux.HandleFunc("DELETE /api/admin/domains/{domain}", s.admin(s.adminDeleteDomain))
+	mux.HandleFunc("POST /api/admin/domains/{domain}/dkim", s.admin(s.adminGenerateDKIM))
 	mux.HandleFunc("GET /api/admin/dns", s.admin(s.adminDNSGuide))
+	mux.HandleFunc("GET /api/admin/dns/check", s.admin(s.adminDNSCheck))
+	mux.HandleFunc("GET /api/admin/registration", s.admin(s.adminGetRegistration))
+	mux.HandleFunc("PUT /api/admin/registration", s.admin(s.adminPutRegistration))
 	mux.HandleFunc("GET /api/admin/queue", s.admin(s.adminListQueue))
 	mux.HandleFunc("POST /api/admin/queue/{id}/retry", s.admin(s.adminRetryQueue))
 	mux.HandleFunc("DELETE /api/admin/queue/{id}", s.admin(s.adminDeleteQueue))
@@ -157,7 +170,8 @@ func (s *Server) cookieSession(r *http.Request) (sessionEntry, string, bool) {
 func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (sessionEntry, bool) {
 	if s.hasAdminToken(r) {
 		email := r.Header.Get("X-User-Email")
-		return sessionEntry{email: strings.ToLower(email), isAdmin: true}, true
+		email = strings.ToLower(email)
+		return sessionEntry{account: email, email: email, isAdmin: true}, true
 	}
 	e, _, ok := s.cookieSession(r)
 	if !ok {
@@ -194,24 +208,41 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "邮箱和密码不能为空"})
 		return
 	}
+	ip := clientIP(r)
+	now := time.Now()
+	if !s.regLimiter.allowLogin(ip, now) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "登录尝试过于频繁，请 10 分钟后再试"})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	email := strings.ToLower(strings.TrimSpace(body.Email))
-	isAdmin, err := s.db.CheckUserCredentials(ctx, email, body.Password)
+	isAdmin, status, err := s.db.CheckUserCredentials(ctx, email, body.Password)
 	if err != nil {
+		s.regLimiter.addLoginFail(ip, now)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "邮箱或密码错误"})
 		return
 	}
-	token := s.sess.create(email, isAdmin)
+	if status == "pending" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "账号正在等待管理员审核"})
+		return
+	}
+	if status == "disabled" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "账号已被管理员禁用"})
+		return
+	}
+	if status != "active" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "账号状态异常，请联系管理员"})
+		return
+	}
+	s.regLimiter.clearLoginFail(ip)
+	token := s.sess.create(email, email, isAdmin)
 	secure := s.cfg.TLSCertPath != "" && r.TLS != nil
 	http.SetCookie(w, &http.Cookie{
 		Name: "session", Value: token, Path: "/", HttpOnly: true,
 		Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600,
 	})
-	_, _ = s.db.EnsureMailbox(ctx, email, "INBOX")
-	_, _ = s.db.EnsureMailbox(ctx, email, "Sent")
-	_, _ = s.db.EnsureMailbox(ctx, email, "Drafts")
-	_, _ = s.db.EnsureMailbox(ctx, email, "Trash")
+	s.provisionMailbox(ctx, email)
 	writeJSON(w, http.StatusOK, map[string]any{"email": email, "is_admin": isAdmin})
 }
 
@@ -231,7 +262,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	used, count, _ := s.db.UserUsage(r.Context(), e.email)
 	quota, _ := s.db.UserQuota(r.Context(), e.email)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"email": e.email, "is_admin": e.isAdmin,
+		"email": e.email, "account": e.account, "is_admin": e.isAdmin, "can_switch": e.isAdmin,
 		"used_bytes": used, "message_count": count, "quota_bytes": quota,
 	})
 }
@@ -1083,10 +1114,25 @@ func splitRecipients(raw string) []string {
 	out := make([]string, 0, len(parts))
 	seen := map[string]bool{}
 	for _, part := range parts {
-		value := strings.ToLower(strings.TrimSpace(part))
-		if value != "" && strings.Contains(value, "@") && !seen[value] {
-			seen[value] = true
-			out = append(out, value)
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		var addrs []*mail.Address
+		if parsed, err := mail.ParseAddressList(part); err == nil {
+			addrs = parsed
+		} else if one, err := mail.ParseAddress(part); err == nil {
+			addrs = []*mail.Address{one}
+		}
+		if len(addrs) == 0 {
+			continue
+		}
+		for _, a := range addrs {
+			value := strings.ToLower(strings.TrimSpace(a.Address))
+			if value != "" && strings.Contains(value, "@") && !seen[value] {
+				seen[value] = true
+				out = append(out, value)
+			}
 		}
 	}
 	return out
@@ -1099,7 +1145,16 @@ func (s *Server) adminStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stats["hostname"] = s.cfg.Hostname
-	stats["dkim_enabled"] = s.cfg.DKIMKeyPath != ""
+	dkimEnabled := s.cfg.DKIMKeyPath != ""
+	if domains, derr := s.db.ListDomains(r.Context()); derr == nil {
+		for _, d := range domains {
+			if d.DKIMEnabled {
+				dkimEnabled = true
+				break
+			}
+		}
+	}
+	stats["dkim_enabled"] = dkimEnabled
 	stats["tls_enabled"] = s.cfg.TLSCertPath != "" && s.cfg.TLSKeyPath != ""
 	stats["relay_host"] = s.cfg.RelayHost
 	stats["backup_keep"] = s.cfg.BackupKeep
@@ -1145,11 +1200,7 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	_, _ = s.db.EnsureMailbox(ctx, email, "INBOX")
-	_ = s.mail.EnsureFolder(email, "INBOX")
-	_ = s.mail.EnsureFolder(email, "Sent")
-	_ = s.mail.EnsureFolder(email, "Drafts")
-	_ = s.mail.EnsureFolder(email, "Trash")
+	s.provisionMailbox(ctx, email)
 	domain := email[strings.LastIndex(email, "@")+1:]
 	_ = s.db.AddDomain(ctx, domain)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1162,9 +1213,10 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	email := strings.ToLower(r.PathValue("email"))
 	var body struct {
-		IsAdmin  *bool  `json:"is_admin"`
-		Password string `json:"password"`
-		QuotaMB  *int64 `json:"quota_mb"`
+		IsAdmin  *bool   `json:"is_admin"`
+		Password string  `json:"password"`
+		QuotaMB  *int64  `json:"quota_mb"`
+		Status   *string `json:"status"`
 	}
 	if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body) != nil {
 		writeErr(w, http.StatusBadRequest, errors.New("请求格式错误"))
@@ -1173,15 +1225,17 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if body.IsAdmin != nil {
-		if email == e.email && !*body.IsAdmin {
+		if email == e.account && !*body.IsAdmin {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能取消自己的管理员权限"})
 			return
 		}
 		if !*body.IsAdmin {
-			admins, _ := s.db.CountAdmins(ctx)
-			if admins <= 1 {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "至少需要保留一个管理员账号"})
-				return
+			if wasAdmin, _ := s.db.UserIsAdmin(ctx, email); wasAdmin {
+				admins, _ := s.db.CountAdmins(ctx)
+				if admins <= 1 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "至少需要保留一个管理员账号"})
+					return
+				}
 			}
 		}
 		if err := s.db.SetUserAdmin(ctx, email, *body.IsAdmin); err != nil {
@@ -1193,6 +1247,24 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if err := s.db.AdminResetPassword(ctx, email, body.Password); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
+		}
+	}
+	if body.Status != nil {
+		status := strings.ToLower(strings.TrimSpace(*body.Status))
+		if status != "active" && status != "pending" && status != "disabled" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "账号状态无效"})
+			return
+		}
+		if email == e.account && status != "active" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能禁用当前登录的账号"})
+			return
+		}
+		if err := s.db.SetUserStatus(ctx, email, status); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if status != "active" {
+			s.sess.dropByAccount(email)
 		}
 	}
 	if body.QuotaMB != nil && *body.QuotaMB > 0 {
@@ -1210,7 +1282,7 @@ func (s *Server) adminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := strings.ToLower(r.PathValue("email"))
-	if email == e.email {
+	if email == e.account {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能删除当前登录的账号"})
 		return
 	}
@@ -1220,6 +1292,7 @@ func (s *Server) adminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.sess.dropByAccount(email)
 	_ = os.RemoveAll(s.mail.UserDir(email))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1267,20 +1340,22 @@ func (s *Server) adminDNSGuide(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少 domain 参数"})
 		return
 	}
-	dkimTXT, dkimErr := dkim.PublicKeyTXT(s.cfg.DKIMKeyPath)
+	dkimTXT, dkimErr := "", errors.New("该域名尚未生成 DKIM 密钥")
 	selector := s.cfg.DKIMSelector
+	if s.dkim != nil {
+		if sel, txt, err := s.dkim.PublicKeyFor(domain); err == nil {
+			selector, dkimTXT, dkimErr = sel, txt, nil
+		}
+	}
 	if selector == "" {
-		selector = "default"
+		selector = "mailgo"
 	}
 	dkimHost := selector + "._domainkey"
 	if dkimErr != nil {
-		dkimTXT = "（服务器未配置 DKIM_PRIVATE_KEY_PATH，设置后此处会显示公钥）"
+		dkimTXT = "（" + dkimErr.Error() + "，请在域名列表中生成 DKIM 密钥）"
 	}
-	hostname := strings.TrimSuffix(s.cfg.Hostname, ".")
-	mxTarget := "mail." + domain + "."
-	if strings.HasSuffix(strings.ToLower(hostname), "."+strings.ToLower(domain)) || strings.EqualFold(hostname, strings.ToLower(domain)) {
-		mxTarget = hostname + "."
-	}
+	hostname := s.mailHostFor(domain)
+	mxTarget := hostname + "."
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domain": domain,
 		"records": []map[string]string{
@@ -1288,7 +1363,7 @@ func (s *Server) adminDNSGuide(w http.ResponseWriter, r *http.Request) {
 			{"type": "MX", "host": "@", "value": mxTarget, "note": "优先级建议 10；指向接收邮件的服务器主机名"},
 			{"type": "TXT", "host": "@", "value": "v=spf1 mx ~all", "note": "允许本机 MX 发送邮件（SPF）"},
 			{"type": "TXT", "host": "_dmarc", "value": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + domain, "note": "建议先 p=none 观察邮件通过率，稳定后再改为 quarantine"},
-			{"type": "TXT", "host": dkimHost, "value": dkimTXT, "note": "DKIM 公钥记录（DKIM_DOMAIN=" + domain + "）"},
+			{"type": "TXT", "host": dkimHost, "value": dkimTXT, "note": "DKIM 公钥记录（按发件域名自动签名，selector=" + selector + "）"},
 		},
 	})
 }

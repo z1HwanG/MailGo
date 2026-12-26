@@ -29,11 +29,11 @@ type Server struct {
 	mail     *maildir.Store
 	spoolDir string
 	tlsCfg   *tls.Config
-	dkim     *dkim.Signer
+	dkim     *dkim.Manager
 }
 
 // New creates the SMTP backend wrapper.
-func New(cfg config.Config, db *store.DB, mail *maildir.Store, tlsCfg *tls.Config, signer *dkim.Signer) *Server {
+func New(cfg config.Config, db *store.DB, mail *maildir.Store, tlsCfg *tls.Config, signer *dkim.Manager) *Server {
 	spool := filepath.Join(cfg.DataDir, "spool")
 	_ = os.MkdirAll(spool, 0o700)
 	return &Server{cfg: cfg, db: db, mail: mail, spoolDir: spool, tlsCfg: tlsCfg, dkim: signer}
