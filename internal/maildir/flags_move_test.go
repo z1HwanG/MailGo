@@ -1,6 +1,7 @@
 package maildir
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -36,5 +37,26 @@ func TestSyncFlagsAndMoveFile(t *testing.T) {
 	}
 	if err := s.RemoveFolder("alice@example.com", "INBOX"); err == nil {
 		t.Fatal("INBOX must not be removable")
+	}
+}
+
+func TestSyncFlagsFailureKeepsCallerPath(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	rel, _, err := s.Deliver("alice@example.com", "INBOX", strings.NewReader("Subject: hi\r\n\r\nhello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Remove("alice@example.com", rel); err != nil {
+		t.Fatal(err)
+	}
+	newRel, err := s.SyncFlags("alice@example.com", rel, []string{`\Seen`}, true)
+	if err == nil {
+		t.Fatal("expected sync flags to fail for missing file")
+	}
+	if newRel != "" {
+		t.Fatalf("failed sync must not return a path, got %q", newRel)
+	}
+	if _, err := s.Open("alice@example.com", rel); !os.IsNotExist(err) {
+		t.Fatalf("expected missing message path, got %v", err)
 	}
 }
