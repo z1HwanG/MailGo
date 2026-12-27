@@ -464,49 +464,94 @@ func (w *Worker) deliverBatch(ctx context.Context, it store.QueueItem, recipient
 	if err := c.Mail(it.Sender, nil); err != nil {
 		return err
 	}
+	return deliverBatchRecipients(smtpDeliverySession{client: c}, it.SpoolPath, recipients, delivered, permFailed)
+}
+
+type deliverySession interface {
+	Rcpt(to string, opts *smtpclient.RcptOptions) error
+	Data() (io.WriteCloser, error)
+	Quit() error
+}
+
+type smtpDeliverySession struct {
+	client *smtpclient.Client
+}
+
+func (s smtpDeliverySession) Rcpt(to string, opts *smtpclient.RcptOptions) error {
+	return s.client.Rcpt(to, opts)
+}
+
+func (s smtpDeliverySession) Data() (io.WriteCloser, error) {
+	wc, err := s.client.Data()
+	if err != nil {
+		return nil, err
+	}
+	return wc, nil
+}
+
+func (s smtpDeliverySession) Quit() error {
+	return s.client.Quit()
+}
+
+func deliverBatchRecipients(session deliverySession, spoolPath string, recipients []string, delivered map[string]bool, permFailed map[string]string) error {
 	var accepted []string
-	var rejected map[string]string
-	rejected = map[string]string{}
+	var tempErrs []error
+	rejectedHere := false
 	for _, rcpt := range recipients {
-		if rcptErr := c.Rcpt(rcpt, nil); rcptErr != nil {
-			var se *smtpclient.SMTPError
-			if errors.As(rcptErr, &se) && se.Code >= 500 && se.Code < 600 {
-				rejected[rcpt] = rcptErr.Error()
-				permFailed[rcpt] = rcptErr.Error()
-				continue
-			}
-			// Temporary 4xx or network failure for this RCPT: keep it pending and try next MX.
-			_ = c.Close()
-			return rcptErr
+		rcptErr := session.Rcpt(rcpt, nil)
+		if rcptErr == nil {
+			accepted = append(accepted, rcpt)
+			continue
 		}
-		accepted = append(accepted, rcpt)
+		var smtpErr *smtpclient.SMTPError
+		isSMTPError := errors.As(rcptErr, &smtpErr)
+		if isSMTPError && smtpErr.Code >= 500 && smtpErr.Code < 600 {
+			permFailed[rcpt] = rcptErr.Error()
+			rejectedHere = true
+			continue
+		}
+		wrapped := fmt.Errorf("%s: %w", rcpt, rcptErr)
+		if isSMTPError && smtpErr.Code >= 400 && smtpErr.Code < 500 && smtpErr.Code != 421 {
+			tempErrs = append(tempErrs, wrapped)
+			continue
+		}
+		tempErrs = append(tempErrs, wrapped)
+		return errors.Join(tempErrs...)
 	}
 	if len(accepted) == 0 {
-		if len(rejected) > 0 {
+		if len(tempErrs) > 0 {
+			return errors.Join(tempErrs...)
+		}
+		if rejectedHere {
 			return nil
 		}
 		return errors.New("no recipients")
 	}
-	f, err := os.Open(it.SpoolPath)
+	f, err := os.Open(spoolPath)
 	if err != nil {
-		return err
+		tempErrs = append(tempErrs, err)
+		return errors.Join(tempErrs...)
 	}
 	defer f.Close()
-	wc, err := c.Data()
+	wc, err := session.Data()
 	if err != nil {
-		return err
+		tempErrs = append(tempErrs, err)
+		return errors.Join(tempErrs...)
 	}
 	_, err = io.Copy(wc, f)
 	if closeErr := wc.Close(); err == nil {
 		err = closeErr
 	}
 	if err == nil {
-		for _, a := range accepted {
-			delivered[a] = true
+		for _, rcpt := range accepted {
+			delivered[rcpt] = true
 		}
 	}
-	_ = c.Quit()
-	return err
+	_ = session.Quit()
+	if err != nil {
+		tempErrs = append(tempErrs, err)
+	}
+	return errors.Join(tempErrs...)
 }
 
 func domainOf(addr string) string {
