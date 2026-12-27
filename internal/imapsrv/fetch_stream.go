@@ -17,33 +17,11 @@ import (
 
 const (
 	fetchCopyBufferSize = 32 * 1024
-	fetchMaxHeaderBytes = 1 << 20
 )
 
-var errFetchHeaderTooLarge = errors.New("imap fetch: header exceeds maximum size")
-
-type headerLimitReader struct {
-	r io.Reader
-	n int64
-}
-
-func (lr *headerLimitReader) Read(p []byte) (int, error) {
-	if lr.n <= 0 {
-		return 0, errFetchHeaderTooLarge
-	}
-	if int64(len(p)) > lr.n {
-		p = p[:lr.n]
-	}
-	n, err := lr.r.Read(p)
-	lr.n -= int64(n)
-	return n, err
-}
-
 func readFetchHeader(r io.Reader) (textproto.Header, io.Reader, error) {
-	lr := &headerLimitReader{r: r, n: fetchMaxHeaderBytes}
-	br := bufio.NewReader(lr)
+	br := bufio.NewReader(r)
 	header, err := textproto.ReadHeader(br)
-	lr.n = math.MaxInt64
 	return header, br, err
 }
 
@@ -337,10 +315,7 @@ func extractStreamBodyStructurePart(rawHeader textproto.Header, r io.Reader) ima
 	stats := &bodyStatsReader{r: r}
 	var messageRFC822 *imap.BodyStructureMessageRFC822
 	if mediaType == "message/rfc822" || mediaType == "message/global" {
-		lr := &headerLimitReader{r: stats, n: fetchMaxHeaderBytes}
-		childBR := bufio.NewReader(lr)
-		childHeader, _ := textproto.ReadHeader(childBR)
-		lr.n = math.MaxInt64
+		childHeader, childBR, _ := readFetchHeader(stats)
 		childBS := extractStreamBodyStructurePart(childHeader, childBR)
 		_, _ = io.Copy(io.Discard, childBR)
 		_, _ = io.Copy(io.Discard, stats)

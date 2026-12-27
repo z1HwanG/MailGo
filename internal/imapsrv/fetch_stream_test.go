@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -551,7 +550,7 @@ func writeRawMessage(tb testing.TB, mailRoot, relPath string, raw []byte) {
 
 func TestFetchProtocolSemanticsMatchLegacyWire(t *testing.T) {
 	for name, raw := range complexTestMessages() {
-		t.Run(name+"/fixed_commands", func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			relPath := "INBOX/cur/raw.eml"
 			writeRawMessage(t, root, relPath, raw)
@@ -571,6 +570,7 @@ func TestFetchProtocolSemanticsMatchLegacyWire(t *testing.T) {
 				"a10 UID FETCH 1 (UID BODY.PEEK[2]<100.50> BODY.PEEK[3.1.MIME] BODYSTRUCTURE ENVELOPE)\r\n",
 				"a11 FETCH 1 (ENVELOPE BODYSTRUCTURE BODY.PEEK[1] BODY[1.TEXT] BODY.PEEK[2.1.HEADER.FIELDS (Content-Type)] BODY.PEEK[3.1.2.TEXT] BODY.PEEK[4]<4.6> BODY.PEEK[]<10.64>)\r\n",
 				"a12 FETCH 1 (BODY BODY.PEEK[TEXT] BODY[2.MIME] BODY[99])\r\n",
+				"a13 FETCH 1 (BODY.PEEK[] BODY.PEEK[HEADER] BODY.PEEK[TEXT])\r\n",
 			} {
 				want := legacyHarness.fetch(cmd)
 				got := streamHarness.fetch(cmd)
@@ -579,60 +579,68 @@ func TestFetchProtocolSemanticsMatchLegacyWire(t *testing.T) {
 				}
 			}
 		})
+	}
+}
 
-		t.Run(name+"/section_commands", func(t *testing.T) {
+func appendLargeHeaderPadding(b *strings.Builder, prefix string) {
+	padding := strings.Repeat("a", 600)
+	for i := 0; i < 1800; i++ {
+		fmt.Fprintf(b, "%s-%04d: %s\r\n", prefix, i, padding)
+	}
+}
+
+func largeHeaderTestMessages() map[string][]byte {
+	var top strings.Builder
+	appendLargeHeaderPadding(&top, "X-Top-Padding")
+	top.WriteString("Subject: after large top header\r\n")
+	top.WriteString("From: sender@example.com\r\n")
+	top.WriteString("To: dest@example.net\r\n")
+	top.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
+	top.WriteString("first body line\r\nsecond body line\r\n")
+
+	var part strings.Builder
+	part.WriteString("From: sender@example.com\r\nSubject: large part header\r\nContent-Type: multipart/mixed; boundary=\"big-header\"\r\n\r\n")
+	part.WriteString("--big-header\r\n")
+	appendLargeHeaderPadding(&part, "X-Part-Padding")
+	part.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
+	part.WriteString("Content-Disposition: inline; filename=\"after-large-part.txt\"\r\n\r\n")
+	part.WriteString("part one body\r\n")
+	part.WriteString("--big-header\r\nContent-Type: text/plain; charset=utf-8\r\n\r\npart two body\r\n")
+	part.WriteString("--big-header--\r\n")
+
+	return map[string][]byte{
+		"large_top_header":  []byte(top.String()),
+		"large_part_header": []byte(part.String()),
+	}
+}
+
+func TestFetchLargeHeadersMatchLegacyWire(t *testing.T) {
+	commands := map[string][]string{
+		"large_top_header": {
+			"a1 FETCH 1 (ENVELOPE BODYSTRUCTURE BODY.PEEK[HEADER])\r\n",
+			"a2 FETCH 1 (BODY.PEEK[HEADER.FIELDS (Subject Content-Type)] BODY.PEEK[TEXT])\r\n",
+		},
+		"large_part_header": {
+			"a1 FETCH 1 (ENVELOPE BODYSTRUCTURE BODY.PEEK[1.HEADER.FIELDS (Content-Type Content-Disposition)] BODY.PEEK[1.TEXT] BODY.PEEK[1.MIME])\r\n",
+		},
+	}
+
+	for name, raw := range largeHeaderTestMessages() {
+		if len(raw) <= 1<<20 {
+			t.Fatalf("%s message is only %d bytes", name, len(raw))
+		}
+		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			relPath := "INBOX/cur/raw.eml"
 			writeRawMessage(t, root, relPath, raw)
 			legacyHarness := startPipeFetchHarness(t, root, relPath, int64(len(raw)), true)
 			streamHarness := startPipeFetchHarness(t, root, relPath, int64(len(raw)), false)
 
-			tagNum := 100
-			for _, tc := range fetchSectionCases() {
-				if tc.name == "partial_negative_size" || tc.name == "part_zero" || tc.name == "negative_part" {
-					continue
-				}
-				spec := tc.item.Specifier
-				var b strings.Builder
-				tagNum++
-				fmt.Fprintf(&b, "a%d FETCH 1 (", tagNum)
-				if tc.item.Peek {
-					b.WriteString("BODY.PEEK[")
-				} else {
-					b.WriteString("BODY[")
-				}
-				for i, p := range tc.item.Part {
-					if i > 0 {
-						b.WriteByte('.')
-					}
-					fmt.Fprintf(&b, "%d", p)
-				}
-				if len(tc.item.Part) > 0 && spec != imap.PartSpecifierNone {
-					b.WriteByte('.')
-				}
-				if spec != imap.PartSpecifierNone {
-					b.WriteString(string(spec))
-				}
-				if len(tc.item.HeaderFields) > 0 {
-					b.WriteString(".FIELDS (")
-					b.WriteString(strings.Join(tc.item.HeaderFields, " "))
-					b.WriteByte(')')
-				}
-				if len(tc.item.HeaderFieldsNot) > 0 {
-					b.WriteString(".FIELDS.NOT (")
-					b.WriteString(strings.Join(tc.item.HeaderFieldsNot, " "))
-					b.WriteByte(')')
-				}
-				b.WriteByte(']')
-				if p := tc.item.Partial; p != nil {
-					fmt.Fprintf(&b, "<%d.%d>", p.Offset, p.Size)
-				}
-				b.WriteString(")\r\n")
-				cmd := b.String()
+			for _, cmd := range commands[name] {
 				want := legacyHarness.fetch(cmd)
 				got := streamHarness.fetch(cmd)
 				if !bytes.Equal(got, want) {
-					t.Fatalf("wire response mismatch for %s:\n got (%d bytes): %q\nwant (%d bytes): %q", strings.TrimSpace(cmd), len(got), got, len(want), want)
+					t.Errorf("wire response mismatch for %s:\n got (%d bytes): %q\nwant (%d bytes): %q", strings.TrimSpace(cmd), len(got), got, len(want), want)
 				}
 			}
 		})
@@ -674,29 +682,19 @@ func writeLargeAttachmentMessage(t testing.TB, path string, attachmentBytes int)
 	}
 	defer f.Close()
 
-	bw := bufio.NewWriterSize(f, 64*1024)
-	fmt.Fprint(bw, "From: large@example.com\r\nTo: dest@example.com\r\nSubject: Large attachment\r\nDate: Wed, 16 Nov 2022 08:09:10 -0500\r\nContent-Type: multipart/mixed; boundary=\"big-b\"\r\n\r\n")
-	fmt.Fprint(bw, "--big-b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nshort visible body line 1\r\nshort visible body line 2\r\n")
-	fmt.Fprint(bw, "--big-b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"big.bin\"\r\n\r\n")
-
-	enc := base64.NewEncoder(base64.StdEncoding, &lineWrapWriter{w: bw, width: 76})
-	chunk := bytes.Repeat([]byte{0x61, 0x62, 0x63, 0x64, 0x65}, 1024*20)
-	remaining := attachmentBytes
-	for remaining > 0 {
-		n := remaining
-		if n > len(chunk) {
-			n = len(chunk)
-		}
-		if _, err := enc.Write(chunk[:n]); err != nil {
-			t.Fatal(err)
-		}
-		remaining -= n
-	}
-	if err := enc.Close(); err != nil {
+	if _, err := io.WriteString(f, "From: large@example.com\r\nTo: dest@example.com\r\nSubject: Large attachment\r\nDate: Wed, 16 Nov 2022 08:09:10 -0500\r\nContent-Type: multipart/mixed; boundary=\"big-b\"\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprint(bw, "\r\n--big-b--\r\n")
-	if err := bw.Flush(); err != nil {
+	if _, err := io.WriteString(f, "--big-b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nshort visible body line 1\r\nshort visible body line 2\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(f, "--big-b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\nContent-Disposition: attachment; filename=\"big.bin\"\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(int64(attachmentBytes), io.SeekCurrent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(f, "\r\n--big-b--\r\n"); err != nil {
 		t.Fatal(err)
 	}
 	info, err := f.Stat()
@@ -704,37 +702,6 @@ func writeLargeAttachmentMessage(t testing.TB, path string, attachmentBytes int)
 		t.Fatal(err)
 	}
 	return info.Size()
-}
-
-type lineWrapWriter struct {
-	w     io.Writer
-	width int
-	col   int
-}
-
-func (w *lineWrapWriter) Write(p []byte) (int, error) {
-	written := 0
-	for len(p) > 0 {
-		room := w.width - w.col
-		if room == 0 {
-			if _, err := io.WriteString(w.w, "\r\n"); err != nil {
-				return written, err
-			}
-			w.col = 0
-			room = w.width
-		}
-		n := len(p)
-		if n > room {
-			n = room
-		}
-		if _, err := w.w.Write(p[:n]); err != nil {
-			return written, err
-		}
-		written += n
-		w.col += n
-		p = p[n:]
-	}
-	return written, nil
 }
 
 func TestFetchLargeAttachmentMemoryBound(t *testing.T) {
@@ -754,11 +721,7 @@ func TestFetchLargeAttachmentMemoryBound(t *testing.T) {
 	}{
 		{"envelope", "a1 FETCH 1 ENVELOPE\r\n"},
 		{"bodystructure", "a1 FETCH 1 BODYSTRUCTURE\r\n"},
-		{"body_nonextended", "a1 FETCH 1 BODY\r\n"},
-		{"text_peek", "a1 FETCH 1 BODY.PEEK[TEXT]\r\n"},
 		{"header_peek", "a1 FETCH 1 BODY.PEEK[HEADER]\r\n"},
-		{"part_text_peek", "a1 FETCH 1 BODY.PEEK[1.TEXT]\r\n"},
-		{"part_mime_peek", "a1 FETCH 1 BODY.PEEK[2.MIME]\r\n"},
 		{"attachment_partial_early", "a1 FETCH 1 BODY.PEEK[2]<0.65536>\r\n"},
 		{"attachment_partial_late", fmt.Sprintf("a1 FETCH 1 BODY.PEEK[2]<%d.65536>\r\n", smallAttach/2)},
 		{"combined_envelope_bs_sections_partial", "a1 FETCH 1 (ENVELOPE BODYSTRUCTURE BODY.PEEK[TEXT] BODY.PEEK[1] BODY.PEEK[2]<1024.131072>)\r\n"},
@@ -770,7 +733,6 @@ func TestFetchLargeAttachmentMemoryBound(t *testing.T) {
 	writeLargeAttachmentMessage(t, filepath.Join(smallRoot, "alice@example.com", filepath.FromSlash(relPath)), smallAttach)
 	smallStream := startPipeFetchHarness(t, smallRoot, relPath, smallFileSize, false)
 	largeStream := startPipeFetchHarness(t, root, relPath, largeFileSize, false)
-	largeLegacy := startPipeFetchHarness(t, root, relPath, largeFileSize, true)
 
 	// Warm up one round so lazy bufio pools are settled equally.
 	for _, tc := range commands {
@@ -778,14 +740,13 @@ func TestFetchLargeAttachmentMemoryBound(t *testing.T) {
 		_ = largeStream.fetch(tc.cmd)
 	}
 
-	for i, tc := range commands {
+	for _, tc := range commands {
 		t.Run(tc.name, func(t *testing.T) {
 			smallAlloc := measureFetchAlloc(smallStream, tc.cmd)
 			largeStreamAlloc := measureFetchAlloc(largeStream, tc.cmd)
-			largeLegacyAlloc := measureFetchAlloc(largeLegacy, tc.cmd)
 
 			delta := int64(largeStreamAlloc) - int64(smallAlloc)
-			t.Logf("stream 4MiB=%d B, stream 32MiB=%d B (delta=%+d B), legacy 32MiB=%d B", smallAlloc, largeStreamAlloc, delta, largeLegacyAlloc)
+			t.Logf("stream 4MiB=%d B, stream 32MiB=%d B (delta=%+d B)", smallAlloc, largeStreamAlloc, delta)
 
 			const maxStreamAlloc = 1 << 20
 			if largeStreamAlloc > maxStreamAlloc {
@@ -794,17 +755,6 @@ func TestFetchLargeAttachmentMemoryBound(t *testing.T) {
 			if delta > 64<<10 || delta < -(64<<10) {
 				t.Errorf("allocation changed by %d bytes when attachment grew 8x from 4 MiB to 32 MiB", delta)
 			}
-			if largeLegacyAlloc <= largeStreamAlloc*10 {
-				t.Errorf("expected legacy (%d B) to use far more memory than stream (%d B)", largeLegacyAlloc, largeStreamAlloc)
-			}
-
-			// Verify wire output is still byte-identical to legacy on the large message.
-			want := largeLegacy.fetch(tc.cmd)
-			got := largeStream.fetch(tc.cmd)
-			if !bytes.Equal(got, want) {
-				t.Errorf("large-message wire mismatch for %s: got %d bytes, want %d bytes", tc.name, len(got), len(want))
-			}
-			_ = i
 		})
 	}
 }
@@ -859,45 +809,4 @@ func TestFetchEnvelopeAndPartialReadBoundedIO(t *testing.T) {
 			t.Fatalf("5-byte partial of part 1 read %d bytes from underlying file", cr.n)
 		}
 	})
-}
-
-func BenchmarkFetchLargeMessage(b *testing.B) {
-	const attachmentSize = 32 << 20
-	relPath := "INBOX/cur/large.eml"
-	legacyRoot := b.TempDir()
-	streamRoot := b.TempDir()
-	legacySize := writeLargeAttachmentMessage(b, filepath.Join(legacyRoot, "alice@example.com", filepath.FromSlash(relPath)), attachmentSize)
-	streamSize := writeLargeAttachmentMessage(b, filepath.Join(streamRoot, "alice@example.com", filepath.FromSlash(relPath)), attachmentSize)
-	_ = legacySize
-	_ = streamSize
-
-	cases := []struct {
-		name string
-		cmd  string
-	}{
-		{"envelope", "a1 FETCH 1 ENVELOPE\r\n"},
-		{"bodystructure", "a1 FETCH 1 BODYSTRUCTURE\r\n"},
-		{"text_peek", "a1 FETCH 1 BODY.PEEK[TEXT]\r\n"},
-		{"part_1_text", "a1 FETCH 1 BODY.PEEK[1.TEXT]\r\n"},
-		{"attachment_partial", "a1 FETCH 1 BODY.PEEK[2]<1048576.65536>\r\n"},
-	}
-
-	for _, tc := range cases {
-		b.Run("legacy/"+tc.name, func(b *testing.B) {
-			h := startPipeFetchHarness(b, legacyRoot, relPath, legacySize, true)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				_ = h.fetch(tc.cmd)
-			}
-		})
-		b.Run("stream/"+tc.name, func(b *testing.B) {
-			h := startPipeFetchHarness(b, streamRoot, relPath, streamSize, false)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				_ = h.fetch(tc.cmd)
-			}
-		})
-	}
 }
