@@ -36,20 +36,23 @@ import (
 //go:embed static/*
 var staticFS embed.FS
 
+var errMessageFileUnavailable = errors.New("message file unavailable")
+
 // Server holds dependencies for the web UI and user-facing API.
 type Server struct {
-	cfg        config.Config
-	db         *store.DB
-	mail       *maildir.Store
-	backups    *backup.Service
-	inject     *smtpsrv.Injector
-	sess       *SessionStore
-	dkim       *dkim.Manager
-	dns        dnsResolver
-	regLimiter regLimiter
-	notifier   *notify.Notifier
-	mailSync   maildirSyncGate
-	restoreMu  sync.Mutex
+	cfg          config.Config
+	db           *store.DB
+	mail         *maildir.Store
+	backups      *backup.Service
+	inject       *smtpsrv.Injector
+	sess         *SessionStore
+	dkim         *dkim.Manager
+	dns          dnsResolver
+	regLimiter   regLimiter
+	notifier     *notify.Notifier
+	mailSync     maildirSyncGate
+	restoreMu    sync.Mutex
+	messageViews messageViewCache
 }
 
 type maildirSyncGate struct {
@@ -73,7 +76,11 @@ func (g *maildirSyncGate) due(email string, interval time.Duration) bool {
 
 // New builds the web server.
 func New(cfg config.Config, db *store.DB, mail *maildir.Store, backups *backup.Service, inject *smtpsrv.Injector, dkimMgr *dkim.Manager) *Server {
-	return &Server{cfg: cfg, db: db, mail: mail, backups: backups, inject: inject, sess: newSessions(), dkim: dkimMgr, dns: net.DefaultResolver, notifier: notify.New(db)}
+	return &Server{
+		cfg: cfg, db: db, mail: mail, backups: backups, inject: inject, sess: newSessions(),
+		dkim: dkimMgr, dns: net.DefaultResolver, notifier: notify.New(db),
+		messageViews: newMessageViewCache(messageViewCacheMaxEntries, messageViewCacheMaxBytes),
+	}
 }
 
 // Handler wires all HTTP routes.
@@ -147,6 +154,28 @@ func (s *Server) Handler() http.Handler {
 		fileServer.ServeHTTP(w, r)
 	}))
 	return s.csrfProtect(mux)
+}
+
+func (s *Server) cachedMessageView(email string, m store.MessageMeta) (parsedMessage, error) {
+	key := messageViewCacheKey{owner: email, messageID: m.ID}
+	filePath := filepath.Join(s.mail.UserDir(email), filepath.FromSlash(m.RelPath))
+	var cachedIdentity os.FileInfo
+	if identity, err := os.Stat(filePath); err == nil {
+		cachedIdentity = identity
+	}
+	return s.messageViews.load(key, cachedIdentity, func() (parsedMessage, os.FileInfo, error) {
+		rc, err := s.mail.Open(email, m.RelPath)
+		if err != nil {
+			return parsedMessage{}, nil, fmt.Errorf("%w: %v", errMessageFileUnavailable, err)
+		}
+		var identity os.FileInfo
+		if statter, ok := rc.(interface{ Stat() (os.FileInfo, error) }); ok {
+			identity, _ = statter.Stat()
+		}
+		view, parseErr := parseMessageParts(rc)
+		_ = rc.Close()
+		return view, identity, parseErr
+	})
 }
 
 // csrfProtect rejects cross-site browser state-changing requests.
@@ -1014,13 +1043,11 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "邮件不存在"})
 		return
 	}
-	rc, err := s.mail.Open(e.email, m.RelPath)
-	if err != nil {
+	view, err := s.cachedMessageView(e.email, m)
+	if errors.Is(err, errMessageFileUnavailable) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "文件缺失"})
 		return
 	}
-	defer rc.Close()
-	view, err := parseMessageParts(rc)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
