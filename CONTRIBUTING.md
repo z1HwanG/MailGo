@@ -29,7 +29,7 @@ Add user-visible changes under `## [Unreleased]` in `CHANGELOG.md`. The release 
 
 ## Releases and Deployment
 
-Agents stop after opening a CI-green PR and wait for explicit confirmation before merging. Once the merge is confirmed, the remaining release and deployment chain runs automatically by default: Squash Merge, changelog release prep, Gitea sync and L3 checks, immutable tag and GitHub Release, production deployment, and smoke verification. Use an explicit "merge only" or "do not deploy" instruction to stop at the corresponding boundary.
+Agents stop after opening a CI-green PR and wait for explicit confirmation before merging. Merge confirmation authorizes only Squash Merge, Gitea `main` synchronization, and L3 checks. Publishing a release and deploying to production require a separate explicit confirmation after one or more PRs are merged. A combined "merge and release" or "merge and deploy" instruction authorizes both chains in one go. Release confirmation covers release-prep changelog work, the immutable tag, GitHub Release, production deployment, and smoke verification without another prompt.
 
 ## Security
 

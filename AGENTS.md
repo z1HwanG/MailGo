@@ -12,7 +12,7 @@ Human contributor guidance lives in `CONTRIBUTING.md`; the full agent workflow i
 - Search existing Issues first to avoid duplicates. If an equivalent open Issue exists, add the new evidence there instead of creating another Issue.
 - Agent-authored Issues must be written in English and include the observed problem, expected behavior, reproduction steps or concrete evidence, affected version/area, acceptance criteria, and relevant labels or milestone when known.
 - Track the fix with a short-lived branch from `main`, then open a PR whose body links the Issue with `Closes #<issue>` (or another GitHub closing keyword). Add user-visible changes to `CHANGELOG.md` under `[Unreleased]`.
-- Open the PR and wait for the required GitHub checks, but do **not** merge it automatically. Merging requires explicit user confirmation. Do not leave the linked Issue open after the fixing PR is merged.
+- Open the PR and wait for the required GitHub checks, but do **not** merge it automatically. Merging requires explicit user confirmation; merge confirmation is not release confirmation. Do not leave the linked Issue open after the fixing PR is merged.
 - Do not disclose security vulnerabilities in a public Issue. Follow `SECURITY.md` and use GitHub private vulnerability reporting instead.
 
 ## Language Policy
@@ -44,16 +44,18 @@ Run static checks only — do not start a local web preview server or open headl
 - GitHub repository settings: squash merge only, `Automatically delete head branches` enabled. `Dependabot` is enabled weekly for Go modules and GitHub Actions.
 - Line endings: `.gitattributes` forces `eol=lf` for shell scripts and text files (`*.ps1`/`*.bat` stay CRLF). Never commit CRLF shell scripts.
 
-## Autonomous Execution, Merge Confirmation, and Automatic Release
+## Autonomous Execution, Merge Confirmation, and Release Confirmation
 
 - For an implementation or fix request, autonomously execute through a reviewable, CI-green PR: Issue -> branch -> L1 -> PR -> L2 CI. Then stop and report the PR URL, CI status, target version, and release impact. Do **not** merge the PR automatically.
 - **Merging always requires explicit user confirmation.** A generic request to implement, fix, review, continue, or follow the workflow does not authorize a merge. Ask the user to confirm the merge before taking any merge action.
-- Once the user explicitly confirms the merge, that confirmation authorizes the full remaining release and deployment chain by default without further prompts: Squash Merge -> release-prep changelog PR if needed (created, checked, and Squash Merged under the same confirmation) -> Gitea `main` sync -> L3 CI -> immutable version Tag -> push Tag to both remotes -> GitHub Release -> SSH production deployment -> smoke check -> end-to-end verification.
-- If the user says `merge only`, `do not release`, or `do not deploy`, honor the narrower scope and stop at the requested boundary. Otherwise a merge confirmation means merge, release, and deploy.
+- A merge confirmation authorizes only Squash Merge -> Gitea `main` sync -> L3 CI. It does **not** authorize a version Tag, GitHub Release, or production deployment.
+- **Release and deployment require a separate explicit user confirmation after one or more PRs are merged.** Release confirmation authorizes the full remaining chain without further prompts: release-prep changelog PR if needed -> Gitea sync and L3 CI -> immutable version Tag -> push Tag to both remotes -> GitHub Release -> SSH production deployment -> smoke check -> end-to-end verification.
+- A combined instruction such as `merge and release` or `merge and deploy` explicitly authorizes both the merge chain and the release/deployment chain in one go. Without that combined instruction, ask for merge confirmation first and release confirmation later.
+- If the user says `merge only`, `do not release`, or `do not deploy`, honor the narrower scope and stop at the requested boundary.
 - **Default version bump**: auto-increment the patch number from the latest `v*` tag (e.g. `v0.0.1` -> `v0.0.2`). Only increment the minor number (e.g. `v0.1.0`) if the user explicitly asks for a feature milestone/minor release or a specific tag. Never modify or re-push an existing tag.
 - Do not merge when the user asks to hold or wait for confirmation. After an explicitly scoped merge-only instruction, merge and stop before tagging, releasing, or deploying.
 - Do **not** start local servers or browser previews at any stage. GitHub web-flow GPG notices on Forgejo are informational and do not block the workflow.
-- Pause and ask the user only for: the initial merge confirmation, destructive DB changes (drop/rename column/table without expand-contract safety), credentials not available on the machine, or repeated CI/deploy failures that cannot be resolved safely.
+- Pause and ask the user only for: merge confirmation, release/deployment confirmation when it was not part of a combined instruction, destructive DB changes (drop/rename column/table without expand-contract safety), credentials not available on the machine, or repeated CI/deploy failures that cannot be resolved safely.
 
 ## Dual Remotes (GitHub = Source of Truth, Gitea = Mirror + Private Runner)
 
@@ -123,7 +125,7 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
 
 - `CHANGELOG.md` is the curated, human-readable release history. The tag release job uses the matching changelog section as the primary release notes and appends a grouped commit list; the changelog remains the source of truth.
 - Every PR with user-visible behavior changes adds a concise entry under `## [Unreleased]`, using `Added` / `Changed` / `Fixed` / `Removed` / `Security` sections as needed. Internal-only changes may skip the entry with a note in the PR.
-- After the user confirms the merge, finalize `CHANGELOG.md` by moving the `[Unreleased]` entries to `## [X.Y.Z] - YYYY-MM-DD` (matching the existing changelog style) and adding a fresh `## [Unreleased]` section. Do this in a small release-prep PR (or in the final feature PR when it is the only pending change), merge it under the same merge confirmation, and make sure the tag points to the commit containing the finalized changelog.
+- After the user confirms release/deployment, finalize `CHANGELOG.md` by moving the `[Unreleased]` entries to `## [X.Y.Z] - YYYY-MM-DD` (matching the existing changelog style) and adding a fresh `## [Unreleased]` section. Do this in a small release-prep PR (or in the final feature PR when it is the only pending change), merge it under the same release confirmation, and make sure the tag points to the commit containing the finalized changelog.
 - The tag release job validates the SemVer tag and reads the matching `CHANGELOG.md` section for the release notes; a missing section fails the release instead of publishing notes without a changelog entry.
 - Never rewrite an existing tag or release to fix changelog text; fix forward in the next release.
 
@@ -141,19 +143,20 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
    `git push -u origin feat/42-short-desc`
    PR body includes `Closes #42` and fills the template checklist.
 4. Wait for GitHub `test` and `build` checks to pass. Do **not** merge. Report the PR URL, CI result, target version, and release impact, then request explicit user confirmation to merge.
-5. After the user explicitly confirms the merge, Squash Merge the PR on GitHub; the topic branch is auto-deleted. Finalize `CHANGELOG.md` for the release as described in the Changelog Policy and merge that release-prep change under the same confirmation. Then sync `main` to Gitea and pass L3:
+5. After the user explicitly confirms the merge, Squash Merge the PR on GitHub; the topic branch is auto-deleted. Sync `main` to Gitea and pass L3. Do not create a Tag, Release, or deployment yet:
    `git checkout main && git pull origin main && git push gitea main`
    Confirm Gitea Actions run for this SHA succeeds on `stoke-2cpu`.
-6. Without asking again, tag and push the immutable release for the confirmed merge (`-` suffix like `-rc.1` creates a GitHub prerelease):
+6. Stop and request a separate explicit confirmation to publish and deploy the next release. If the user already gave a combined instruction such as `merge and release` or `merge and deploy`, continue without asking again.
+7. After release confirmation, finalize `CHANGELOG.md` as described in the Changelog Policy, create and merge the release-prep PR under that confirmation, then tag and push the immutable release (`-` suffix like `-rc.1` creates a GitHub prerelease):
    `git tag -a v0.0.2 -m "Release v0.0.2"`
    `git push origin v0.0.2`
    `git push gitea v0.0.2`
-7. Wait for GitHub Actions `build` on tag `v0.0.2` to succeed and create the GitHub Release with `mail-server-linux-amd64` and `checksums.txt`.
-8. Without asking again, deploy that specific version on `1panel` (run explicitly over SSH), unless the user explicitly requested merge-only or no deployment:
+8. Wait for GitHub Actions `build` on tag `v0.0.2` to succeed and create the GitHub Release with `mail-server-linux-amd64` and `checksums.txt`.
+9. Without asking again after release confirmation, deploy that specific version on `1panel` (run explicitly over SSH), unless the user explicitly requested merge-only or no deployment:
    `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh v0.0.2"`
    Then run smoke check:
    `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/smoke-check.sh"`
-9. Also do a real end-to-end check: send/receive one test email and confirm it lands in Inbox / Sent and outbound queue drains.
+10. Also do a real end-to-end check: send/receive one test email and confirm it lands in Inbox / Sent and outbound queue drains.
 
 ### Server layout and `update.sh` behavior
 
