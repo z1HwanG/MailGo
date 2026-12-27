@@ -1442,17 +1442,27 @@ $('quickReplyInput').addEventListener('keydown', (e) => { if (e.key === 'Enter' 
 
 // --- Compose modal ---
 let composeFiles = [];
+let draftSessionSeq = 0;
+const COMPOSE_INPUT_IDS = ['toInput', 'ccInput', 'bccInput', 'subjectInput', 'bodyInput'];
+const COMPOSE_CONTROL_IDS = ['attachInput', 'saveDraftBtn', 'togglePlainCompose'];
 
 function openCompose(opts = {}) {
   clearInterval(state.autoSaveTimer);
   composeFiles = opts.files ? [...opts.files] : [];
   state.compose = {
+    sessionId: ++draftSessionSeq,
     draftId: opts.draftId || 0,
     replyId: opts.replyId || 0,
     inReplyTo: opts.inReplyTo || '',
     isHTML: opts.is_html !== false,
     dirty: false,
+    editVersion: 0,
+    savedVersion: 0,
+    pendingSave: null,
+    pendingTransition: null,
+    locked: false,
   };
+  resetComposeControls();
   $('composeTitle').textContent = opts.title || (state.compose.draftId ? '编辑草稿' : '写邮件');
   $('toInput').value = opts.to || '';
   $('ccInput').value = opts.cc || '';
@@ -1470,12 +1480,35 @@ function openCompose(opts = {}) {
   setTimeout(() => { if (!$('toInput').value) $('toInput').focus(); else $('bodyRichInput').focus(); }, 40);
 
   ['toInput', 'ccInput', 'bccInput', 'subjectInput', 'bodyInput'].forEach((id) => {
-    $(id).oninput = () => { if (state.compose) state.compose.dirty = true; };
+    $(id).oninput = markComposeEdited;
   });
-  $('bodyRichInput').oninput = () => { if (state.compose) state.compose.dirty = true; };
+  $('bodyRichInput').oninput = markComposeEdited;
   state.autoSaveTimer = setInterval(() => {
-    if (state.compose && state.compose.dirty) saveDraft(true);
+    if (state.compose && state.compose.dirty) saveDraft(true).catch(() => {});
   }, 45000);
+}
+
+function resetComposeControls() {
+  const sendBtn = $('sendBtn');
+  sendBtn.disabled = false;
+  sendBtn.textContent = '发送';
+  $('sendMsg').textContent = '';
+  $('draftStatus').textContent = '';
+  setComposeEditing(false);
+}
+
+function markComposeEdited() {
+  if (state.compose && !state.compose.locked) {
+    state.compose.dirty = true;
+    state.compose.editVersion++;
+  }
+}
+
+function setComposeEditing(locked) {
+  if (state.compose) state.compose.locked = locked;
+  COMPOSE_INPUT_IDS.forEach((id) => { $(id).disabled = locked; });
+  COMPOSE_CONTROL_IDS.forEach((id) => { $(id).disabled = locked; });
+  $('bodyRichInput').contentEditable = locked ? 'false' : 'true';
 }
 
 function setComposeMode(htmlMode) {
@@ -1503,7 +1536,7 @@ document.querySelectorAll('.tool-btn[data-cmd]').forEach((btn) => {
   btn.onclick = () => {
     $('bodyRichInput').focus();
     document.execCommand(btn.dataset.cmd, false, btn.dataset.val || null);
-    if (state.compose) state.compose.dirty = true;
+    markComposeEdited();
   };
 });
 
@@ -1514,23 +1547,19 @@ $('insertLinkBtn').onclick = async () => {
   if (!/^https?:\/\//i.test(url)) return toast('仅支持 http/https 链接', 'warn');
   $('bodyRichInput').focus();
   document.execCommand('createLink', false, url);
-  if (state.compose) state.compose.dirty = true;
+  markComposeEdited();
 };
 
 $('toggleCcBtn').onclick = () => $('ccRow').classList.toggle('hidden');
 $('toggleBccBtn').onclick = () => $('bccRow').classList.toggle('hidden');
 
 $('composeBtn').onclick = () => openCompose({});
+
 $('closeCompose').onclick = () => {
-  if (state.compose && state.compose.dirty && hasComposeContent()) saveDraft(true).finally(closeComposeModal);
-  else closeComposeModal();
+  void closeCompose({ discard: false }).catch(() => {});
 };
-$('discardDraftBtn').onclick = async () => {
-  if (state.compose && state.compose.draftId) {
-    try { await api('/api/drafts/' + state.compose.draftId, { method: 'DELETE' }); } catch (_) {}
-  }
-  closeComposeModal();
-  if (state.folder === 'Drafts') loadMessages(true);
+$('discardDraftBtn').onclick = () => {
+  void closeCompose({ discard: true }).catch(() => {});
 };
 
 function closeComposeModal() {
@@ -1558,7 +1587,7 @@ function addComposeFiles(fileList) {
     composeFiles.push(f);
   }
   $('attachInput').value = '';
-  if (state.compose) state.compose.dirty = true;
+  markComposeEdited();
   renderComposeAttachments();
 }
 
@@ -1601,64 +1630,138 @@ function buildComposeForm() {
   return form;
 }
 
-let draftSaving = false;
-async function saveDraft(silent = false) {
-  if (!state.compose || draftSaving) return;
+async function saveDraft(silent = false, options = {}) {
+  if (!state.compose || (state.compose.pendingTransition && !options.allowDuringTransition)) return null;
+  if (state.compose.pendingSave) return state.compose.pendingSave;
   if (!hasComposeContent()) {
     if (!silent) toast('草稿内容为空，未保存', 'info');
-    return;
+    return null;
   }
-  draftSaving = true;
+  const sessionId = state.compose.sessionId;
+  const savedVersion = state.compose.editVersion;
   $('draftStatus').textContent = '正在保存草稿…';
-  try {
-    const r = await api('/api/drafts', { method: 'POST', body: buildComposeForm() });
-    if (state.compose) {
+  const request = (async () => {
+    try {
+      const r = await api('/api/drafts', { method: 'POST', body: buildComposeForm() });
+      if (!state.compose || state.compose.sessionId !== sessionId) return null;
       state.compose.draftId = Number(r.id) || state.compose.draftId;
-      state.compose.dirty = false;
+      if (state.compose.editVersion === savedVersion) {
+        state.compose.dirty = false;
+        state.compose.savedVersion = savedVersion;
+      }
+      $('draftStatus').textContent = '草稿已保存 ' + new Date().toTimeString().slice(0, 5);
+      if (!silent) toast('草稿已保存');
+      if (state.folder === 'Drafts') loadMessages(true);
+      return state.compose.draftId;
+    } catch (e) {
+      if (state.compose && state.compose.sessionId === sessionId) {
+        $('draftStatus').textContent = '保存失败';
+        if (!silent) toast(e.message, 'error');
+      }
+      throw e;
+    } finally {
+      if (state.compose && state.compose.sessionId === sessionId && state.compose.pendingSave === request) {
+        state.compose.pendingSave = null;
+      }
     }
-    $('draftStatus').textContent = '草稿已保存 ' + new Date().toTimeString().slice(0, 5);
-    if (!silent) toast('草稿已保存');
-    if (state.folder === 'Drafts') loadMessages(true);
-  } catch (e) {
-    $('draftStatus').textContent = '保存失败';
-    if (!silent) toast(e.message, 'error');
-  } finally { draftSaving = false; }
+  })();
+  state.compose.pendingSave = request;
+  return request;
 }
 
-$('saveDraftBtn').onclick = () => saveDraft(false);
+async function closeCompose({ discard = false }) {
+  const currentCompose = state.compose;
+  if (!currentCompose || currentCompose.pendingTransition) return currentCompose.pendingTransition;
+  const sessionId = currentCompose.sessionId;
+  currentCompose.pendingTransition = 'close';
+  setComposeEditing(true);
+  const finishClose = async () => {
+    if (!state.compose || state.compose.sessionId !== sessionId) return;
+    let draftId = currentCompose.draftId;
+    if (discard) {
+      if (draftId) {
+        try { await api('/api/drafts/' + draftId, { method: 'DELETE' }); } catch (_) {}
+      }
+    } else if (currentCompose.dirty && hasComposeContent()) {
+      try {
+        await saveDraft(true, { allowDuringTransition: true });
+      } catch (_) {
+        return;
+      }
+      if (!state.compose || state.compose.sessionId !== sessionId) return;
+    }
+    closeComposeModal();
+    if (discard && draftId && state.folder === 'Drafts') loadMessages(true);
+  };
+  const pendingClose = (async () => {
+    try {
+      if (currentCompose.pendingSave) {
+        try { await currentCompose.pendingSave; } catch (_) {}
+        if (!state.compose || state.compose.sessionId !== sessionId) return;
+      }
+      await finishClose();
+    } finally {
+      if (state.compose && state.compose.sessionId === sessionId && state.compose.pendingTransition === pendingClose) {
+        state.compose.pendingTransition = null;
+        state.compose.locked = false;
+        setComposeEditing(false);
+      }
+    }
+  })();
+  currentCompose.pendingTransition = pendingClose;
+  return pendingClose;
+}
 
-$('sendBtn').onclick = async () => {
-  if (!state.compose) return;
+async function sendComposeMessage() {
+  const currentCompose = state.compose;
+  if (!currentCompose || currentCompose.pendingTransition) return;
   if (!$('toInput').value.trim() && !$('ccInput').value.trim() && !$('bccInput').value.trim()) {
     return toast('请至少填写一个收件人、抄送或密送地址', 'warn');
   }
   const btn = $('sendBtn');
+  const sessionId = currentCompose.sessionId;
+  currentCompose.pendingTransition = 'send';
+  setComposeEditing(true);
   btn.disabled = true;
   btn.textContent = '发送中…';
   $('sendMsg').textContent = '';
   try {
+    if (currentCompose.pendingSave) {
+      try { await currentCompose.pendingSave; } catch (_) {}
+      if (!state.compose || state.compose.sessionId !== sessionId) return;
+    }
     await api('/api/send', { method: 'POST', body: buildComposeForm() });
-    closeComposeModal();
+    if (state.compose && state.compose.sessionId === sessionId) {
+      closeComposeModal();
+    }
     toast('邮件已提交投递');
     await loadMessages(true);
     refreshMe().catch(() => {});
   } catch (e) {
-    $('sendMsg').textContent = e.message;
-    toast(e.message, 'error');
+    if (state.compose && state.compose.sessionId === sessionId) {
+      $('sendMsg').textContent = e.message;
+      toast(e.message, 'error');
+    }
   } finally {
-    btn.disabled = false;
-    btn.textContent = '发送';
+    if (state.compose && state.compose.sessionId === sessionId) {
+      state.compose.pendingTransition = null;
+      state.compose.locked = false;
+      setComposeEditing(false);
+      btn.disabled = false;
+      btn.textContent = '发送';
+    }
   }
-};
+}
+
+$('sendBtn').onclick = () => sendComposeMessage().catch(() => {});
 
 async function openDraft(id) {
   try {
     const m = await api('/api/messages/' + id);
-    const toArr = parseAddrStrings(m.to);
     openCompose({
       draftId: id,
       title: '编辑草稿',
-      to: toArr.join(', '),
+      to: parseAddrStrings(m.to).join(', '),
       cc: m.cc || '',
       bcc: m.bcc || '',
       subject: m.subject || '',
@@ -1668,6 +1771,8 @@ async function openDraft(id) {
     });
   } catch (e) { toast(e.message, 'error'); }
 }
+
+$('saveDraftBtn').onclick = () => saveDraft(false).catch(() => {});
 
 function parseAddrStrings(s) {
   if (!s) return [];
