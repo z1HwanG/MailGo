@@ -33,6 +33,9 @@ var queueOutcomeSQL string
 //go:embed migrations/005_message_cache_stats.sql
 var messageCacheStatsSQL string
 
+//go:embed migrations/006_mailbox_uidnext.sql
+var mailboxUIDNextSQL string
+
 // DB provides repositories for accounts, metadata, and the outbound queue.
 type DB struct {
 	Pool *pgxpool.Pool
@@ -74,7 +77,10 @@ func (d *DB) Migrate(ctx context.Context) error {
 	if _, err := d.Pool.Exec(ctx, queueOutcomeSQL); err != nil {
 		return err
 	}
-	_, err := d.Pool.Exec(ctx, messageCacheStatsSQL)
+	if _, err := d.Pool.Exec(ctx, messageCacheStatsSQL); err != nil {
+		return err
+	}
+	_, err := d.Pool.Exec(ctx, mailboxUIDNextSQL)
 	return err
 }
 

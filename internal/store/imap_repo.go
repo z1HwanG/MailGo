@@ -63,6 +63,18 @@ func newUIDValidity() uint32 {
 	return uint32(time.Now().Unix()%2000000000) + (v % 1000)
 }
 
+// MailboxUIDNext returns the persistent next-UID prediction for a mailbox. The migration
+// and message trigger maintain last_uid across inserts, folder changes, and deletes.
+func (d *DB) MailboxUIDNext(ctx context.Context, owner, folder string) (int64, error) {
+	var lastUID int64
+	err := d.Pool.QueryRow(ctx, `SELECT last_uid FROM mailboxes WHERE owner_email=$1 AND name=$2`,
+		owner, folder).Scan(&lastUID)
+	if err != nil {
+		return 0, err
+	}
+	return lastUID + 1, nil
+}
+
 // InsertMessageAt stores a message into a named folder and returns its stable UID (row id).
 func (d *DB) InsertMessageAt(ctx context.Context, owner, folder, relpath string, flags []string, size int64) (uint32, error) {
 	if _, err := d.EnsureMailbox(ctx, owner, folder); err != nil {
