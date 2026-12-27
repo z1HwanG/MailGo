@@ -425,7 +425,11 @@ func startPipeFetchHarness(t testing.TB, mailRoot, relPath string, size int64, l
 	t.Helper()
 	s := &session{s: &Server{mail: &maildir.Store{Root: mailRoot}}, email: "alice@example.com"}
 	meta := store.MessageMeta{ID: 1, RelPath: relPath, Flags: []string{"\\Seen"}, SizeBytes: size}
+	return startPipeFetchHarnessWithSession(t, s, meta, legacy)
+}
 
+func startPipeFetchHarnessWithSession(t testing.TB, s *session, meta store.MessageMeta, legacy bool) *pipeFetchHarness {
+	t.Helper()
 	serverConn, clientConn := net.Pipe()
 	ln := &singlePipeListener{conn: serverConn, done: make(chan struct{})}
 	srv := imapserver.New(&imapserver.Options{

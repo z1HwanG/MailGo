@@ -598,11 +598,9 @@ func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWri
 			markSeen = true
 		}
 	}
-	if markSeen && !containsFlag(flags, imap.FlagSeen) {
+	markSeenNeeded := markSeen && !containsFlag(flags, imap.FlagSeen)
+	if markSeenNeeded {
 		flags = append(flags, string(imap.FlagSeen))
-		if err := se.s.persistFlags(ctx, se.email, m, flags); err != nil {
-			log.Printf("imap auto mark-seen for %s message %d failed: %v", se.email, m.ID, err)
-		}
 	}
 	if o.Flags {
 		imf := make([]imap.Flag, len(flags))
@@ -617,26 +615,28 @@ func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWri
 	if o.RFC822Size {
 		rw.WriteRFC822Size(m.SizeBytes)
 	}
+	var contentErr error
 	if o.Envelope || o.BodyStructure != nil || len(o.BodySection) > 0 {
 		f, err := se.s.mail.Open(se.email, m.RelPath)
 		if err != nil {
-			return err
-		}
-		rs, ok := f.(io.ReadSeeker)
-		if !ok {
+			contentErr = err
+		} else if rs, ok := f.(io.ReadSeeker); !ok {
 			_ = f.Close()
-			return fmt.Errorf("imap fetch: message file does not support seeking")
-		}
-		err = writeFetchContent(rs, rw, o)
-		closeErr := f.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
+			contentErr = fmt.Errorf("imap fetch: message file does not support seeking")
+		} else {
+			contentErr = writeFetchContent(rs, rw, o)
+			closeErr := f.Close()
+			if contentErr == nil {
+				contentErr = closeErr
+			}
 		}
 	}
-	return nil
+	if markSeenNeeded {
+		if err := se.s.persistFlags(ctx, se.email, m, flags); err != nil {
+			log.Printf("imap auto mark-seen for %s message %d failed: %v", se.email, m.ID, err)
+		}
+	}
+	return contentErr
 }
 
 func (se *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) error {
