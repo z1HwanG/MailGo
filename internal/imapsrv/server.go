@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -20,20 +21,22 @@ import (
 	"github.com/emersion/go-sasl"
 	"github.com/z1HwanG/MailGo/internal/config"
 	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/mailstore"
 	"github.com/z1HwanG/MailGo/internal/store"
 )
 
 // Server wraps listeners for IMAP (143) and implicit TLS IMAPS (993).
 type Server struct {
-	cfg    config.Config
-	db     *store.DB
-	mail   *maildir.Store
-	tlsCfg *tls.Config
+	cfg      config.Config
+	db       *store.DB
+	mail     *maildir.Store
+	messages *mailstore.Service
+	tlsCfg   *tls.Config
 }
 
 // New constructs an IMAP server instance.
 func New(cfg config.Config, db *store.DB, mail *maildir.Store, tlsCfg *tls.Config) *Server {
-	return &Server{cfg: cfg, db: db, mail: mail, tlsCfg: tlsCfg}
+	return &Server{cfg: cfg, db: db, mail: mail, messages: mailstore.New(db, mail), tlsCfg: tlsCfg}
 }
 
 // Start launches plaintext/STARTTLS and optional implicit TLS listeners.
@@ -243,11 +246,7 @@ func (se *session) Status(mailbox string, options *imap.StatusOptions) (*imap.St
 func u32ptr(v uint32) *uint32 { return &v }
 
 func (s *Server) persistFlags(ctx context.Context, email string, m store.MessageMeta, flags []string) error {
-	newRel, err := s.mail.SyncFlags(email, m.RelPath, flags, true)
-	if err != nil {
-		return err
-	}
-	return s.db.UpdateMessageRelAndFlagsIfPath(ctx, email, m.ID, newRel, flags, m.RelPath)
+	return s.messages.SetFlags(ctx, email, m, flags)
 }
 
 func (se *session) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {
@@ -376,10 +375,18 @@ func hasNewMessageID(known, current []int64) bool {
 	return false
 }
 
+type expungeResponseWriter interface {
+	WriteExpunge(seqNum uint32) error
+}
+
 func (se *session) Expunge(w *imapserver.ExpungeWriter, uids *imap.UIDSet) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	return se.expunge(ctx, w, uids)
+}
+
+func (se *session) expunge(ctx context.Context, w expungeResponseWriter, uids *imap.UIDSet) error {
+	msgs, err := se.s.messages.ListFolderMessages(ctx, se.email, se.selected)
 	if err != nil {
 		return err
 	}
@@ -391,8 +398,10 @@ func (se *session) Expunge(w *imapserver.ExpungeWriter, uids *imap.UIDSet) error
 			match = uids.Contains(imap.UID(m.ID))
 		}
 		if match && containsFlag(m.Flags, imap.FlagDeleted) {
-			_ = se.s.db.DeleteMessageRow(ctx, se.email, m.RelPath)
-			_ = se.s.mail.Remove(se.email, m.RelPath)
+			if err := se.s.messages.Delete(ctx, se.email, m); err != nil {
+				log.Printf("imap expunge %s message %d failed: %v", se.email, m.ID, err)
+				return err
+			}
 			if err := w.WriteExpunge(uint32(i + 1)); err != nil {
 				return err
 			}
@@ -594,7 +603,9 @@ func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWri
 	}
 	if markSeen && !containsFlag(flags, imap.FlagSeen) {
 		flags = append(flags, string(imap.FlagSeen))
-		se.s.persistFlags(ctx, se.email, m, flags)
+		if err := se.s.persistFlags(ctx, se.email, m, flags); err != nil {
+			log.Printf("imap auto mark-seen for %s message %d failed: %v", se.email, m.ID, err)
+		}
 	}
 	if o.Flags {
 		imf := make([]imap.Flag, len(flags))
@@ -647,9 +658,24 @@ func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWri
 func (se *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	changedSeqs, err := se.applyStoreFlags(ctx, numSet, flags)
 	if err != nil {
 		return err
+	}
+	if !flags.Silent && len(changedSeqs) > 0 {
+		var s imap.SeqSet
+		for _, seq := range changedSeqs {
+			s.AddNum(seq)
+		}
+		return se.Fetch(w, s, &imap.FetchOptions{Flags: true})
+	}
+	return nil
+}
+
+func (se *session) applyStoreFlags(ctx context.Context, numSet imap.NumSet, flags *imap.StoreFlags) ([]uint32, error) {
+	msgs, err := se.s.messages.ListFolderMessages(ctx, se.email, se.selected)
+	if err != nil {
+		return nil, err
 	}
 	var changedSeqs []uint32
 	for i, m := range msgs {
@@ -666,18 +692,12 @@ func (se *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *i
 		}
 		next := applyStoreFlags(m.Flags, flags)
 		if err := se.s.persistFlags(ctx, se.email, m, next); err != nil {
-			return err
+			log.Printf("imap store flags for %s message %d failed: %v", se.email, m.ID, err)
+			return nil, err
 		}
 		changedSeqs = append(changedSeqs, seq)
 	}
-	if !flags.Silent && len(changedSeqs) > 0 {
-		var s imap.SeqSet
-		for _, seq := range changedSeqs {
-			s.AddNum(seq)
-		}
-		return se.Fetch(w, s, &imap.FetchOptions{Flags: true})
-	}
-	return nil
+	return changedSeqs, nil
 }
 
 func applyStoreFlags(cur []string, sf *imap.StoreFlags) []string {
@@ -754,6 +774,7 @@ func (se *session) copyMatching(ctx context.Context, numSet imap.NumSet, destNam
 		}
 		rel, size, err := se.s.mail.CopyTo(se.email, m.RelPath, destName, m.Flags)
 		if err != nil {
+			log.Printf("imap copy for %s message %d failed: %v", se.email, m.ID, err)
 			continue
 		}
 		newUID, err := se.s.db.InsertMessageAt(ctx, se.email, destName, rel, m.Flags, size)
@@ -765,26 +786,100 @@ func (se *session) copyMatching(ctx context.Context, numSet imap.NumSet, destNam
 	return &imap.CopyData{UIDValidity: dstUIDV, SourceUIDs: srcUIDs, DestUIDs: dstUIDs}, nil
 }
 
+type moveResponseWriter interface {
+	WriteCopyData(data *imap.CopyData) error
+	WriteExpunge(seqNum uint32) error
+}
+
+type movedMessage struct {
+	sourceID int64
+	seq      uint32
+}
+
 func (se *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cd, err := se.copyMatching(ctx, numSet, normalizeFolder(dest))
+	return se.move(ctx, w, numSet, normalizeFolder(dest))
+}
+
+func (se *session) move(ctx context.Context, w moveResponseWriter, numSet imap.NumSet, destName string) error {
+	msgs, err := se.s.messages.ListFolderMessages(ctx, se.email, se.selected)
 	if err != nil {
 		return err
 	}
-	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	dstUIDV, err := se.s.messages.EnsureMailbox(ctx, se.email, destName)
 	if err != nil {
 		return err
 	}
+	var moved []movedMessage
+	var srcUIDs, dstUIDs imap.UIDSet
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
-		if cd.SourceUIDs != nil && cd.SourceUIDs.Contains(imap.UID(m.ID)) {
-			_ = se.s.db.DeleteMessageRow(ctx, se.email, m.RelPath)
-			_ = se.s.mail.Remove(se.email, m.RelPath)
-			if err := w.WriteExpunge(uint32(i + 1)); err != nil {
+		seq := uint32(i + 1)
+		selected := false
+		switch ns := numSet.(type) {
+		case imap.SeqSet:
+			selected = ns.Contains(seq)
+		case imap.UIDSet:
+			selected = ns.Contains(imap.UID(m.ID))
+		}
+		if !selected {
+			continue
+		}
+		copied, err := se.s.messages.Copy(ctx, se.email, m, destName)
+		if err != nil {
+			log.Printf("imap move copy for %s message %d failed: %v", se.email, m.ID, err)
+			se.logPartialMove(destName, moved)
+			return err
+		}
+		if err := se.s.messages.Delete(ctx, se.email, m); err != nil {
+			log.Printf("imap move delete source for %s message %d failed: %v", se.email, m.ID, err)
+			if errors.Is(err, mailstore.ErrDeleteCleanup) {
+				log.Printf("imap move for %s message %d removed the source index but left staged cleanup pending", se.email, m.ID)
+				se.logPartialMove(destName, moved)
 				return err
 			}
+			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			rollbackErr := se.s.messages.Delete(rollbackCtx, se.email, copied)
+			cancel()
+			if rollbackErr != nil {
+				log.Printf("imap move rollback destination for %s message %d failed: %v", se.email, m.ID, rollbackErr)
+				se.logPartialMove(destName, moved)
+				return errors.Join(err, fmt.Errorf("rollback moved copy %d: %w", copied.ID, rollbackErr))
+			}
+			se.logPartialMove(destName, moved)
+			return err
+		}
+		srcUIDs.AddNum(imap.UID(m.ID))
+		dstUIDs.AddNum(imap.UID(copied.ID))
+		moved = append(moved, movedMessage{sourceID: m.ID, seq: seq})
+	}
+	if len(moved) == 0 {
+		return nil
+	}
+	if err := w.WriteCopyData(&imap.CopyData{
+		UIDValidity: dstUIDV,
+		SourceUIDs:  srcUIDs,
+		DestUIDs:    dstUIDs,
+	}); err != nil {
+		return err
+	}
+	for _, item := range moved {
+		if err := w.WriteExpunge(item.seq); err != nil {
+			return err
 		}
 	}
-	return w.WriteCopyData(cd)
+	return nil
+}
+
+func (se *session) logPartialMove(destName string, moved []movedMessage) {
+	if len(moved) == 0 {
+		return
+	}
+	ids := make([]int64, 0, len(moved))
+	for _, item := range moved {
+		ids = append(ids, item.sourceID)
+	}
+	log.Printf("imap move for %s partially completed %d message(s) to %q before failure; source UIDs: %v",
+		se.email, len(moved), destName, ids)
 }

@@ -36,6 +36,14 @@ func (s *Store) UserDir(email string) string {
 	return filepath.Join(s.Root, filepath.FromSlash(email))
 }
 
+func cleanRelativePath(relpath string) (string, error) {
+	clean := filepath.Clean(filepath.FromSlash(relpath))
+	if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+		return "", fmt.Errorf("invalid relative path")
+	}
+	return clean, nil
+}
+
 // Deliver streams a message from r into tmp/, fsyncs it, and atomically renames it to new/.
 // Callers record metadata in PostgreSQL only after this method succeeds.
 func (s *Store) Deliver(email, folder string, r io.Reader) (relpath string, size int64, err error) {
@@ -93,9 +101,9 @@ func (s *Store) safeHost() string {
 
 // Open opens a message file for streaming to IMAP or POP clients.
 func (s *Store) Open(email, relpath string) (io.ReadCloser, error) {
-	clean := filepath.Clean(filepath.FromSlash(relpath))
-	if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
-		return nil, fmt.Errorf("invalid relative path")
+	clean, err := cleanRelativePath(relpath)
+	if err != nil {
+		return nil, err
 	}
 	return os.Open(filepath.Join(s.UserDir(email), clean))
 }
@@ -111,11 +119,18 @@ func (s *Store) SetSeen(email, relpath string, seen bool) (string, error) {
 
 // SyncFlags updates the Maildir info suffix to reflect \Seen and \Flagged while preserving relpath folder.
 func (s *Store) SyncFlags(email, relpath string, flags []string, syncSeen bool) (string, error) {
-	clean := filepath.Clean(filepath.FromSlash(relpath))
-	if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
-		return "", fmt.Errorf("invalid relative path")
+	clean, err := cleanRelativePath(relpath)
+	if err != nil {
+		return "", err
 	}
 	full := filepath.Join(s.UserDir(email), clean)
+	info, err := os.Lstat(full)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("message path is not a regular file")
+	}
 	dir := filepath.Dir(full)
 	name := filepath.Base(full)
 	sep := ":"
@@ -156,12 +171,18 @@ func (s *Store) SyncFlags(email, relpath string, flags []string, syncSeen bool) 
 	}
 	newName := stem + suffix
 	if newName == name {
-		return filepath.ToSlash(relpath), nil
+		return filepath.ToSlash(clean), nil
 	}
-	if err := os.Rename(full, filepath.Join(dir, newName)); err != nil {
+	dst := filepath.Join(dir, newName)
+	if _, err := os.Lstat(dst); err == nil {
+		return "", fmt.Errorf("destination path already exists: %s", filepath.ToSlash(filepath.Join(filepath.Dir(clean), newName)))
+	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	newRel, err := filepath.Rel(s.UserDir(email), filepath.Join(dir, newName))
+	if err := os.Rename(full, dst); err != nil {
+		return "", err
+	}
+	newRel, err := filepath.Rel(s.UserDir(email), dst)
 	return filepath.ToSlash(newRel), err
 }
 

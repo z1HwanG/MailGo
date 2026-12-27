@@ -28,6 +28,7 @@ import (
 	"github.com/z1HwanG/MailGo/internal/config"
 	"github.com/z1HwanG/MailGo/internal/dkim"
 	"github.com/z1HwanG/MailGo/internal/maildir"
+	"github.com/z1HwanG/MailGo/internal/mailstore"
 	"github.com/z1HwanG/MailGo/internal/notify"
 	"github.com/z1HwanG/MailGo/internal/smtpsrv"
 	"github.com/z1HwanG/MailGo/internal/store"
@@ -43,6 +44,7 @@ type Server struct {
 	cfg          config.Config
 	db           *store.DB
 	mail         *maildir.Store
+	messages     *mailstore.Service
 	backups      *backup.Service
 	inject       *smtpsrv.Injector
 	sess         *SessionStore
@@ -77,7 +79,7 @@ func (g *maildirSyncGate) due(email string, interval time.Duration) bool {
 // New builds the web server.
 func New(cfg config.Config, db *store.DB, mail *maildir.Store, backups *backup.Service, inject *smtpsrv.Injector, dkimMgr *dkim.Manager) *Server {
 	return &Server{
-		cfg: cfg, db: db, mail: mail, backups: backups, inject: inject, sess: newSessions(),
+		cfg: cfg, db: db, mail: mail, messages: mailstore.New(db, mail), backups: backups, inject: inject, sess: newSessions(),
 		dkim: dkimMgr, dns: net.DefaultResolver, notifier: notify.New(db),
 		messageViews: newMessageViewCache(messageViewCacheMaxEntries, messageViewCacheMaxBytes),
 	}
@@ -480,6 +482,7 @@ func (s *Server) syncMaildir(ctx context.Context, email string) (maildirSyncStat
 	for _, r := range rows {
 		known[r.RelPath] = r
 	}
+	seen := map[string]bool{}
 	root := s.mail.UserDir(email)
 	var errs []error
 	fail := func(syncErr error) {
@@ -502,10 +505,14 @@ func (s *Server) syncMaildir(ctx context.Context, email string) (maildirSyncStat
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
-		if strings.Contains(relSlash, "/tmp/") || strings.HasSuffix(relSlash, "/tmp") || strings.Contains(filepath.Base(relSlash), "tmp") {
+		if isMaildirTmpPath(relSlash) {
+			if strings.HasPrefix(info.Name(), ".mailgo-delete-") {
+				log.Printf("maildir orphan: staged deleted file remains for %s at %s", email, relSlash)
+			}
 			stats.Skipped++
 			return nil
 		}
+		seen[relSlash] = true
 		folder := inferFolderFromRel(relSlash)
 		if existing, ok := known[relSlash]; ok {
 			flags := maildir.FlagsFromRelPath(relSlash)
@@ -535,13 +542,28 @@ func (s *Server) syncMaildir(ctx context.Context, email string) (maildirSyncStat
 			fail(fmt.Errorf("%s: 新增邮件索引失败: %w", relSlash, err))
 			return nil
 		}
+		log.Printf("maildir orphan: indexed file without database row for %s at %s", email, relSlash)
 		stats.Indexed++
 		return nil
 	})
+	for _, row := range rows {
+		if !seen[row.RelPath] {
+			log.Printf("maildir orphan: database row %d for %s has no file at %s", row.ID, email, row.RelPath)
+		}
+	}
 	if stats.Failed > len(errs) {
 		errs = append(errs, fmt.Errorf("另有 %d 项索引操作失败", stats.Failed-len(errs)))
 	}
 	return stats, errors.Join(errs...)
+}
+
+func isMaildirTmpPath(relSlash string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(relSlash), "/") {
+		if part == "tmp" {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -1038,7 +1060,7 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	m, err := s.db.GetMessageByUID(ctx, e.email, id)
+	m, err := s.messages.GetMessage(ctx, e.email, id)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "邮件不存在"})
 		return
@@ -1055,10 +1077,8 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 	flags := m.Flags
 	if !flagSeen(flags) {
 		desiredFlags := toggleFlag(flags, `\Seen`, true)
-		if newRel, ferr := s.mail.SyncFlags(e.email, m.RelPath, desiredFlags, true); ferr != nil {
-			log.Printf("sync flags for message %d failed: %v", m.ID, ferr)
-		} else if err := s.db.UpdateMessageRelAndFlagsIfPath(ctx, e.email, m.ID, newRel, desiredFlags, m.RelPath); err != nil {
-			log.Printf("persist flags for message %d failed: %v", m.ID, err)
+		if err := s.messages.SetFlags(ctx, e.email, m, desiredFlags); err != nil {
+			log.Printf("auto mark-seen for message %d failed: %v", m.ID, err)
 		} else {
 			flags = desiredFlags
 		}
@@ -1139,7 +1159,7 @@ func (s *Server) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loadOwnedMessage(ctx context.Context, email, idStr string) (store.MessageMeta, error) {
 	id, _ := strconv.ParseInt(idStr, 10, 64)
-	return s.db.GetMessageByUID(ctx, email, id)
+	return s.messages.GetMessage(ctx, email, id)
 }
 
 func (s *Server) updateMessage(w http.ResponseWriter, r *http.Request) {
@@ -1167,20 +1187,13 @@ func (s *Server) updateMessage(w http.ResponseWriter, r *http.Request) {
 	if body.Flagged != nil {
 		flags = toggleFlag(flags, `\Flagged`, *body.Flagged)
 	}
-	rel := m.RelPath
-	newRel, ferr := s.mail.SyncFlags(e.email, rel, flags, true)
-	if ferr != nil {
-		writeErr(w, http.StatusInternalServerError, errors.New("邮件文件同步失败"))
-		return
-	}
-	rel = newRel
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := s.db.UpdateMessageRelAndFlagsIfPath(ctx, e.email, m.ID, rel, flags, m.RelPath); err != nil {
+	if err := s.messages.SetFlags(ctx, e.email, m, flags); err != nil {
 		if errors.Is(err, store.ErrMaildirPathChanged) {
 			writeErr(w, http.StatusConflict, errors.New("邮件状态已更新，请刷新后重试"))
 		} else {
-			writeErr(w, http.StatusInternalServerError, err)
+			writeErr(w, http.StatusInternalServerError, fmt.Errorf("邮件状态更新失败: %w", err))
 		}
 		return
 	}
@@ -1188,11 +1201,8 @@ func (s *Server) updateMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) moveOneMessage(ctx context.Context, email string, m store.MessageMeta, dest string) error {
-	rel, err := s.mail.MoveFile(email, m.RelPath, dest)
-	if err != nil {
-		return err
-	}
-	return s.db.MoveMessageRel(ctx, email, m.ID, dest, rel)
+	_, err := s.messages.Move(ctx, email, m, dest)
+	return err
 }
 
 func (s *Server) moveMessage(w http.ResponseWriter, r *http.Request) {
@@ -1244,12 +1254,14 @@ func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	permanent := r.URL.Query().Get("permanent") == "1" || m.Folder == "Trash"
 	if permanent {
-		rel, err := s.db.DeleteMessageByUID(ctx, e.email, m.ID)
-		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "邮件不存在"})
+		if err := s.messages.Delete(ctx, e.email, m); err != nil {
+			if errors.Is(err, store.ErrMaildirPathChanged) {
+				writeErr(w, http.StatusConflict, errors.New("邮件状态已更新，请刷新后重试"))
+			} else {
+				writeErr(w, http.StatusInternalServerError, fmt.Errorf("删除邮件失败: %w", err))
+			}
 			return
 		}
-		_ = s.mail.Remove(e.email, rel)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "permanent": true})
 		return
 	}
@@ -1281,25 +1293,15 @@ func (s *Server) batchMessages(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	switch body.Action {
 	case "read", "unread":
-		op := "add"
-		if body.Action == "unread" {
-			op = "del"
-		}
-		if err := s.db.UpdateFlagsForIDs(ctx, e.email, body.IDs, op, `\Seen`); err != nil {
+		if err := s.batchSetFlag(ctx, e.email, body.IDs, `\Seen`, body.Action == "read"); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		s.refreshFilenameFlags(ctx, e.email, body.IDs)
 	case "star", "unstar":
-		op := "add"
-		if body.Action == "unstar" {
-			op = "del"
-		}
-		if err := s.db.UpdateFlagsForIDs(ctx, e.email, body.IDs, op, `\Flagged`); err != nil {
+		if err := s.batchSetFlag(ctx, e.email, body.IDs, `\Flagged`, body.Action == "star"); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		s.refreshFilenameFlags(ctx, e.email, body.IDs)
 	case "move":
 		dest, err := validFolderName(body.Value)
 		if err != nil {
@@ -1307,23 +1309,45 @@ func (s *Server) batchMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, id := range body.IDs {
-			m, err := s.db.GetMessageByUID(ctx, e.email, id)
-			if err == nil && m.Folder != dest {
-				_ = s.moveOneMessage(ctx, e.email, m, dest)
+			m, err := s.messages.GetMessage(ctx, e.email, id)
+			if err != nil {
+				if errors.Is(err, store.ErrMessageNotFound) {
+					continue
+				}
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			if m.Folder == dest {
+				continue
+			}
+			if _, err := s.messages.Move(ctx, e.email, m, dest); err != nil {
+				log.Printf("batch move for %s message %d failed: %v", e.email, m.ID, err)
+				writeErr(w, http.StatusInternalServerError, fmt.Errorf("移动邮件失败: %w", err))
+				return
 			}
 		}
 	case "delete":
 		for _, id := range body.IDs {
-			m, err := s.db.GetMessageByUID(ctx, e.email, id)
+			m, err := s.messages.GetMessage(ctx, e.email, id)
 			if err != nil {
-				continue
+				if errors.Is(err, store.ErrMessageNotFound) {
+					continue
+				}
+				writeErr(w, http.StatusInternalServerError, err)
+				return
 			}
 			if m.Folder == "Trash" {
-				if rel, err := s.db.DeleteMessageByUID(ctx, e.email, m.ID); err == nil {
-					_ = s.mail.Remove(e.email, rel)
+				if err := s.messages.Delete(ctx, e.email, m); err != nil {
+					log.Printf("batch delete for %s message %d failed: %v", e.email, m.ID, err)
+					writeErr(w, http.StatusInternalServerError, fmt.Errorf("删除邮件失败: %w", err))
+					return
 				}
 			} else {
-				_ = s.moveOneMessage(ctx, e.email, m, "Trash")
+				if _, err := s.messages.Move(ctx, e.email, m, "Trash"); err != nil {
+					log.Printf("batch trash for %s message %d failed: %v", e.email, m.ID, err)
+					writeErr(w, http.StatusInternalServerError, fmt.Errorf("移动邮件到回收站失败: %w", err))
+					return
+				}
 			}
 		}
 	default:
@@ -1333,18 +1357,21 @@ func (s *Server) batchMessages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) refreshFilenameFlags(ctx context.Context, email string, ids []int64) {
+func (s *Server) batchSetFlag(ctx context.Context, email string, ids []int64, flag string, on bool) error {
 	for _, id := range ids {
-		m, err := s.db.GetMessageByUID(ctx, email, id)
+		m, err := s.messages.GetMessage(ctx, email, id)
 		if err != nil {
-			continue
-		}
-		if newRel, ferr := s.mail.SyncFlags(email, m.RelPath, m.Flags, true); ferr == nil && newRel != m.RelPath {
-			if err := s.db.UpdateMessageRelAndFlagsIfPath(ctx, email, m.ID, newRel, m.Flags, m.RelPath); err != nil {
-				log.Printf("refresh flags for message %d failed: %v", m.ID, err)
+			if errors.Is(err, store.ErrMessageNotFound) {
+				continue
 			}
+			return err
+		}
+		if err := s.messages.SetFlags(ctx, email, m, toggleFlag(m.Flags, flag, on)); err != nil {
+			log.Printf("batch flag update for %s message %d failed: %v", email, m.ID, err)
+			return err
 		}
 	}
+	return nil
 }
 
 func (s *Server) markReplied(w http.ResponseWriter, r *http.Request) {
@@ -1360,7 +1387,10 @@ func (s *Server) markReplied(w http.ResponseWriter, r *http.Request) {
 	flags := toggleFlag(m.Flags, `\Answered`, true)
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	_ = s.db.UpdateFlags(ctx, e.email, m.RelPath, m.Flags, flags)
+	if err := s.db.UpdateFlags(ctx, e.email, m.RelPath, m.Flags, flags); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1514,7 +1544,9 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 	if in.ReplyID > 0 {
 		if m, merr := s.db.GetMessageByUID(ctx, e.email, in.ReplyID); merr == nil {
 			flags := toggleFlag(m.Flags, `\Answered`, true)
-			_ = s.db.UpdateFlags(ctx, e.email, m.RelPath, m.Flags, flags)
+			if err := s.db.UpdateFlags(ctx, e.email, m.RelPath, m.Flags, flags); err != nil {
+				log.Printf("mark replied for %s message %d failed: %v", e.email, m.ID, err)
+			}
 		}
 	}
 	// Remove the source draft only after delivery succeeded so failures never lose it.
@@ -1559,9 +1591,9 @@ func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	// Replace the previous draft only after the new one is safely stored.
 	if in.DraftID > 0 && uint32(in.DraftID) != id {
-		if old, oerr := s.db.GetMessageByUID(ctx, e.email, in.DraftID); oerr == nil && old.Folder == "Drafts" {
-			if _, derr := s.db.DeleteMessageByUID(ctx, e.email, in.DraftID); derr == nil {
-				_ = s.mail.Remove(e.email, old.RelPath)
+		if old, oerr := s.messages.GetMessage(ctx, e.email, in.DraftID); oerr == nil && old.Folder == "Drafts" {
+			if derr := s.messages.Delete(ctx, e.email, old); derr != nil {
+				log.Printf("replace draft %d for %s failed: %v", old.ID, e.email, derr)
 			}
 		}
 	}
@@ -1572,13 +1604,12 @@ func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteDraftByID(email string, id int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	m, err := s.db.GetMessageByUID(ctx, email, id)
+	m, err := s.messages.GetMessage(ctx, email, id)
 	if err != nil || m.Folder != "Drafts" {
 		return
 	}
-	rel, err := s.db.DeleteMessageByUID(ctx, email, id)
-	if err == nil {
-		_ = s.mail.Remove(email, rel)
+	if err := s.messages.Delete(ctx, email, m); err != nil {
+		log.Printf("delete draft %d for %s failed: %v", id, email, err)
 	}
 }
 
@@ -1590,14 +1621,14 @@ func (s *Server) discardDraft(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	m, err := s.db.GetMessageByUID(ctx, e.email, id)
+	m, err := s.messages.GetMessage(ctx, e.email, id)
 	if err != nil || m.Folder != "Drafts" {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "草稿不存在"})
 		return
 	}
-	rel, err := s.db.DeleteMessageByUID(ctx, e.email, id)
-	if err == nil {
-		_ = s.mail.Remove(e.email, rel)
+	if err := s.messages.Delete(ctx, e.email, m); err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("删除草稿失败: %w", err))
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

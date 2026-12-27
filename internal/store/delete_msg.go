@@ -1,6 +1,13 @@
 package store
 
-import "context"
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+)
+
+var ErrMessageNotFound = errors.New("message not found")
 
 // DeleteMessageByUID removes a message by numeric UID and owner, returning its relative path.
 func (d *DB) DeleteMessageByUID(ctx context.Context, owner string, id int64) (string, error) {
@@ -14,6 +21,9 @@ func (d *DB) GetMessageByUID(ctx context.Context, owner string, id int64) (Messa
 	var m MessageMeta
 	err := d.Pool.QueryRow(ctx, `SELECT id, owner_email, folder, relpath, flags, size_bytes, internal_date FROM messages WHERE owner_email=$1 AND id=$2`, owner, id).
 		Scan(&m.ID, &m.OwnerEmail, &m.Folder, &m.RelPath, &m.Flags, &m.SizeBytes, &m.InternalDate)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return m, errors.Join(ErrMessageNotFound, err)
+	}
 	return m, err
 }
 
