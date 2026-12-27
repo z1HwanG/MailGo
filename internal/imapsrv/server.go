@@ -2,8 +2,6 @@
 package imapsrv
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -17,7 +15,6 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
-	"github.com/emersion/go-message/textproto"
 	"github.com/emersion/go-sasl"
 	"github.com/z1HwanG/MailGo/internal/config"
 	"github.com/z1HwanG/MailGo/internal/maildir"
@@ -625,31 +622,18 @@ func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWri
 		if err != nil {
 			return err
 		}
-		raw, err := io.ReadAll(f)
-		_ = f.Close()
+		rs, ok := f.(io.ReadSeeker)
+		if !ok {
+			_ = f.Close()
+			return fmt.Errorf("imap fetch: message file does not support seeking")
+		}
+		err = writeFetchContent(rs, rw, o)
+		closeErr := f.Close()
 		if err != nil {
 			return err
 		}
-		if o.Envelope {
-			hdr, herr := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
-			if herr == nil {
-				rw.WriteEnvelope(imapserver.ExtractEnvelope(hdr))
-			}
-		}
-		if o.BodyStructure != nil {
-			rw.WriteBodyStructure(imapserver.ExtractBodyStructure(bytes.NewReader(raw)))
-		}
-		for _, bs := range o.BodySection {
-			b := imapserver.ExtractBodySection(bytes.NewReader(raw), bs)
-			wc := rw.WriteBodySection(bs, int64(len(b)))
-			_, werr := wc.Write(b)
-			cerr := wc.Close()
-			if werr != nil {
-				return werr
-			}
-			if cerr != nil {
-				return cerr
-			}
+		if closeErr != nil {
+			return closeErr
 		}
 	}
 	return nil

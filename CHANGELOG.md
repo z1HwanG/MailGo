@@ -5,6 +5,9 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ## [Unreleased]
 
+### Changed
+- **Streaming IMAP FETCH**: `ENVELOPE`, `BODYSTRUCTURE` (and non-extended `BODY` structure), and `BODY`/`BODY.PEEK` sections (including `HEADER`, `HEADER.FIELDS`, `MIME`, `TEXT`, nested part paths, and `<offset.size>` partial ranges) now stream from Maildir instead of buffering the whole message. `BODYSTRUCTURE` counts sizes and lines while streaming, and body sections measure the exact partial length before writing the response literal.
+
 ### Fixed
 - **Webmail repeated opens with large attachments**: Parsed message views, including exact decoded attachment sizes, are reused from a bounded per-account cache while the underlying Maildir file is unchanged. Reopening a message no longer rescans or transfer-decodes its attachment bodies, while cold reads and attachment downloads keep the existing exact-size and streaming contracts.
 - **Maildir flag synchronization write-back protection**: Web and IMAP read/star updates are written back only when Maildir filename synchronization succeeds and the database path has not changed. If either condition fails, the previous state is retained. Explicit flag operations return the corresponding error, while automatic read-state updates and bulk refreshes log failures.
