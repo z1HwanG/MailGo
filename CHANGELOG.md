@@ -5,6 +5,8 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-27
+
 ### Changed
 - **Streaming IMAP FETCH**: `ENVELOPE`, `BODYSTRUCTURE` (and non-extended `BODY` structure), and `BODY`/`BODY.PEEK` sections (including `HEADER`, `HEADER.FIELDS`, `MIME`, `TEXT`, nested part paths, and `<offset.size>` partial ranges) now stream from Maildir instead of buffering the whole message. `BODYSTRUCTURE` counts sizes and lines while streaming, and body sections measure the exact partial length before writing the response literal.
 
