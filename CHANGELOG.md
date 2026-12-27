@@ -1,134 +1,134 @@
 # Changelog
 
-本项目遵循语义化版本（`vMAJOR.MINOR.PATCH`）与不可变 Git Tag 发布。
-GitHub Release 页面会由 Actions 根据自上一个 Tag 以来的 Squash 提交自动生成分类说明；本文件记录每个正式版本的重要能力与部署注意事项摘要。
+This project follows semantic versioning (`vMAJOR.MINOR.PATCH`) and immutable Git tag releases.
+GitHub Actions publishes release notes from the matching version section below and appends grouped commits since the previous tag.
 
 ## [Unreleased]
 
 ### Fixed
-- **Maildir 标志同步防回写**：Web 与 IMAP 修改已读/星标时，仅当 Maildir 文件名同步成功且数据库路径未变化才写回；失败或路径已变时保留原状态。显式标记返回对应错误，自动已读与批量刷新记录失败。
-- **初始管理员一次性引导**：`BOOTSTRAP_ADMIN_*` 仅在首次空用户库启动时创建管理员及其 INBOX（同一事务原子写入），并以持久标记防止空库重复初始化；已有用户（含老部署）、管理员被禁用/降权或删除后重启均跳过，不再自动恢复、提权或重置账号；空库未配置变量时不会写入标记，后续配置后仍可完成首次初始化。
-- **外发部分收件人临时失败**：同一域名部分收件人被临时拒收且连接仍可用时，其他收件人继续投递，确认成功的地址跳过重试。
+- **Maildir flag synchronization write-back protection**: Web and IMAP read/star updates are written back only when Maildir filename synchronization succeeds and the database path has not changed. If either condition fails, the previous state is retained. Explicit flag operations return the corresponding error, while automatic read-state updates and bulk refreshes log failures.
+- **One-time initial administrator bootstrap**: `BOOTSTRAP_ADMIN_*` creates the administrator and INBOX atomically only when the server starts with an empty user database, and a persistent marker prevents repeated initialization of an empty database. Existing deployments, disabled or demoted administrators, and deleted administrators are skipped on restart and are never restored, promoted, or reset automatically. Starting with an empty database without the variables does not write the marker, so later configuration can still complete first-time initialization.
+- **Partial temporary failures during outbound delivery**: When some recipients at the same domain are temporarily rejected while the connection remains usable, other recipients continue receiving the message, and confirmed successful addresses are excluded from retries.
 
 ## [0.0.8] - 2026-12-27
 
 ### Changed
-- **邮箱界面三栏视觉统一**：左侧栏、邮件列表与阅读区统一圆角、边框、栏间距与页面留白，整体布局层次更清晰一致。
-- **消息通知页布局修正**：统一各通知渠道卡片高度，名称、说明与状态文本单行省略且行高一致；为飞书、Telegram、钉钉等多输入框渠道补充 12px 输入行间距，修复第二个输入框紧贴上一行的问题。
+- **Unified three-pane mailbox visuals**: The sidebar, message list, and reading pane now share consistent radii, borders, spacing, and page padding for a clearer visual hierarchy.
+- **Notification page layout fixes**: Notification channel cards use consistent heights, and names, descriptions, and status text are truncated to one line with consistent line height. Multi-input channels such as Feishu, Telegram, and DingTalk receive 12px row spacing so the second input no longer touches the row above.
 
 ### Fixed
-- **SMTP 587 认证提交**：修复 `session.Auth` 签名与 go-smtp `AuthSession` 接口不匹配导致 587 STARTTLS 后 EHLO 不广播 `AUTH`、邮件客户端无法登录发信的问题；明确仅 587 submission 在完成 TLS 后提供 `PLAIN` 认证，25 入站端口及未加密明文连接均不广播、不接受 `AUTH`，并补充接口断言与 TLS/明文边界单元测试。
-- **邮箱搜索框重复清除按钮**：隐藏浏览器原生搜索框清除图标，仅保留自定义清除按钮；点击清除、按 Esc 或切换文件夹/快捷视图时统一取消搜索防抖、清空关键词并复位按钮，补充按钮无障碍名称与清空后焦点回到搜索框。
-- **消息通知页切换高度跳动**：连接说明与六个渠道字段分别改为单格网格叠放，非活动项保留占位并通过 `visibility: hidden`、`inert` 与 `aria-hidden` 对键盘、点击和读屏隐藏；切换 Bark、企业微信、钉钉、飞书、Telegram、Webhook 时说明区、名称、启用开关、首个输入、底部操作行与卡片底部始终对齐，窄屏自动按最长内容和换行撑开，同时修正顶部只列四种渠道的过时副标题。
+- **SMTP 587 authenticated submission**: Fixed the signature mismatch between `session.Auth` and the `go-smtp` `AuthSession` interface that prevented EHLO from advertising `AUTH` after STARTTLS on port 587, which blocked mail clients from authenticating. `PLAIN` authentication is now offered only on the 587 submission endpoint after TLS completes; inbound port 25 and unencrypted connections neither advertise nor accept `AUTH`. Interface assertions and TLS/plaintext boundary tests were added.
+- **Duplicate search clear buttons**: Hid the browser's native search clear icon and retained only the custom clear button. Clearing via the button, pressing Esc, or switching folders/quick views now cancels pending search debounce, clears the query, and resets the button. An accessible name and focus return to the search field were added.
+- **Notification page height jumps**: Connection hints and all six channel field groups now use stacked single-cell grids. Inactive groups remain in place but are hidden from keyboard, pointer, and screen-reader interaction with `visibility: hidden`, `inert`, and `aria-hidden`. Switching among Bark, WeCom, DingTalk, Feishu, Telegram, and Webhook keeps the hint area, name, enable switch, first input, footer actions, and card bottom aligned; narrow screens expand naturally for the longest content and wrapping. The outdated subtitle that listed only four channels was corrected.
 
 ## [0.0.7] - 2026-12-27
 
 ### Added
-- **通知渠道卡片**：消息通知改为渠道卡片选择，新增企业微信、钉钉渠道，展示动态连接说明，支持飞书/钉钉签名密钥、启用开关、名称、发送测试、取消与保存；新增删除渠道操作，删除仅清除对应渠道配置并保留其他渠道。
-- **多通知渠道并行推送**：Bark、企业微信、钉钉、飞书、Telegram 与 Webhook 六个渠道可独立配置、命名与启停并同时推送；支持保存全部渠道、测试单个渠道与测试全部已启用渠道，保留旧单渠道配置自动兼容迁移。
-- **备份计划设置**：系统概览与「备份与恢复」页复用同一组紧凑编辑控件，可直接修改自动备份间隔（支持秒/分/小时/天）、保留份数与保存；间隔 0 表示关闭自动备份，保留份数 0 表示保留全部历史备份，保存前校验空值与非负整数，两页始终读取同一份最新配置并防止重复提交。
-- **邀请码份数**：支持一键随机生成邀请码并设置可用次数，新码始终与当前有效邀请码不同且冲突校验在事务锁内完成，不会误重置旧码已用计数；管理页将邀请码可用次数与全站用户上限分组设置并常显字段标签，展示已用与剩余额度；不限次数（可用次数为 0）的邀请码同样累计已用人数，管理页显示「已用 N 人，当前不限可用次数」。
+- **Notification channel cards**: Notifications now use channel-card selection and add WeCom and DingTalk. Cards show dynamic connection hints and support Feishu/DingTalk signing secrets, enable switches, names, test sends, cancel, and save. Channel deletion removes only the selected channel's configuration while preserving the others.
+- **Parallel multi-channel notifications**: Bark, WeCom, DingTalk, Feishu, Telegram, and Webhook can each be configured, named, enabled, and triggered concurrently. The UI supports saving all channels, testing one channel, and testing all enabled channels. Legacy single-channel settings migrate automatically.
+- **Backup schedule settings**: Overview and Backup & Restore share one compact editor for auto-backup interval, retention count, and save. An interval of `0` disables automatic backups, and a retention count of `0` keeps full history. Empty and negative values are rejected, both pages read the latest persisted values, and duplicate submissions are blocked.
+- **Invite-code usage counts**: Invite codes can be generated randomly and assigned a usage limit. A newly generated code always differs from the active code, and conflict checks run under a transaction lock so an old code's used count is never reset by mistake. The admin page groups invite-code usage limits with the global user cap, keeps labels visible, and shows used and remaining capacity. Unlimited codes (`0` allowed uses) still accumulate successful registrations and show "N used; unlimited".
 
 ### Changed
-- **注册域名下拉**：注册页邮箱域名改为与前缀同排的下拉选择，显示域名开放状态。
-- **邮件正文自适应**：正文区域按剩余空间自适应高度，列表与详情布局更紧凑。
-- **侧栏布局与工作区切换**：「邮箱 / 管理」改为带语义化图标、独立成行的等宽分段按钮（仅管理员可见），置于 MailGO 品牌行下方并下推侧栏内容；原生邮箱 `<select>` 改为自定义轻量下拉（完整邮箱省略加 title、首字母头像、「我的」标识、当前勾选、键盘方向键/Esc/外部点击关闭与深色/手机适配），仅邮箱工作区展示并保留代管提示与一键返回本人邮箱，切换时中止旧列表请求并清空选择/详情/搜索结果。
-- **邮箱选择移至侧栏底部**：管理员邮箱切换控件调整至侧栏底部、邮箱空间卡片上方，文件夹列表滚动与代管提示互不干扰，仅邮箱工作区展示。
-- **管理导航与账户底栏**：桌面管理页的六项子导航以同一 DOM 移入左侧栏填补空白（语义化线性图标），手机端保留管理页内可横向滚动的管理导航及侧栏抽屉入口；邮箱空间与账户卡片固定靠左栏底部，管理页与邮箱页位置一致、短屏可滚动，空间条在代管时标注对应邮箱、用户头像颜色取自登录主账号。
-- **多端界面与管理页体验**：收紧表单、卡片与深色模式细节；小屏下非通知/备份管理表格自动切换为带字段标签的卡片布局；管理页补充加载进度与失败重试，快速切换标签或操作后重绘不会串页或丢失移动端标签；大 HTML 正文单次解析复用可见性与远程图片判断。
-- **登录页精简与等高适配**：登录页品牌区仅保留图标与 MailGO，去除背景装饰、说明、预览卡片及功能列表；登录与注册卡片统一高度，桌面与手机短屏均支持自然纵向滚动；toast 通知统一固定在右下角并适配移动端安全区。
-- **列表、计数与快捷操作优化**：优化邮箱列表展开与阅读区遮挡关系，文件夹标题旁计数徽标右对齐；账户卡片改用带图标的「修改密码」「退出」按钮；新增邮件、多选、文件夹与管理表格右键快捷菜单。
-- **星标与已读局部更新**：详情页切换星标、标为未读直接原地同步邮件列表与计数，不再整页重载闪烁或丢失滚动位置；星标筛选下取消星标就地移除对应项并更新分页与位置信息。
-- **SMTP 本地投递与 Sent 去重**：本地收件人与外部投递统一规范化并去重重复收件人，SMTP 提交与本地 Sent 副本写入优化一致性，流式保存队列副本到发件人 Sent 文件夹，减少重复解析和内存占用。
-- **IMAP 与外发队列优化**：IMAP 列表计数、IDLE 轮询和按序号/UID 区间 Fetch 改为数据库范围查询与聚合计数，避免每次全量加载文件夹邮件；外发队列按域名/中继键跟踪并发占用并排除已满通道，规范化收件人地址并去除重复地址。
-- **搜索与邮件摘要缓存**：搜索对通配符转义、去除内部路径误匹配并支持 `pg_trgm` 加速；邮件列表预览、附件标记与用户配额/邮件数统计改由数据库缓存和触发器维护，列表接口批量回填旧邮件摘要缓存并避免重复解析正文。
-- **附件展示与下载完整性**：列表与详情附件标记直接读取解析摘要，附件卡片显示完整大小（跳过附件正文解码），下载改为流式完整输出并在出错时中止记录，不再按固定 64 MiB 静默截断大附件。
-- **数据库 005 兼容迁移与可选 pg_trgm**：新增可重复执行的 `005_message_cache_stats.sql` 迁移（含 `schema_migrations` 记录与旧数据统计回填），补充消息查询、待回填缓存、域名用户与队列索引及统计触发器；自动尝试启用可选 `pg_trgm` 扩展和模糊搜索索引，数据库不支持或无权限时安全回退 SQL 查询。
-- **备份互斥与恢复安全**：手动备份与定时备份串行执行、备份文件名自动去重分配；恢复前预检压缩包路径、损坏条目、重复条目并拒绝异常文件，手动或设置变更后及时重算调度。
+- **Registration domain dropdown**: The registration form now places the email-domain dropdown beside the local-part field and shows whether each domain is open.
+- **Adaptive message body**: The message body now fills the remaining height, with tighter list and detail layouts.
+- **Sidebar layout and workspace switch**: The "Mailbox / Admin" control is now a full-width, equal-segment switch with semantic icons below the MailGO brand row and is visible only to administrators. The native mailbox `<select>` is replaced by a lightweight custom dropdown with abbreviated full addresses, title text, initial avatars, a "Mine" marker, current selection check, keyboard arrow/Esc/outside-click handling, and dark/mobile support. It appears only in the mailbox workspace, retains managed-mailbox hints and one-click return to the user's own mailbox, aborts in-flight list requests on switch, and clears selection, detail, and search results.
+- **Mailbox selector moved to the sidebar bottom**: The administrator mailbox switcher now sits at the bottom of the sidebar above the mailbox storage card, so folder scrolling and managed-mailbox hints do not interfere with it. It appears only in the mailbox workspace.
+- **Admin navigation and account footer**: The six desktop admin sub-navigation items now move into the left sidebar as the same DOM with semantic line icons, filling the unused space. Mobile keeps a horizontally scrollable admin navigation inside the admin page and remains reachable from the sidebar drawer. Mailbox storage and account cards stay aligned at the bottom-left in both workspaces, scroll on short screens, label the managed mailbox in the storage bar, and derive avatar color from the login account.
+- **Multi-device UI and admin experience**: Tightened form, card, and dark-mode details. On small screens, non-notification/backup admin tables become cards with field labels. Admin pages add loading progress and retry-on-failure handling. Fast tab switches or actions cannot render the wrong page or lose the mobile tab. Large HTML bodies reuse one parse for visibility checks and remote-image detection.
+- **Simplified login and equal-height cards**: The login brand area now keeps only the icon and MailGO, removing background decoration, explanatory copy, preview cards, and the feature list. Login and registration cards share one height and scroll naturally on short desktop and mobile screens. Toasts are fixed at the bottom-right and respect mobile safe areas.
+- **List, count, and quick-action improvements**: Improved message-list expansion and reading-pane overlap, right-aligned folder count badges, added icon buttons for Change Password and Sign Out, and added context menus for messages, multi-selection, folders, and admin tables.
+- **Local star and read-state updates**: Star and mark-unread actions now update the message list and counts in place without a full reload, flicker, or lost scroll position. Removing a star under the starred filter removes the row in place and updates pagination and position data.
+- **SMTP local delivery and Sent deduplication**: Local recipients and outbound delivery now share address normalization and duplicate removal. SMTP submission and local Sent-copy writes were made more consistent, and queued copies stream into the sender's Sent folder to reduce repeated parsing and memory use.
+- **IMAP and outbound-queue optimizations**: IMAP list counts, IDLE polling, and sequence/UID range FETCH now use database range queries and aggregate counts instead of loading an entire folder. The outbound queue tracks concurrency by domain/relay key, excludes saturated channels, normalizes recipient addresses, and removes duplicates.
+- **Search and message-summary caching**: Search escapes wildcards, avoids false matches on internal paths, and can use `pg_trgm` acceleration. Message-list previews, attachment markers, user quota, and message counts are maintained by database cache columns and triggers. The list API backfills legacy summary caches in batches and avoids reparsing bodies.
+- **Attachment display and download integrity**: List and detail attachment markers read parsed summaries directly, attachment cards show complete sizes without decoding attachment bodies, and downloads stream the complete file. Errors abort the response record instead of silently truncating large attachments at 64 MiB.
+- **Database 005 compatible migration and optional pg_trgm**: Added the repeatable `005_message_cache_stats.sql` migration with `schema_migrations` tracking and legacy-data backfill, plus message-query, pending-cache, domain/user/queue indexes and statistics triggers. MailGO tries to enable optional `pg_trgm` and fuzzy-search indexes and safely falls back to SQL queries when unsupported or unauthorized.
+- **Backup serialization and restore safety**: Manual and scheduled backups are serialized and assigned unique archive names. Restore preflight checks archive paths, corrupt entries, and duplicate entries, rejecting unsafe archives. Manual and setting changes recalculate the schedule promptly.
 
 ### Fixed
-- **管理页表单与日期显示**：修复「用户与注册」中注册审核、管理员复选框被通用表单最小宽度撑开产生大空白的问题，收紧为紧凑对齐；域名列表「添加时间」改为完整 `YYYY年M月D日` 格式。
-- **部署健康检查与自动回滚**：修复 `update.sh` 第 25 次健康检查边界误判；自动回滚前校验上一版本二进制存在且与目标版本不同，回滚时关闭自动回滚标记防止新旧版本之间循环回滚。
+- **Admin form and date display**: Fixed excessive whitespace caused by the generic form minimum width on registration-approval and administrator checkboxes in Users & Registration, and tightened alignment. The domain list's creation time now uses the complete `YYYY-MM-DD` format.
+- **Deployment health check and automatic rollback**: Fixed the off-by-one boundary in `update.sh`'s 25th health check. Automatic rollback now verifies that the previous binary exists and differs from the target, and disables the auto-rollback flag during rollback so two versions cannot bounce in a loop.
 
 ## [0.0.6] - 2026-12-26
 
 ### Changed
-- **备份恢复流式写入**：邮件恢复改为逐文件解压并原子替换，避免大型备份同时加载全部邮件正文到内存；恢复结果会准确区分成功和失败文件。
-- **外发队列并发投递**：发件池支持有限并发，并按目标域名限制同时连接数，慢速收件服务器不再阻塞整个队列。
-- **Webmail 正文渲染**：正文统一按内容自动渲染，支持 HTML 高度自适应、GBK/GB2312 解码和 8 MiB 截断提示，并修复列表与正文异步请求互相覆盖。
-- **注册域名选择**：公开注册选项返回全部已配置域名及开放状态，关闭注册时仍会展示域名并明确提示提交时会校验注册资格。
-- **界面渲染性能**：降低背景光斑和面板模糊开销，保留液态玻璃配色并改善低配设备兼容性。
+- **Streaming backup restore writes**: Message restore now extracts and atomically replaces one file at a time instead of loading all message bodies into memory, and accurately distinguishes successful and failed files.
+- **Concurrent outbound delivery**: The sender pool supports bounded concurrency and per-destination connection limits so a slow recipient server no longer blocks the entire queue.
+- **Webmail body rendering**: Bodies now render automatically by content type, support adaptive HTML height, GBK/GB2312 decoding, and an 8 MiB truncation notice, and no longer overwrite each other between asynchronous list and body requests.
+- **Registration domain selection**: The public registration-options API returns every configured domain and its open state. Closed registration still lists domains and explains that eligibility is checked on submit.
+- **UI rendering performance**: Reduced background glow and panel blur costs while retaining the liquid-glass palette and improving compatibility with lower-end devices.
 
 ### Fixed
-- **SMTP 临时故障与多收件人提交**：收件人查询和本地存储异常统一返回临时状态码 451；所有收件人先完成分类，本地邮件元数据与外发任务在同一数据库事务中提交，失败时回滚已写入的邮件文件。
-- **队列投递结果状态**：队列记录新增明确的投递结果，区分排队、投递中、等待重试、成功、部分完成、失败和历史未知；全部收件人永久拒收显示为失败，旧版本成功记录通过兼容迁移恢复正确状态。
-- **队列状态一致性**：剩余收件人、重试次数、错误信息和下次投递时间改为单次数据库更新；确认结果已持久化后才清理邮件文件。
-- **队列重试保留原文**：本地临时投递失败的收件人继续参与重试；达到自动重试上限的邮件保留原始文件，后台「重投」仍可使用。
-- **本地用户查询错误处理**：数据库查询失败时保留邮件等待重试，不再将本地收件人误判为外部地址；SMTP 收件阶段返回临时错误。
-- **队列领取与重投互斥**：队列任务使用领取令牌和租约，只有当前 Worker 能提交投递结果；进行中的任务不能被后台重投或删除，已成功投递的任务不再提供重投。
-- **队列历史收件人**：独立保存原始收件人列表，重试后仅缩小待投递名单，管理后台仍显示完整投递记录和实时状态。
-- **数据库恢复事务**：账号、域名和设置恢复统一在事务中提交，失败时不会留下部分更新。
-- **备份恢复结果误报**：邮件文件写入失败时返回不完整状态、失败数量和实际成功数量，不再报告全部恢复成功。
-- **备份完整性校验**：双向核对备份清单与压缩包条目，缺少文件、未登记文件和重复条目均会拒绝恢复。
-- **恢复后的邮件索引**：备份恢复只处理本次实际恢复的文件，并重新计算标题、发件人、大小、文件夹和标记；单封邮件完整索引成功后才计数，临时文件单独记为跳过，管理后台显示可核对的恢复与索引统计。
-- **队列空闲调度**：Worker 完成投递后立即补充空闲位置，不再等待下一轮 15 秒轮询。
+- **SMTP temporary failures and multi-recipient submission**: Recipient lookup and local-storage failures now return temporary status `451`. All recipients are classified before local metadata and outbound tasks are committed in one database transaction, and written message files are rolled back on failure.
+- **Queue delivery result states**: Queue rows now record explicit outcomes for queued, delivering, waiting retry, delivered, partial, failed, and legacy unknown. Permanent rejection of every recipient is shown as failed, and legacy successful rows are migrated to the correct state.
+- **Queue state consistency**: Remaining recipients, retry count, last error, and next delivery time are written in one database update. Message files are cleaned up only after the result is persisted.
+- **Queue retries retain original messages**: Recipients that fail local delivery temporarily remain eligible for retry. Messages that reach the automatic retry limit retain their original file, so manual Retry remains available in the admin console.
+- **Local-user lookup errors**: Database lookup failures leave messages queued for retry instead of misclassifying local recipients as external addresses, and the SMTP recipient stage returns a temporary error.
+- **Queue claim and retry mutual exclusion**: Queue jobs use claim tokens and leases so only the current worker can commit a result. In-flight jobs cannot be retried or deleted, and successfully delivered jobs cannot be retried.
+- **Historical queue recipients**: The original recipient list is stored separately. Retries shrink only the pending set while the admin console continues to show the full delivery record and live state.
+- **Database restore transactions**: Account, domain, and setting restores commit in one transaction, so failures cannot leave partial updates.
+- **False backup-restore success reports**: A message-file write failure now returns an incomplete status with failed and actual successful counts instead of reporting full success.
+- **Backup integrity validation**: Backup manifests and archive entries are checked in both directions; missing files, unlisted files, and duplicate entries cause restore rejection.
+- **Message indexing after restore**: Restore processes only files actually restored and recomputes title, sender, size, folder, and flags. A message is counted as indexed only after full indexing succeeds; temporary files are counted separately as skipped. The admin console shows verifiable restore and indexing counts.
+- **Idle queue scheduling**: Workers refill an available delivery slot immediately after completing a delivery instead of waiting for the next 15-second poll.
 
 ## [0.0.5] - 2026-12-26
 
 ### Added
-- **新邮件消息通知**：支持 Bark、飞书机器人、Telegram Bot 和通用 Webhook，管理后台「消息通知」页可配置、保存并发送测试通知；队列本地投递与 SMTP 收件均会触发通知。
-- **域名 DNS 解析检测**：管理后台「域名与 DNS」支持一键检测 MX、SPF、DKIM 和 DMARC 记录，并展示期望值与实际解析结果。
-- **DKIM 密钥管理**：支持在管理后台按域生成/轮换 2048 位 DKIM 密钥并自动获取公钥 TXT 记录。
-- **MITNC-1.1 许可证**：新增 `LICENSE` 文件与 README 协议说明。
-- **阅读器切换控件**：阅读工具栏新增「上一封 / 当前位置 / 下一封」切换胶囊，并完善 `J`/`K` 快捷键方向。
+- **New-mail notifications**: Added Bark, Feishu bot, Telegram Bot, and generic Webhook channels. The admin Notifications page can configure, save, and send test notifications. Queue local delivery and inbound SMTP both trigger notifications.
+- **Domain DNS lookup checks**: Domains & DNS can run one-click MX, SPF, DKIM, and DMARC checks and show expected versus actual values.
+- **DKIM key management**: Administrators can generate or rotate a 2048-bit DKIM key per domain and retrieve the public TXT record.
+- **MITNC-1.1 license**: Added the `LICENSE` file and license documentation in the README.
+- **Reader navigation control**: Added a Previous / Current position / Next control to the reading toolbar and corrected `J`/`K` shortcut direction.
 
 ### Changed
-- **液态玻璃前端视觉**：整体界面升级为苹果风格液态玻璃（Liquid Glass）材质，包含背景光斑、折射高光描边、玻璃卡片与弹窗，并适配深色模式和移动端。
-- **登录页重设计**：采用全新图标与左侧玻璃插画布局，注册表单改为仅填写邮箱前缀并勾选可注册域名。
-- **管理后台与邮箱切换**：管理入口移至侧边栏顶部「邮箱 / 管理」切换器，后台改为左侧子导航 + 右侧内容区的双栏布局；管理员切换邮箱卡片移至侧栏顶部，提供「代管中」标识和「返回我的邮箱」按钮。
-- **注册开关单一来源**：是否开放注册仅由「域名与 DNS」中各域名的「允许」选项决定；「用户与注册」页改为管理注册限制条件与批量开放/关闭按钮。
-- **Web 发信统一入队**：Webmail 发出的本地与外部收件人统一进入一个队列任务异步投递，本地收件人由队列 Worker 直接投递到 Maildir，避免部分投递失败导致状态不一致。
-- **项目图标**：更新应用图标、网站 favicon 与登录页品牌图标为 `icon.svg`。
+- **Liquid-glass frontend**: The interface now uses an Apple-style liquid-glass material with background glow, refraction highlights, glass cards, and dialogs, with dark-mode and mobile support.
+- **Login page redesign**: Added a new icon and left-side glass illustration layout. Registration asks only for the email local part and lets the user select an open domain.
+- **Admin console and mailbox switching**: The admin entry moved to the top sidebar Mailbox / Admin switch, and the console uses a two-column layout with left sub-navigation and right content. The administrator mailbox switcher moved to the top of the sidebar with a Managed badge and Return to My Mailbox button.
+- **Single source for registration availability**: Whether registration is open is controlled only by each domain's Allow option in Domains & DNS. Users & Registration now manages registration restrictions and bulk open/close actions.
+- **Unified webmail outbound queueing**: Webmail messages to both local and external recipients enter one queue job for asynchronous delivery. Local recipients are delivered to Maildir by the queue worker, preventing inconsistent state after partial failures.
+- **Application icon**: Updated the app icon, favicon, and login brand icon to `icon.svg`.
 
 ### Fixed
-- **邮件正文视图**：仅有纯文本的邮件在 HTML 视图下正常渲染，空 HTML 自动回退纯文本；保留邮件内安全的 `<style>` 样式并防止样式标签逃逸。
-- **HTML 发信/草稿 403**：1Panel WAF XSS 规则拦截含 HTML 正文的请求（服务器端已加白名单，不随仓库分发）。
-- **队列重复投递与卡死**：跨域部分成功后仅重试剩余未投递收件人；单个收件人 5xx 拒收仅剔除该地址，不再阻塞整批投递。
-- **草稿安全**：发送失败不再误删草稿；更新草稿改为先写入新草稿再清理旧草稿，避免草稿丢失。
-- **账户与权限安全**：禁用/待审核账号无法在 IMAP/SMTP 登录；代管邮箱时修改密码改为修改登录主账号密码；取消管理员权限、重置密码或用户改密后吊销对应旧会话；587 端口强制校验发件人与认证账号一致。
-- **反向代理 Cookie 安全**：识别 `X-Forwarded-Proto: https`，确保经 HTTPS 反向代理访问时会话 Cookie 带有 `Secure` 属性。
+- **Message body view**: Plain-text-only mail now renders correctly in HTML view, and an empty HTML part falls back to plain text. Safe `<style>` blocks are retained while style-tag escape is prevented.
+- **HTML compose/draft 403**: 1Panel WAF XSS rules blocked requests containing HTML bodies. A server-side allowlist was added and is intentionally not distributed with the repository.
+- **Duplicate delivery and queue stalls**: After a cross-domain partial success, only remaining recipients are retried. A 5xx rejection for one recipient removes only that address instead of blocking the whole batch.
+- **Draft safety**: Failed sends no longer delete drafts. Draft updates write the new draft before removing the old one to avoid draft loss.
+- **Account and permission security**: Disabled or pending accounts cannot log in through IMAP/SMTP. Changing a password while managing another mailbox changes the login account's password. Revoking administrator access, resetting a password, or changing a password invalidates affected old sessions. Port 587 now verifies that the envelope sender matches the authenticated account.
+- **Reverse-proxy cookie security**: `X-Forwarded-Proto: https` is recognized so session cookies include the `Secure` attribute when accessed through an HTTPS reverse proxy.
 
 ## [0.0.4] - 2026-12-26
 
 ### Fixed
-- **中继投递收件人规范化**：修复配置 `RELAY_HOST` 中继发信时，收件人地址若包含显示名（如 `Name <user@example.com>`）或大小写未归一导致 `RCPT TO` 失败/投递异常的问题；统一提取纯邮箱地址并转为小写后再投递，同时补充单元测试。
+- **Relay recipient normalization**: Fixed `RELAY_HOST` delivery failures when recipients included a display name such as `Name <user@example.com>` or mixed-case addresses. MailGO now extracts bare addresses and lowercases them before delivery, with unit tests.
 
 ## [0.0.3] - 2026-12-26
 
 ### Fixed
-- **投递队列重试状态持久化**：修复外发队列投递失败或成功后更新数据库状态失败时未记录日志的问题；强化重试次数、`last_error` 与下次重试时间的写入可靠性，避免任务状态不一致。
+- **Outbound retry-state persistence**: Fixed missing logs when updating the database failed after an outbound attempt. Retry count, `last_error`, and next retry time are now written more reliably to prevent inconsistent job state.
 
 ## [0.0.2] - 2026-12-26
 
 ### Added
-- **自助注册邮箱**：支持按域名开启注册、邀请码、管理员审核（`pending` 状态不可登录）、用户总数上限、保留前缀与密码复杂度限制、IP 级频率限制；登录页新增登录/注册切换。
-- **管理员邮箱切换**：管理员登录后可在侧边栏切换查看任意活跃邮箱，保留管理后台权限，支持切回主账号；账号禁用/删除或改状态时自动失效相关会话。
-- **用户状态字段（Expand-only）**：`users` 表新增 `status` 列（默认 `'active'`），支持待审核、正常、禁用状态。
-- **按域名 DKIM 密钥管理**：`domains` 表新增 `registration_enabled`、`dkim_selector`、`dkim_private_key` 列与 `settings` 表；支持每个域名独立生成/轮换 DKIM 密钥并按域签名。
-- **DNS 解析指引与检测**：管理后台新增 MX、SPF、DKIM、DMARC 解析指引一键复制与实时 DNS 检测（展示期望值与实际记录对比）。
-- **外发队列管理**：管理后台新增队列列表、投递统计、手动重投和删除失败任务功能。
+- **Self-service registration**: Added per-domain registration, invite codes, administrator approval (`pending` accounts cannot log in), a total-user cap, reserved local parts, password-complexity rules, and per-IP rate limits. The login page now switches between login and registration.
+- **Administrator mailbox switching**: Administrators can switch to any active mailbox from the sidebar without logging out, retain admin-console access, and return to the primary account. Disabling, deleting, or changing the status of an account invalidates related sessions.
+- **User status column (expand-only)**: `users.status` was added with default `'active'` to represent pending, active, and disabled states.
+- **Per-domain DKIM key management**: Added `domains.registration_enabled`, `domains.dkim_selector`, `domains.dkim_private_key`, and the `settings` table. Each domain can generate and rotate its own signing key.
+- **DNS guidance and checks**: The admin console now provides copyable MX, SPF, DKIM, and DMARC guidance and live DNS verification with expected-versus-actual results.
+- **Outbound queue management**: Added queue listing, delivery statistics, manual retry, and deletion of failed jobs.
 
 ### Changed
-- **安全加固**：Web 会话 Cookie 改为 `HttpOnly` 并启用 CSRF 校验头；公开仓库 CI 工作流权限最小化（`persist-credentials: false`、`release` 单独写权限），Gitea Actions 移除 `pull_request` 触发器。
-- **发版流程**：`AGENTS.md` 补充 Trunk-Based 分支模型、双仓同步、L1/L2/L3 三道质量门与一键触发自动发版说明。
+- **Security hardening**: Web session cookies are `HttpOnly`, and state-changing requests require a CSRF header. Public-repository CI permissions were minimized with `persist-credentials: false` and a dedicated write permission for the release job; Gitea Actions no longer uses a `pull_request` trigger.
+- **Release workflow**: `AGENTS.md` documents the trunk-based branch model, dual-remote synchronization, L1/L2/L3 quality gates, and the automated release trigger.
 
 ## [0.0.1] - 2026-12-26
 
-### 里程碑 5–6：安全阅读、Webmail 工作台与现代化前端
+### Milestones 5-6: Secure reading, Webmail workspace, and modern frontend
 
-- **Webmail 工作台**：富文本写信（`multipart/alternative`）、抄送/密送、回复全部/转发（自动剥离 Bcc）、行内快速回复；草稿手动/45 秒自动保存、垃圾箱软删除与彻底删除。
-- **邮件组织**：星标、已读/未读、自定义文件夹与移动、批量操作、分页、未读/星标快捷视图、关键词搜索。
-- **账户与管理后台**：自助修改密码与配额查看；管理后台分为概览、用户、域名与 DNS、外发队列、备份五个标签页（DNS 记录一键复制、队列重试、备份校验/恢复）。
-- **安全**：HTML 邮件沙箱渲染（禁脚本/表单/远程资源）与纯文本切换、远程图片隐私开关、CSRF 头校验、`BOOTSTRAP_ADMIN_*` 不重置已有密码。
-- **前端体验**：无 Node 构建步骤、明暗主题切换、Toast 与模态框、拖拽附件、键盘快捷键（`C`/`/`/`R`/`J`/`K`/`Esc`）、移动端自适应布局。
-- **运维与交付**：GitHub + Gitea 双仓同步；GitHub Actions 测试与不可变 Tag 构建；Gitea Actions 在 `stoke-2cpu` 上测试与编译；支持多版本目录和指定版本回滚的 `update.sh`。
+- **Webmail workspace**: Rich-text compose (`multipart/alternative`), Cc/Bcc, reply-all/forward with automatic Bcc stripping, and inline quick reply. Drafts save manually or automatically every 45 seconds; Trash supports soft and permanent deletion.
+- **Mail organization**: Stars, read/unread state, custom folders and moves, bulk actions, pagination, unread/starred quick views, and keyword search.
+- **Account and admin console**: Self-service password changes and quota visibility. The admin console provides Overview, Users, Domains & DNS, Outbound Queue, and Backups, including copyable DNS records, queue retry, backup validation, and restore.
+- **Security**: Sandboxed HTML email rendering with scripts, forms, and remote resources blocked, a plain-text switch, a remote-image privacy switch, CSRF header validation, and `BOOTSTRAP_ADMIN_*` behavior that never resets an existing password.
+- **Frontend experience**: No Node build step, light/dark themes, toasts and dialogs, drag-and-drop attachments, keyboard shortcuts (`C`/`/`/`R`/`J`/`K`/`Esc`), and responsive mobile layout.
+- **Operations and delivery**: GitHub and Gitea mirror synchronization, GitHub Actions tests and immutable tag builds, Gitea Actions tests and compilation on `stoke-2cpu`, and an `update.sh` with versioned directories and pinned-version rollback.

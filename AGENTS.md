@@ -6,6 +6,23 @@ MailGO is a self-hosted mail server written in Go (SMTP 25/587, IMAP 143/993, DK
 
 Human contributor guidance lives in `CONTRIBUTING.md`; the full agent workflow is below.
 
+## Issue-First Discovery Workflow
+
+- Whenever repository inspection, testing, review, or implementation uncovers a bug, regression, security concern, or other actionable project problem, create a GitHub Issue immediately before fixing it.
+- Search existing Issues first to avoid duplicates. If an equivalent open Issue exists, add the new evidence there instead of creating another Issue.
+- Agent-authored Issues must be written in English and include the observed problem, expected behavior, reproduction steps or concrete evidence, affected version/area, acceptance criteria, and relevant labels or milestone when known.
+- Track the fix with a short-lived branch from `main`, then open a PR whose body links the Issue with `Closes #<issue>` (or another GitHub closing keyword). Add user-visible changes to `CHANGELOG.md` under `[Unreleased]`.
+- Merge the PR with Squash Merge only after the required GitHub checks pass. Do not leave the linked Issue open after the fixing PR is merged.
+- Do not disclose security vulnerabilities in a public Issue. Follow `SECURITY.md` and use GitHub private vulnerability reporting instead.
+
+## Language Policy
+
+- All project documentation must be written in English by default, including `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, guides, architecture notes, comments in Issue/PR templates, and generated release notes.
+- All agent-authored GitHub content must be written in English: Issue titles and bodies, PR titles and bodies, review comments, discussion replies, labels, milestones, and release notes. This applies even when the user's request or source notes are in Chinese.
+- Commit messages and generated repository content must use English. Conversation with the user may remain in Chinese.
+- Additional Chinese documentation is allowed only as an explicitly supplemental translation, for example `README.zh-CN.md` or `docs/zh-CN/...`. Keep the English document as the canonical source, link translations from it, and resolve conflicts in favor of the English version.
+- Technical identifiers, commands, paths, API names, and quoted third-party content may retain their original language or spelling.
+
 ## Local Checks
 
 Run static checks only — do not start a local web preview server or open headless browsers for local UI debugging (user preference).
@@ -27,15 +44,15 @@ Run static checks only — do not start a local web preview server or open headl
 - GitHub repository settings: squash merge only, `Automatically delete head branches` enabled. `Dependabot` is enabled weekly for Go modules and GitHub Actions.
 - Line endings: `.gitattributes` forces `eol=lf` for shell scripts and text files (`*.ps1`/`*.bat` stay CRLF). Never commit CRLF shell scripts.
 
-## Autonomous Execution Triggers
+## Autonomous Execution and Release Confirmation
 
-- When the user asks to implement a change **with** phrases like `发布上线`, `完整工作流发布`, `按工作流上线`, or `deploy/release`:
-  autonomously execute the FULL chain without pausing between steps (Issue -> branch -> L1 -> PR -> L2 CI -> Squash Merge -> Gitea main sync -> L3 CI -> next version Tag -> both remotes -> GitHub Release ready -> SSH deploy -> smoke-check.sh).
+- For an implementation or fix request, autonomously execute through a merge-ready, release-ready result without pausing between routine steps: Issue -> branch -> L1 -> PR -> L2 CI -> Squash Merge -> Gitea `main` sync -> L3 CI -> release-ready changelog. The workflow stops before creating or pushing a version tag, publishing a GitHub Release, or deploying to production.
+- **Release and deployment require explicit user confirmation.** A generic request to implement, fix, review, continue, or follow the workflow does not authorize a release or deployment. After L3 passes, report the exact candidate version and ask for approval before tagging.
+- Treat an explicit instruction in the current conversation that names the release and/or deployment action and version (for example `Release and deploy v0.0.2`) as approval for those named actions. Otherwise ask for confirmation before tagging/releasing, and ask separately before production deployment unless the user explicitly approved both.
 - **Default version bump**: auto-increment the patch number from the latest `v*` tag (e.g. `v0.0.1` -> `v0.0.2`). Only increment the minor number (e.g. `v0.1.0`) if the user explicitly asks for a feature milestone/minor release or a specific tag. Never modify or re-push an existing tag.
-- Do **not** stop to ask "should I merge / tag / deploy now" when the user explicitly requested release/deployment. Run approvals only where the sandbox or platform requires them.
-- Stop at the PR stage without merging when the user says `先不要合并` / `等我确认`; merge but do not tag/deploy when the user says `先不要发版` / `不部署`.
+- Do not merge when the user asks to hold or wait for confirmation; when the user says not to release or deploy yet, merge after checks but stop before tagging, releasing, or deploying.
 - Do **not** start local servers or browser previews at any stage. GitHub web-flow GPG notices on Forgejo are informational and do not block the workflow.
-- Pause and ask the user only for: destructive DB changes (drop/rename column/table without expand-contract safety), credentials not available on the machine, or repeated CI/deploy failures that cannot be resolved safely.
+- Pause and ask the user for: required release/deployment confirmation, destructive DB changes (drop/rename column/table without expand-contract safety), credentials not available on the machine, or repeated CI/deploy failures that cannot be resolved safely.
 
 ## Dual Remotes (GitHub = Source of Truth, Gitea = Mirror + Private Runner)
 
@@ -126,12 +143,12 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
 5. Finalize `CHANGELOG.md` for the release as described in the Changelog Policy, merge that change, then sync `main` to Gitea and pass L3:
    `git checkout main && git pull origin main && git push gitea main`
    Confirm Gitea Actions run for this SHA succeeds on `stoke-2cpu`.
-6. Tag and push immutable release (`-` suffix like `-rc.1` creates a GitHub prerelease):
+6. Stop and request explicit user confirmation for the exact version. Only after confirmation, tag and push the immutable release (`-` suffix like `-rc.1` creates a GitHub prerelease):
    `git tag -a v0.0.2 -m "Release v0.0.2"`
    `git push origin v0.0.2`
    `git push gitea v0.0.2`
 7. Wait for GitHub Actions `build` on tag `v0.0.2` to succeed and create the GitHub Release with `mail-server-linux-amd64` and `checksums.txt`.
-8. Deploy that specific version on `1panel` (run explicitly over SSH):
+8. Stop and request explicit user confirmation for production deployment unless the same confirmation explicitly approved both release and deployment. Then deploy that specific version on `1panel` (run explicitly over SSH):
    `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/update.sh v0.0.2"`
    Then run smoke check:
    `ssh 1panel "/opt/1panel/apps/mailgo/mailgo/smoke-check.sh"`
