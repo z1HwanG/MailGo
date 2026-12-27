@@ -245,11 +245,11 @@ func (se *session) Status(mailbox string, options *imap.StatusOptions) (*imap.St
 func u32ptr(v uint32) *uint32 { return &v }
 
 func (s *Server) persistFlags(ctx context.Context, email string, m store.MessageMeta, flags []string) error {
-	rel := m.RelPath
-	if newRel, err := s.mail.SyncFlags(email, m.RelPath, flags, true); err == nil && newRel != "" {
-		rel = newRel
+	newRel, err := s.mail.SyncFlags(email, m.RelPath, flags, true)
+	if err != nil {
+		return err
 	}
-	return s.db.UpdateMessageRelAndFlags(ctx, email, m.ID, rel, flags)
+	return s.db.UpdateMessageRelAndFlagsIfPath(ctx, email, m.ID, newRel, flags, m.RelPath)
 }
 
 func (se *session) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {

@@ -1027,11 +1027,14 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	flags := m.Flags
 	if !flagSeen(flags) {
-		flags = toggleFlag(flags, `\Seen`, true)
-		if newRel, ferr := s.mail.SyncFlags(e.email, m.RelPath, flags, true); ferr == nil {
-			m.RelPath = newRel
+		desiredFlags := toggleFlag(flags, `\Seen`, true)
+		if newRel, ferr := s.mail.SyncFlags(e.email, m.RelPath, desiredFlags, true); ferr != nil {
+			log.Printf("sync flags for message %d failed: %v", m.ID, ferr)
+		} else if err := s.db.UpdateMessageRelAndFlagsIfPath(ctx, e.email, m.ID, newRel, desiredFlags, m.RelPath); err != nil {
+			log.Printf("persist flags for message %d failed: %v", m.ID, err)
+		} else {
+			flags = desiredFlags
 		}
-		_ = s.db.UpdateMessageRelAndFlags(ctx, e.email, m.ID, m.RelPath, flags)
 	}
 	date := m.InternalDate.UTC().Format(time.RFC3339)
 	if view.Date != "" {
@@ -1138,13 +1141,20 @@ func (s *Server) updateMessage(w http.ResponseWriter, r *http.Request) {
 		flags = toggleFlag(flags, `\Flagged`, *body.Flagged)
 	}
 	rel := m.RelPath
-	if newRel, ferr := s.mail.SyncFlags(e.email, rel, flags, true); ferr == nil {
-		rel = newRel
+	newRel, ferr := s.mail.SyncFlags(e.email, rel, flags, true)
+	if ferr != nil {
+		writeErr(w, http.StatusInternalServerError, errors.New("邮件文件同步失败"))
+		return
 	}
+	rel = newRel
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := s.db.UpdateMessageRelAndFlags(ctx, e.email, m.ID, rel, flags); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+	if err := s.db.UpdateMessageRelAndFlagsIfPath(ctx, e.email, m.ID, rel, flags, m.RelPath); err != nil {
+		if errors.Is(err, store.ErrMaildirPathChanged) {
+			writeErr(w, http.StatusConflict, errors.New("邮件状态已更新，请刷新后重试"))
+		} else {
+			writeErr(w, http.StatusInternalServerError, err)
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "flags": flags})
@@ -1303,7 +1313,9 @@ func (s *Server) refreshFilenameFlags(ctx context.Context, email string, ids []i
 			continue
 		}
 		if newRel, ferr := s.mail.SyncFlags(email, m.RelPath, m.Flags, true); ferr == nil && newRel != m.RelPath {
-			_ = s.db.UpdateMessageRelAndFlags(ctx, email, m.ID, newRel, m.Flags)
+			if err := s.db.UpdateMessageRelAndFlagsIfPath(ctx, email, m.ID, newRel, m.Flags, m.RelPath); err != nil {
+				log.Printf("refresh flags for message %d failed: %v", m.ID, err)
+			}
 		}
 	}
 }

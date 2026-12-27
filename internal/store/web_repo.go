@@ -3,11 +3,15 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+var ErrMaildirPathChanged = errors.New("maildir path changed")
 
 // CheckUserCredentials returns isAdmin, account status and error when credentials do not match.
 func (d *DB) CheckUserCredentials(ctx context.Context, email, password string) (bool, string, error) {
@@ -391,13 +395,25 @@ func (d *DB) UserQuota(ctx context.Context, email string) (int64, error) {
 	return q, err
 }
 
-// UpdateMessageRelAndFlags persists a Maildir filename change and flag update atomically by ID.
-func (d *DB) UpdateMessageRelAndFlags(ctx context.Context, owner string, id int64, newRel string, flags []string) error {
+// UpdateMessageRelAndFlagsIfPath persists flags only while the message still has the expected Maildir path.
+func (d *DB) UpdateMessageRelAndFlagsIfPath(ctx context.Context, owner string, id int64, newRel string, flags []string, expectedRel string) error {
 	if flags == nil {
 		flags = []string{}
 	}
-	_, err := d.Pool.Exec(ctx, `UPDATE messages SET relpath=$3, flags=$4 WHERE owner_email=$1 AND id=$2`, owner, id, newRel, flags)
-	return err
+	tag, err := d.Pool.Exec(ctx, `UPDATE messages SET relpath=$3, flags=$4
+		WHERE owner_email=$1 AND id=$2 AND relpath=$5`,
+		owner, id, newRel, flags, expectedRel)
+	if err != nil {
+		return err
+	}
+	return stalePathError(tag, id)
+}
+
+func stalePathError(tag pgconn.CommandTag, id int64) error {
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w for message %d", ErrMaildirPathChanged, id)
+	}
+	return nil
 }
 
 // DeleteFolderMailbox removes a custom folder's mailbox entry and its message rows.
