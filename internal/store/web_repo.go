@@ -344,28 +344,8 @@ func (d *DB) MoveMessageRel(ctx context.Context, owner string, id int64, folder,
 	if _, err := d.EnsureMailbox(ctx, owner, folder); err != nil {
 		return err
 	}
-	tx, err := d.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	var currentFolder string
-	if err := tx.QueryRow(ctx, `SELECT folder FROM messages WHERE owner_email=$1 AND id=$2 FOR UPDATE`,
-		owner, id).Scan(&currentFolder); err != nil {
-		return err
-	}
-	if currentFolder != folder {
-		if _, err := tx.Exec(ctx, `UPDATE mailboxes SET last_uid = GREATEST(last_uid, $3)
-			WHERE owner_email=$1 AND name=$2`,
-			owner, folder, id); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(ctx, `UPDATE messages SET folder=$3, relpath=$4 WHERE owner_email=$1 AND id=$2`,
-		owner, id, folder, newRel); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	_, err := d.Pool.Exec(ctx, `UPDATE messages SET folder=$3, relpath=$4 WHERE owner_email=$1 AND id=$2`, owner, id, folder, newRel)
+	return err
 }
 
 // DeleteMessagesByIDs deletes message rows and returns their relative paths.

@@ -64,14 +64,7 @@ func (d *DB) UpsertMessageIndexes(ctx context.Context, owner string, entries []M
 			if folder == "" {
 				folder = "INBOX"
 			}
-			batch.Queue(`INSERT INTO mailboxes (owner_email, name, uidvalidity, last_uid)
-				VALUES ($1,$2,$3,0)
-				ON CONFLICT (owner_email, name) DO NOTHING`, owner, folder, newUIDValidity())
 			batch.Queue(upsertMessageIndexSQL, owner, folder, entry.RelPath, entry.Sender, entry.Subject, flags, entry.SizeBytes)
-			batch.Queue(`UPDATE mailboxes SET last_uid=id
-				WHERE owner_email=$1 AND name=$2
-				  AND last_uid < (SELECT id FROM messages WHERE owner_email=$1 AND relpath=$3)`,
-				owner, folder, entry.RelPath)
 		}
 		results := tx.SendBatch(ctx, batch)
 		for i := start; i < end; i++ {

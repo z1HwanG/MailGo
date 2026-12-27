@@ -36,11 +36,6 @@ var messageCacheStatsSQL string
 //go:embed migrations/006_mailbox_uidnext.sql
 var mailboxUIDNextSQL string
 
-// MailboxUIDNextMigrationSQL exposes the embedded expand-only migration for verification.
-func MailboxUIDNextMigrationSQL() string {
-	return mailboxUIDNextSQL
-}
-
 // DB provides repositories for accounts, metadata, and the outbound queue.
 type DB struct {
 	Pool *pgxpool.Pool
@@ -150,11 +145,9 @@ func (d *DB) IsLocalUser(ctx context.Context, email string) (bool, error) {
 
 // RecordMessage registers delivered metadata after the Maildir file is on disk.
 func (d *DB) RecordMessage(ctx context.Context, owner, relpath, from string, to []string, size int64) error {
-	folder := "INBOX"
-	if idx := strings.IndexByte(relpath, '/'); idx > 0 {
-		folder = strings.TrimPrefix(relpath[:idx], ".")
-	}
-	_, err := d.InsertMessageAt(ctx, owner, folder, relpath, []string{}, size)
+	_, err := d.Pool.Exec(ctx, `INSERT INTO messages (owner_email, relpath, sender, recipients, size_bytes)
+		VALUES ($1,$2,$3,$4,$5) ON CONFLICT (owner_email, relpath) DO NOTHING`,
+		strings.ToLower(owner), relpath, from, to, size)
 	return err
 }
 
@@ -197,24 +190,12 @@ func (d *DB) CommitDelivery(ctx context.Context, messages []DeliveryMessage, out
 		if flags == nil {
 			flags = []string{}
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO mailboxes (owner_email, name, uidvalidity, last_uid)
-			VALUES ($1,$2,$3,0)
-			ON CONFLICT (owner_email, name) DO NOTHING`,
-			strings.ToLower(message.Owner), folder, newUIDValidity()); err != nil {
-			return err
-		}
 		if _, err := tx.Exec(ctx, `INSERT INTO messages
 			(owner_email, folder, relpath, sender, recipients, flags, size_bytes)
 			VALUES ($1,$2,$3,$4,$5,$6,$7)
 			ON CONFLICT (owner_email, relpath) DO NOTHING`,
 			strings.ToLower(message.Owner), folder, message.RelPath, message.Sender,
 			recipients, flags, message.SizeBytes); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE mailboxes SET last_uid=id
-			WHERE owner_email=$1 AND name=$2
-			  AND last_uid < (SELECT id FROM messages WHERE owner_email=$1 AND relpath=$3)`,
-			strings.ToLower(message.Owner), folder, message.RelPath); err != nil {
 			return err
 		}
 	}
@@ -246,18 +227,7 @@ func (d *DB) InsertMessageIndex(ctx context.Context, owner, folder, relpath stri
 	if flags == nil {
 		flags = []string{}
 	}
-	tx, err := d.Pool.Begin(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `INSERT INTO mailboxes (owner_email, name, uidvalidity, last_uid)
-		VALUES ($1,$2,$3,0)
-		ON CONFLICT (owner_email, name) DO NOTHING`,
-		owner, folder, newUIDValidity()); err != nil {
-		return false, err
-	}
-	tag, err := tx.Exec(ctx, `INSERT INTO messages
+	tag, err := d.Pool.Exec(ctx, `INSERT INTO messages
 		(owner_email, folder, relpath, sender, subject, flags, size_bytes, header_cached_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,now())
 		ON CONFLICT (owner_email, relpath) DO NOTHING`,
@@ -265,19 +235,7 @@ func (d *DB) InsertMessageIndex(ctx context.Context, owner, folder, relpath stri
 	if err != nil {
 		return false, err
 	}
-	inserted := tag.RowsAffected() == 1
-	if inserted {
-		if _, err := tx.Exec(ctx, `UPDATE mailboxes SET last_uid=id
-			WHERE owner_email=$1 AND name=$2
-			  AND last_uid < (SELECT id FROM messages WHERE owner_email=$1 AND relpath=$3)`,
-			owner, folder, relpath); err != nil {
-			return false, err
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, err
-	}
-	return inserted, nil
+	return tag.RowsAffected() == 1, nil
 }
 
 // UpdateMessageIndex refreshes all rebuildable metadata for an existing Maildir message.
