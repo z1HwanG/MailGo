@@ -3,7 +3,8 @@
 ## Before You Start
 
 - Read `AGENTS.md` for the full branch, CI, release, and security workflow.
-- For non-trivial changes, open an Issue first and describe the problem, expected behavior, and risks.
+- When inspection, testing, review, or implementation uncovers an actionable problem, open a GitHub Issue immediately in English and describe the observed behavior, expected result, evidence, and risks.
+- All project documentation and GitHub Issue/PR content are English by default. Chinese documentation is allowed only as an explicitly supplemental translation linked from the canonical English source.
 
 ## Branches and Pull Requests
 
@@ -25,6 +26,10 @@ Run the L1 static checks before pushing. Do not start local preview servers or h
 ## Changelog
 
 Add user-visible changes under `## [Unreleased]` in `CHANGELOG.md`. The release job reads the tag's matching changelog section for GitHub Release notes.
+
+## Releases and Deployment
+
+Tagging, publishing a GitHub Release, and deploying to production require explicit user confirmation. The fixing PR may be merged and verified before that confirmation, but work must stop at a release-ready commit.
 
 ## Security
 

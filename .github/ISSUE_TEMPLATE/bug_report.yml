@@ -1,36 +1,36 @@
-name: Bug 报告
-description: 报告一个 MailGO 的问题或异常行为
+name: Bug report
+description: Report a problem or unexpected behavior in MailGO
 title: "[Bug] "
 labels: ["fix"]
 body:
   - type: dropdown
     id: version
     attributes:
-      label: 发生版本
-      description: 线上当前部署的版本 Tag（可通过 ./update.sh status 查看）
+      label: Affected version
+      description: The currently deployed release tag (check with ./update.sh status)
       options:
-        - latest 正式版
-        - main 最新构建
-        - 其他版本（请在下方补充）
+        - Latest stable release
+        - Latest main build
+        - Other version (specify below)
     validations:
       required: true
   - type: textarea
     id: what-happened
     attributes:
-      label: 现象与期望行为
-      description: 实际发生了什么？原本期望怎样？
+      label: Observed and expected behavior
+      description: What happened, and what did you expect instead?
     validations:
       required: true
   - type: textarea
     id: reproduce
     attributes:
-      label: 复现步骤
+      label: Reproduction steps
       placeholder: |
-        1. 登录 Webmail ...
-        2. 执行操作 ...
+        1. Sign in to Webmail...
+        2. Perform this action...
   - type: textarea
     id: logs
     attributes:
-      label: 相关日志（注意脱敏）
-      description: 可粘贴 docker compose logs 中的相关片段，勿包含密码或邮件隐私内容。
+      label: Relevant logs (redact sensitive data)
+      description: Paste relevant docker compose logs without passwords or private mail content.
       render: shell

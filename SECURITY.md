@@ -2,11 +2,11 @@
 
 ## Reporting a Vulnerability
 
-请不要在公开 Issue、PR 或讨论中披露安全漏洞。
+Do not disclose security vulnerabilities in public Issues, PRs, or discussions.
 
-- 首选：通过 GitHub 仓库的 **Security -> Advisories -> Report a vulnerability** 私密报告：<https://github.com/z1HwanG/MailGo/security/advisories/new>
-- 如果无法使用 GitHub 私密报告，请通过维护者公开资料中的私密联系方式联系，并注明仓库名和受影响版本。
+- Preferred: use **Security -> Advisories -> Report a vulnerability** in the GitHub repository: <https://github.com/z1HwanG/MailGo/security/advisories/new>
+- If GitHub private reporting is unavailable, contact the maintainer through a private method listed in public profile information and include the repository name and affected versions.
 
-请尽量提供：受影响版本、影响范围、复现步骤或 PoC、是否已公开披露的计划。
+Please include affected versions, impact, reproduction steps or a proof of concept, and any planned public disclosure timeline.
 
-维护者确认后会评估影响、准备修复版本，并在修复发布后与报告者协调披露时间。
+After confirming the report, the maintainer will assess impact, prepare a fix, and coordinate disclosure with the reporter after the fix is released.

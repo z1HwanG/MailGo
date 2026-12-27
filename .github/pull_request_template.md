@@ -1,27 +1,27 @@
-## 变更说明
-<!-- 简要说明这个 PR 做了什么、为什么这样做 -->
+## Summary
+<!-- Briefly explain what this PR changes and why. -->
 
 Closes #
 
-## 类型与风险
-- [ ] 普通功能/修复（低风险）
-- [ ] 涉及协议变更（SMTP / IMAP，标签 `risk:protocol`）
-- [ ] 涉及数据库结构变更（标签 `risk:db`，见下方自检）
+## Type and Risk
+- [ ] Standard feature or fix (low risk)
+- [ ] Protocol change (SMTP / IMAP; label `risk:protocol`)
+- [ ] Database schema change (label `risk:db`; complete the checklist below)
 
-## 数据库 Expand-Contract 自检（仅勾选上方 `risk:db` 时填写）
-- [ ] 本版本只做增量兼容变更（新增表 / 可空列 / 带默认值列），旧版二进制仍可在新结构上运行
-- [ ] 没有在同一版本删除或重命名列；破坏性清理已拆到下一个版本
-- 回滚注意事项：
+## Database Expand-Contract Checklist (complete only when `risk:db` is selected)
+- [ ] This release contains expand-only compatible changes (new tables, nullable columns, or columns with defaults), and the previous binary still works with the new schema
+- [ ] No column is dropped or renamed in the same release; destructive cleanup is deferred to a later release
+- Rollback considerations:
 
-## 本地静态检查（L1，未启动本地预览服务或浏览器调试）
-- [ ] `gofmt -l .` 输出为空
-- [ ] `go vet ./...` 通过
-- [ ] `go test ./...` 通过
-- [ ] `node --check internal/webapi/static/app.js` 通过
+## Local Static Checks (L1; no local preview server or browser debugging)
+- [ ] `gofmt -l .` produces no output
+- [ ] `go vet ./...` passes
+- [ ] `go test ./...` passes
+- [ ] `node --check internal/webapi/static/app.js` passes
 
 ## Changelog
-- [ ] 面向用户的变化已写入 `CHANGELOG.md` 的 `[Unreleased]`
-- [ ] 仅内部变更/文档变更，无需 Changelog（请说明）：
+- [ ] User-visible changes are recorded under `[Unreleased]` in `CHANGELOG.md`
+- [ ] Internal or documentation-only change with no changelog entry required (explain):
 
-## 部署后验证点
-<!-- 列出部署到 1panel 后需要重点检查的接口、端口或页面行为 -->
+## Post-Deployment Verification
+<!-- List the endpoints, ports, or UI behavior that require special verification after deployment to 1panel. -->
