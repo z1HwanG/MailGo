@@ -2,8 +2,6 @@
 package imapsrv
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -17,7 +15,6 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
-	"github.com/emersion/go-message/textproto"
 	"github.com/emersion/go-sasl"
 	"github.com/z1HwanG/MailGo/internal/config"
 	"github.com/z1HwanG/MailGo/internal/maildir"
@@ -601,11 +598,9 @@ func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWri
 			markSeen = true
 		}
 	}
-	if markSeen && !containsFlag(flags, imap.FlagSeen) {
+	markSeenNeeded := markSeen && !containsFlag(flags, imap.FlagSeen)
+	if markSeenNeeded {
 		flags = append(flags, string(imap.FlagSeen))
-		if err := se.s.persistFlags(ctx, se.email, m, flags); err != nil {
-			log.Printf("imap auto mark-seen for %s message %d failed: %v", se.email, m.ID, err)
-		}
 	}
 	if o.Flags {
 		imf := make([]imap.Flag, len(flags))
@@ -620,39 +615,28 @@ func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWri
 	if o.RFC822Size {
 		rw.WriteRFC822Size(m.SizeBytes)
 	}
+	var contentErr error
 	if o.Envelope || o.BodyStructure != nil || len(o.BodySection) > 0 {
 		f, err := se.s.mail.Open(se.email, m.RelPath)
 		if err != nil {
-			return err
-		}
-		raw, err := io.ReadAll(f)
-		_ = f.Close()
-		if err != nil {
-			return err
-		}
-		if o.Envelope {
-			hdr, herr := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
-			if herr == nil {
-				rw.WriteEnvelope(imapserver.ExtractEnvelope(hdr))
-			}
-		}
-		if o.BodyStructure != nil {
-			rw.WriteBodyStructure(imapserver.ExtractBodyStructure(bytes.NewReader(raw)))
-		}
-		for _, bs := range o.BodySection {
-			b := imapserver.ExtractBodySection(bytes.NewReader(raw), bs)
-			wc := rw.WriteBodySection(bs, int64(len(b)))
-			_, werr := wc.Write(b)
-			cerr := wc.Close()
-			if werr != nil {
-				return werr
-			}
-			if cerr != nil {
-				return cerr
+			contentErr = err
+		} else if rs, ok := f.(io.ReadSeeker); !ok {
+			_ = f.Close()
+			contentErr = fmt.Errorf("imap fetch: message file does not support seeking")
+		} else {
+			contentErr = writeFetchContent(rs, rw, o)
+			closeErr := f.Close()
+			if contentErr == nil {
+				contentErr = closeErr
 			}
 		}
 	}
-	return nil
+	if markSeenNeeded {
+		if err := se.s.persistFlags(ctx, se.email, m, flags); err != nil {
+			log.Printf("imap auto mark-seen for %s message %d failed: %v", se.email, m.ID, err)
+		}
+	}
+	return contentErr
 }
 
 func (se *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) error {
