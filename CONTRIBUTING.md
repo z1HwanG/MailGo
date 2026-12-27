@@ -10,7 +10,7 @@
 
 - `main` is the only long-lived branch; do not create a permanent `dev` branch.
 - Use short-lived branches such as `feat/<issue>-<desc>`, `fix/<issue>-<desc>`, `refactor/<desc>`, `chore/<desc>`, or `docs/<desc>`.
-- Pull requests are Squash Merged on GitHub. Include `Closes #<issue>` in the PR body and fill in the PR template.
+- Pull requests are Squash Merged on GitHub only after explicit maintainer confirmation. Include `Closes #<issue>` in the PR body and fill in the PR template.
 - Keep each PR focused on one concern and small enough to review safely.
 
 ## Local Checks
@@ -29,7 +29,7 @@ Add user-visible changes under `## [Unreleased]` in `CHANGELOG.md`. The release 
 
 ## Releases and Deployment
 
-Tagging, publishing a GitHub Release, and deploying to production require explicit user confirmation. The fixing PR may be merged and verified before that confirmation, but work must stop at a release-ready commit.
+Agents stop after opening a CI-green PR and wait for explicit confirmation before merging. Once the merge is confirmed, the remaining release and deployment chain runs automatically by default: Squash Merge, changelog release prep, Gitea sync and L3 checks, immutable tag and GitHub Release, production deployment, and smoke verification. Use an explicit "merge only" or "do not deploy" instruction to stop at the corresponding boundary.
 
 ## Security
 
