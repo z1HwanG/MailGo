@@ -130,17 +130,15 @@ func (se *session) Select(mailbox string, options *imap.SelectOptions) (*imap.Se
 		return nil, err
 	}
 	se.selected = name
-	var maxUID imap.UID
-	for _, m := range msgs {
-		if imap.UID(m.ID) > maxUID {
-			maxUID = imap.UID(m.ID)
-		}
+	uidNext, err := se.s.db.MailboxUIDNext(ctx, se.email, name)
+	if err != nil {
+		return nil, err
 	}
 	return &imap.SelectData{
 		Flags:          []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted, imap.FlagDraft},
 		PermanentFlags: []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted, imap.FlagDraft},
 		NumMessages:    uint32(len(msgs)),
-		UIDNext:        maxUID + 1,
+		UIDNext:        imap.UID(uidNext),
 		UIDValidity:    uidValid,
 	}, nil
 }
@@ -223,20 +221,20 @@ func (se *session) Status(mailbox string, options *imap.StatusOptions) (*imap.St
 		return nil, err
 	}
 	var unseen uint32
-	var maxUID imap.UID
 	for _, m := range msgs {
 		if !containsFlag(m.Flags, imap.FlagSeen) {
 			unseen++
 		}
-		if imap.UID(m.ID) > maxUID {
-			maxUID = imap.UID(m.ID)
-		}
 	}
 	uidV, _ := se.s.db.EnsureMailbox(ctx, se.email, name)
+	uidNext, err := se.s.db.MailboxUIDNext(ctx, se.email, name)
+	if err != nil {
+		return nil, err
+	}
 	return &imap.StatusData{
 		Mailbox:     name,
 		NumMessages: u32ptr(uint32(len(msgs))),
-		UIDNext:     maxUID + 1,
+		UIDNext:     imap.UID(uidNext),
 		UIDValidity: uidV,
 		NumUnseen:   &unseen,
 	}, nil

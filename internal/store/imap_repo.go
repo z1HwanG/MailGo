@@ -33,8 +33,11 @@ type MessageMeta struct {
 func (d *DB) EnsureMailbox(ctx context.Context, owner, folder string) (uint32, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		var v uint32
-		err := d.Pool.QueryRow(ctx, `INSERT INTO mailboxes (owner_email, name, uidvalidity)
-			VALUES ($1,$2,$3) ON CONFLICT (owner_email, name) DO NOTHING
+		err := d.Pool.QueryRow(ctx, `INSERT INTO mailboxes (owner_email, name, uidvalidity, last_uid)
+			VALUES ($1,$2,$3,(SELECT COALESCE(MAX(id),0) FROM messages WHERE owner_email=$1 AND folder=$2))
+			ON CONFLICT (owner_email, name) DO UPDATE
+			   SET last_uid = GREATEST(mailboxes.last_uid,
+			       (SELECT COALESCE(MAX(id),0) FROM messages WHERE owner_email=$1 AND folder=$2))
 			RETURNING uidvalidity`, owner, folder, newUIDValidity()).Scan(&v)
 		if err == nil {
 			return v, nil
@@ -63,16 +66,26 @@ func newUIDValidity() uint32 {
 	return uint32(time.Now().Unix()%2000000000) + (v % 1000)
 }
 
-// InsertMessageAt stores a message into a named folder and returns its stable UID (row id).
-func (d *DB) InsertMessageAt(ctx context.Context, owner, folder, relpath string, flags []string, size int64) (uint32, error) {
-	if _, err := d.EnsureMailbox(ctx, owner, folder); err != nil {
+// MailboxUIDNext returns the persistent next-UID prediction for a mailbox. Existing
+// rows are backfilled from their highest stored message so older databases never report
+// a lower value after that message is deleted.
+func (d *DB) MailboxUIDNext(ctx context.Context, owner, folder string) (int64, error) {
+	var lastUID int64
+	err := d.Pool.QueryRow(ctx, `SELECT last_uid FROM mailboxes WHERE owner_email=$1 AND name=$2`,
+		owner, folder).Scan(&lastUID)
+	if err != nil {
 		return 0, err
 	}
-	if flags == nil {
-		flags = []string{}
-	}
-	var uid int64
-	err := d.Pool.QueryRow(ctx, `INSERT INTO messages (owner_email, folder, relpath, flags, size_bytes)
+	return lastUID + 1, nil
+}
+
+// InsertMessageAt stores a message into a named folder and returns its stable UID (row id).
+const insertMessageAtSQL = `WITH mailbox AS (
+		INSERT INTO mailboxes (owner_email, name, uidvalidity, last_uid)
+		VALUES ($1,$2,$3,0)
+		ON CONFLICT (owner_email, name) DO NOTHING
+	), inserted AS (
+		INSERT INTO messages (owner_email, folder, relpath, flags, size_bytes)
 		VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (owner_email, relpath) DO UPDATE SET
 			size_bytes=EXCLUDED.size_bytes,
@@ -80,7 +93,30 @@ func (d *DB) InsertMessageAt(ctx context.Context, owner, folder, relpath string,
 			has_attachment=CASE WHEN messages.size_bytes = EXCLUDED.size_bytes THEN messages.has_attachment ELSE false END,
 			summary_cached_at=CASE WHEN messages.size_bytes = EXCLUDED.size_bytes THEN messages.summary_cached_at ELSE NULL END,
 			header_cached_at=CASE WHEN messages.size_bytes = EXCLUDED.size_bytes THEN messages.header_cached_at ELSE NULL END
-		RETURNING id`, owner, folder, relpath, flags, size).Scan(&uid)
+		RETURNING id, folder
+	), backfilled AS (
+		INSERT INTO mailboxes (owner_email, name, uidvalidity, last_uid)
+		SELECT inserted.owner_email, inserted.folder, $3, inserted.id
+		  FROM inserted
+		  LEFT JOIN mailboxes AS existing ON existing.owner_email=inserted.owner_email
+		   AND existing.name=inserted.folder
+		 WHERE existing.last_uid IS NULL
+		ON CONFLICT (owner_email, name) DO NOTHING
+	)
+	UPDATE mailboxes AS m
+	   SET last_uid = inserted.id
+	  FROM inserted
+	 WHERE m.owner_email = inserted.owner_email
+	   AND m.name = inserted.folder
+	   AND m.last_uid < inserted.id
+	RETURNING inserted.id`
+
+func (d *DB) InsertMessageAt(ctx context.Context, owner, folder, relpath string, flags []string, size int64) (uint32, error) {
+	if flags == nil {
+		flags = []string{}
+	}
+	var uid int64
+	err := d.Pool.QueryRow(ctx, insertMessageAtSQL, owner, folder, newUIDValidity(), flags, size).Scan(&uid)
 	return uint32(uid), err
 }
 
