@@ -348,6 +348,21 @@ func (d *DB) MoveMessageRel(ctx context.Context, owner string, id int64, folder,
 	return err
 }
 
+// MoveMessageRelIfPath updates folder and relpath only while the row still matches
+// the source Maildir location read before the file move.
+func (d *DB) MoveMessageRelIfPath(ctx context.Context, owner string, id int64, folder, newRel, expectedFolder, expectedRel string) error {
+	if _, err := d.EnsureMailbox(ctx, owner, folder); err != nil {
+		return err
+	}
+	tag, err := d.Pool.Exec(ctx, `UPDATE messages SET folder=$3, relpath=$4
+		WHERE owner_email=$1 AND id=$2 AND folder=$5 AND relpath=$6`,
+		owner, id, folder, newRel, expectedFolder, expectedRel)
+	if err != nil {
+		return err
+	}
+	return stalePathError(tag, id)
+}
+
 // DeleteMessagesByIDs deletes message rows and returns their relative paths.
 func (d *DB) DeleteMessagesByIDs(ctx context.Context, owner string, ids []int64) ([]string, error) {
 	rows, err := d.Pool.Query(ctx, `DELETE FROM messages WHERE owner_email=$1 AND id = ANY($2::bigint[]) RETURNING relpath`, owner, ids)

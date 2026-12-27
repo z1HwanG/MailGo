@@ -276,14 +276,24 @@ func (d *DB) ListFolderMessagesByUIDRanges(ctx context.Context, owner, folder st
 // UpdateFlags applies set/add/del semantics to a message's flag slice.
 func (d *DB) UpdateFlags(ctx context.Context, owner, relpath string, current []string, next []string) error {
 	_ = current
-	_, err := d.Pool.Exec(ctx, `UPDATE messages SET flags=$3 WHERE owner_email=$1 AND relpath=$2`, owner, relpath, next)
-	return err
+	tag, err := d.Pool.Exec(ctx, `UPDATE messages SET flags=$3 WHERE owner_email=$1 AND relpath=$2`, owner, relpath, next)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrMaildirPathChanged
+	}
+	return nil
 }
 
-// DeleteMessageRow removes metadata after an EXPUNGE.
-func (d *DB) DeleteMessageRow(ctx context.Context, owner, relpath string) error {
-	_, err := d.Pool.Exec(ctx, `DELETE FROM messages WHERE owner_email=$1 AND relpath=$2`, owner, relpath)
-	return err
+// DeleteMessageRow removes metadata after a Maildir file is safely staged,
+// only while the row still has the expected path.
+func (d *DB) DeleteMessageRow(ctx context.Context, owner string, id int64, relpath string) error {
+	tag, err := d.Pool.Exec(ctx, `DELETE FROM messages WHERE owner_email=$1 AND id=$2 AND relpath=$3`, owner, id, relpath)
+	if err != nil {
+		return err
+	}
+	return stalePathError(tag, id)
 }
 
 // DistinctFolders returns folder names recorded for an owner.

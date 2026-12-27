@@ -1,10 +1,13 @@
 package maildir
 
 import (
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // EnsureFolder creates the Maildir tmp/new/cur directories for a folder.
@@ -24,9 +27,9 @@ func (s *Store) EnsureFolder(ownerEmail, folder string) error {
 
 // MoveFile moves a message file on disk into dstFolder and returns its new relative path.
 func (s *Store) MoveFile(ownerEmail, srcRel, dstFolder string) (string, error) {
-	clean := filepath.Clean(filepath.FromSlash(srcRel))
-	if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
-		return "", fmt.Errorf("invalid relative path")
+	clean, err := cleanRelativePath(srcRel)
+	if err != nil {
+		return "", err
 	}
 	if err := s.EnsureFolder(ownerEmail, dstFolder); err != nil {
 		return "", err
@@ -44,14 +47,90 @@ func (s *Store) MoveFile(ownerEmail, srcRel, dstFolder string) (string, error) {
 	if _, err := os.Stat(dstFull); err == nil {
 		dstFull = filepath.Join(dstDir, filepath.Base(clean)+".moved")
 	}
-	if err := os.Rename(srcFull, dstFull); err != nil {
-		return "", err
-	}
 	rel, err := filepath.Rel(s.UserDir(ownerEmail), dstFull)
 	if err != nil {
 		return "", err
 	}
+	dstRel := filepath.ToSlash(rel)
+	if err := s.MovePath(ownerEmail, srcRel, dstRel); err != nil {
+		return "", err
+	}
+	return dstRel, nil
+}
+
+// MovePath atomically renames one message path, preserving its exact Maildir filename.
+func (s *Store) MovePath(ownerEmail, srcRel, dstRel string) error {
+	cleanSrc, err := cleanRelativePath(srcRel)
+	if err != nil {
+		return err
+	}
+	cleanDst, err := cleanRelativePath(dstRel)
+	if err != nil {
+		return err
+	}
+	srcFull := filepath.Join(s.UserDir(ownerEmail), cleanSrc)
+	dstFull := filepath.Join(s.UserDir(ownerEmail), cleanDst)
+	if srcFull == dstFull {
+		return nil
+	}
+	if _, err := os.Lstat(srcFull); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(dstFull); err == nil {
+		return fmt.Errorf("destination path already exists: %s", filepath.ToSlash(dstRel))
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dstFull), 0o700); err != nil {
+		return err
+	}
+	return os.Rename(srcFull, dstFull)
+}
+
+// StageRemove atomically moves a message out of Maildir cur/new into tmp so it can
+// be restored if the metadata update fails.
+func (s *Store) StageRemove(ownerEmail, relpath string) (string, error) {
+	clean, err := cleanRelativePath(relpath)
+	if err != nil {
+		return "", err
+	}
+	full := filepath.Join(s.UserDir(ownerEmail), clean)
+	info, err := os.Lstat(full)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("message path is not a regular file")
+	}
+	messageDir := filepath.Dir(full)
+	boxDir := messageDir
+	if base := filepath.Base(messageDir); base == "cur" || base == "new" {
+		boxDir = filepath.Dir(messageDir)
+	}
+	tmpDir := filepath.Join(boxDir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf(".mailgo-delete-%d.P%dV%d", time.Now().UnixNano(), os.Getpid(), counter.Add(1))
+	staged := filepath.Join(tmpDir, name)
+	if err := os.Rename(full, staged); err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(s.UserDir(ownerEmail), staged)
+	if err != nil {
+		_ = os.Rename(staged, full)
+		return "", err
+	}
 	return filepath.ToSlash(rel), nil
+}
+
+// Purge permanently removes a previously staged file.
+func (s *Store) Purge(ownerEmail, relpath string) error {
+	err := s.Remove(ownerEmail, relpath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
 
 // RemoveFolder removes an entire folder directory after its messages have been removed.
@@ -82,17 +161,23 @@ func (s *Store) CopyTo(ownerEmail, srcRel, dstFolder string, flags []string) (st
 	if err != nil {
 		return "", 0, err
 	}
-	if newRel, ferr := s.SyncFlags(ownerEmail, rel, flags, true); ferr == nil {
-		rel = newRel
+	newRel, ferr := s.SyncFlags(ownerEmail, rel, flags, true)
+	if ferr != nil {
+		wrapped := fmt.Errorf("sync copied message flags: %w", ferr)
+		if removeErr := s.Remove(ownerEmail, rel); removeErr != nil {
+			log.Printf("maildir orphan: copied file %s remains after flag sync failure: %v", rel, removeErr)
+			return "", 0, errors.Join(wrapped, fmt.Errorf("remove copied file %q: %w", rel, removeErr))
+		}
+		return "", 0, wrapped
 	}
-	return rel, size, nil
+	return newRel, size, nil
 }
 
 // Remove deletes a message file from disk.
 func (s *Store) Remove(ownerEmail, relpath string) error {
-	clean := filepath.Clean(filepath.FromSlash(relpath))
-	if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
-		return fmt.Errorf("invalid relative path")
+	clean, err := cleanRelativePath(relpath)
+	if err != nil {
+		return err
 	}
 	return os.Remove(filepath.Join(s.UserDir(ownerEmail), clean))
 }
