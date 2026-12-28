@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/z1HwanG/MailGo/internal/maildir"
 )
 
 var ErrMaildirPathChanged = errors.New("maildir path changed")
@@ -45,8 +46,26 @@ func (d *DB) RestoreCoreRows(ctx context.Context, rows map[string][]map[string]a
 			if email == "" || hash == "" {
 				continue
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin, status) VALUES ($1,$2,$3,$4)
-				ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash, is_admin=EXCLUDED.is_admin, status=EXCLUDED.status`, email, hash, isAdmin, status); err != nil {
+			quota, hasQuota := positiveQuotaBytes(u["quota_bytes"])
+			if _, err := tx.Exec(ctx, `INSERT INTO users (email, password_hash, is_admin, status, quota_bytes)
+				VALUES ($1,$2,$3,$4,CASE WHEN $6::boolean THEN $5::bigint ELSE 1073741824 END)
+				ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash, is_admin=EXCLUDED.is_admin, status=EXCLUDED.status,
+				quota_bytes=CASE WHEN $6::boolean THEN $5::bigint ELSE users.quota_bytes END`,
+				email, hash, isAdmin, status, quota, hasQuota); err != nil {
+				return err
+			}
+		}
+		for _, mb := range rows["mailboxes"] {
+			owner, _ := mb["owner_email"].(string)
+			name, _ := mb["name"].(string)
+			if owner == "" || name == "" || strings.ContainsAny(owner, `/\`) || owner == "." || owner == ".." {
+				continue
+			}
+			if _, err := maildir.SanitizeFolder(name); err != nil {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO mailboxes (owner_email, name, uidvalidity) VALUES ($1,$2,$3)
+				ON CONFLICT (owner_email, name) DO NOTHING`, owner, name, newUIDValidity()); err != nil {
 				return err
 			}
 		}
@@ -80,6 +99,17 @@ func (d *DB) RestoreCoreRows(ctx context.Context, rows map[string][]map[string]a
 		}
 		return nil
 	})
+}
+
+func positiveQuotaBytes(v any) (int64, bool) {
+	var quota int64
+	switch n := v.(type) {
+	case float64:
+		quota = int64(n)
+	case int64:
+		quota = n
+	}
+	return quota, quota > 0
 }
 
 // FolderStat summarizes total and unseen message counts for one mailbox.

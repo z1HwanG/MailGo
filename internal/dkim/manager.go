@@ -13,11 +13,12 @@ type Manager struct {
 
 	mu    sync.RWMutex
 	cache map[string]*Signer
+	epoch map[string]uint64
 }
 
 // NewManager builds a domain-aware signer. load may be nil when only the static key is used.
 func NewManager(fallback *Signer, load func(domain string) (string, string, error)) *Manager {
-	return &Manager{fallback: fallback, load: load, cache: map[string]*Signer{}}
+	return &Manager{fallback: fallback, load: load, cache: map[string]*Signer{}, epoch: map[string]uint64{}}
 }
 
 func (m *Manager) signerFor(domain string) *Signer {
@@ -26,6 +27,7 @@ func (m *Manager) signerFor(domain string) *Signer {
 	}
 	m.mu.RLock()
 	s, ok := m.cache[domain]
+	gen := m.epoch[domain]
 	m.mu.RUnlock()
 	if ok {
 		return s
@@ -42,7 +44,9 @@ func (m *Manager) signerFor(domain string) *Signer {
 		return nil
 	}
 	m.mu.Lock()
-	m.cache[domain] = s
+	if m.epoch[domain] == gen {
+		m.cache[domain] = s
+	}
 	m.mu.Unlock()
 	return s
 }
@@ -99,6 +103,10 @@ func (m *Manager) Invalidate(domain string) {
 	}
 	m.mu.Lock()
 	delete(m.cache, strings.ToLower(strings.TrimSpace(domain)))
+	if m.epoch == nil {
+		m.epoch = map[string]uint64{}
+	}
+	m.epoch[strings.ToLower(strings.TrimSpace(domain))]++
 	m.mu.Unlock()
 }
 

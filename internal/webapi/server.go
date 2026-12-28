@@ -2,6 +2,7 @@
 package webapi
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"embed"
@@ -11,9 +12,11 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"mime"
 	"net"
 	"net/http"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"sort"
@@ -743,8 +746,18 @@ func parseRestoredMessagePath(relSlash string) (restoredMessage, bool) {
 	}, true
 }
 
-func (s *Server) reindexRestoredMaildir(ctx context.Context, paths []string) (maildirSyncStats, error) {
+func (s *Server) reindexRestoredMaildir(ctx context.Context, paths []string, flagRows []backup.MessageFlagRow) (maildirSyncStats, error) {
 	var stats maildirSyncStats
+	savedFlags := make(map[string]map[string][]string, len(flagRows))
+	for _, row := range flagRows {
+		if row.OwnerEmail == "" || row.RelPath == "" {
+			continue
+		}
+		if savedFlags[row.OwnerEmail] == nil {
+			savedFlags[row.OwnerEmail] = make(map[string][]string)
+		}
+		savedFlags[row.OwnerEmail][filepath.ToSlash(row.RelPath)] = row.Flags
+	}
 	grouped := map[string][]restoredMessage{}
 	for _, relPath := range paths {
 		message, ok := parseRestoredMessagePath(relPath)
@@ -807,13 +820,13 @@ func (s *Server) reindexRestoredMaildir(ctx context.Context, paths []string) (ma
 				report(fmt.Errorf("%s/%s: 读取邮件头失败: %w", email, message.relPath, err))
 				continue
 			}
-			flags := maildir.FlagsFromRelPath(message.relPath)
+			flags := mergeFlags(maildir.FlagsFromRelPath(message.relPath), savedFlags[email][message.relPath])
 			entry := store.MessageIndexEntry{
 				Folder: message.folder, RelPath: message.relPath, Flags: flags,
 				SizeBytes: info.Size(), Sender: sender, Subject: subject,
 			}
 			if existing, ok := known[message.relPath]; ok {
-				merged := refreshMaildirFlags(existing.Flags, flags)
+				merged := mergeFlags(refreshMaildirFlags(existing.Flags, flags), savedFlags[email][message.relPath])
 				entry.Flags = merged
 				if !needsRestoreIndexRefresh(existing, message.folder, info.Size(), sender, subject, merged) {
 					stats.Unchanged++
@@ -1087,12 +1100,37 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 	if view.Date != "" {
 		date = view.Date
 	}
+	if m.Folder == "Drafts" && (view.To == "" || view.Cc == "" || view.Bcc == "") {
+		hdrTo, hdrCc, hdrBcc := s.rawDraftAddressHeaders(e.email, m.RelPath)
+		if view.To == "" {
+			view.To = hdrTo
+		}
+		if view.Cc == "" {
+			view.Cc = hdrCc
+		}
+		if view.Bcc == "" {
+			view.Bcc = hdrBcc
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": m.ID, "subject": view.Subject, "from": view.From, "to": view.To, "cc": view.Cc,
 		"reply_to": view.ReplyTo, "bcc": view.Bcc, "message_id": view.MessageID, "date": date,
 		"body": view.Body, "html": view.HTML, "body_truncated": view.Truncated, "folder": m.Folder,
 		"auth": view.Auth, "attachments": view.Attachments, "flags": flags, "size": m.SizeBytes,
 	})
+}
+
+func (s *Server) rawDraftAddressHeaders(email, relPath string) (string, string, string) {
+	rc, err := s.mail.Open(email, relPath)
+	if err != nil {
+		return "", "", ""
+	}
+	defer rc.Close()
+	hdr, err := textproto.NewReader(bufio.NewReader(rc)).ReadMIMEHeader()
+	if err != nil {
+		return "", "", ""
+	}
+	return strings.TrimSpace(hdr.Get("To")), strings.TrimSpace(hdr.Get("Cc")), strings.TrimSpace(hdr.Get("Bcc"))
 }
 
 func (s *Server) downloadAttachment(w http.ResponseWriter, r *http.Request) {
@@ -1408,6 +1446,10 @@ type sendFormInput struct {
 }
 
 func (s *Server) parseSendForm(w http.ResponseWriter, r *http.Request) (sendFormInput, []outAttachment, error) {
+	return s.parseComposeForm(w, r, true)
+}
+
+func (s *Server) parseComposeForm(w http.ResponseWriter, r *http.Request, strictRecipients bool) (sendFormInput, []outAttachment, error) {
 	in := sendFormInput{}
 	var attachments []outAttachment
 	contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -1419,9 +1461,20 @@ func (s *Server) parseSendForm(w http.ResponseWriter, r *http.Request) (sendForm
 		if r.MultipartForm != nil {
 			defer r.MultipartForm.RemoveAll()
 		}
-		in.To = splitRecipients(r.FormValue("to"))
-		in.Cc = splitRecipients(r.FormValue("cc"))
-		in.Bcc = splitRecipients(r.FormValue("bcc"))
+		parseField := parseRecipientField
+		if !strictRecipients {
+			parseField = parseDraftRecipientField
+		}
+		var recipientErr error
+		if in.To, recipientErr = parseField(r.FormValue("to")); recipientErr != nil {
+			return in, nil, recipientErr
+		}
+		if in.Cc, recipientErr = parseField(r.FormValue("cc")); recipientErr != nil {
+			return in, nil, recipientErr
+		}
+		if in.Bcc, recipientErr = parseField(r.FormValue("bcc")); recipientErr != nil {
+			return in, nil, recipientErr
+		}
 		in.Subject = strings.TrimSpace(r.FormValue("subject"))
 		in.Text = r.FormValue("text")
 		in.HTML = r.FormValue("html")
@@ -1461,14 +1514,30 @@ func (s *Server) parseSendForm(w http.ResponseWriter, r *http.Request) (sendForm
 		if json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body) != nil {
 			return in, nil, errors.New("请求格式错误")
 		}
+		parseField := parseRecipientField
+		if !strictRecipients {
+			parseField = parseDraftRecipientField
+		}
 		for _, v := range body.To {
-			in.To = append(in.To, splitRecipients(v)...)
+			parsed, err := parseField(v)
+			if err != nil {
+				return in, nil, err
+			}
+			in.To = appendUniqueStrings(in.To, parsed...)
 		}
 		for _, v := range body.Cc {
-			in.Cc = append(in.Cc, splitRecipients(v)...)
+			parsed, err := parseField(v)
+			if err != nil {
+				return in, nil, err
+			}
+			in.Cc = appendUniqueStrings(in.Cc, parsed...)
 		}
 		for _, v := range body.Bcc {
-			in.Bcc = append(in.Bcc, splitRecipients(v)...)
+			parsed, err := parseField(v)
+			if err != nil {
+				return in, nil, err
+			}
+			in.Bcc = appendUniqueStrings(in.Bcc, parsed...)
 		}
 		in.Subject = strings.TrimSpace(body.Subject)
 		in.Text = body.Text
@@ -1535,6 +1604,10 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 	// Deliver without Bcc header, then save Sent copy separately so Bcc is visible to the sender only.
 	if err := s.inject.DeliverFromWeb(ctx, e.email, allRecipients, "Sent", true, false, raw); err != nil {
 		log.Printf("web send failed: %v", err)
+		if errors.Is(err, store.ErrQuotaExceeded) {
+			writeErr(w, http.StatusInsufficientStorage, err)
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, errors.New("投递失败: "+err.Error()))
 		return
 	}
@@ -1561,7 +1634,7 @@ func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	in, attachments, err := s.parseSendForm(w, r)
+	in, attachments, err := s.parseComposeForm(w, r, false)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1634,34 +1707,92 @@ func (s *Server) discardDraft(w http.ResponseWriter, r *http.Request) {
 }
 
 func splitRecipients(raw string) []string {
-	parts := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ';' || r == '\n' || r == '\r'
-	})
+	out, _ := parseRecipientField(raw)
+	return out
+}
+
+func parseRecipientField(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := splitRecipientTokens(raw)
 	out := make([]string, 0, len(parts))
 	seen := map[string]bool{}
 	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+		parsed, err := mail.ParseAddressList(part)
+		if err != nil || len(parsed) == 0 {
+			return nil, fmt.Errorf("收件人地址格式无效: %s", part)
 		}
-		var addrs []*mail.Address
-		if parsed, err := mail.ParseAddressList(part); err == nil {
-			addrs = parsed
-		} else if one, err := mail.ParseAddress(part); err == nil {
-			addrs = []*mail.Address{one}
-		}
-		if len(addrs) == 0 {
-			continue
-		}
-		for _, a := range addrs {
+		for _, a := range parsed {
 			value := strings.ToLower(strings.TrimSpace(a.Address))
 			if value != "" && strings.Contains(value, "@") && !seen[value] {
 				seen[value] = true
 				out = append(out, value)
+			} else if value == "" || !strings.Contains(value, "@") {
+				return nil, fmt.Errorf("收件人地址格式无效: %s", part)
 			}
 		}
 	}
-	return out
+	return out, nil
+}
+
+func splitRecipientTokens(raw string) []string {
+	var parts []string
+	start, angle, quote, escaped := 0, 0, false, false
+	for i, r := range raw {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if r == '\\' && quote {
+			escaped = true
+			continue
+		}
+		if r == '"' {
+			quote = !quote
+			continue
+		}
+		if quote {
+			continue
+		}
+		switch r {
+		case '<':
+			angle++
+		case '>':
+			if angle > 0 {
+				angle--
+			}
+		case ',', ';', '\n', '\r':
+			if angle == 0 {
+				if p := strings.TrimSpace(raw[start:i]); p != "" {
+					parts = append(parts, p)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if p := strings.TrimSpace(raw[start:]); p != "" {
+		parts = append(parts, p)
+	}
+	return parts
+}
+
+func appendUniqueStrings(dst []string, values ...string) []string {
+	seen := make(map[string]bool, len(dst)+len(values))
+	for _, s := range dst {
+		seen[s] = true
+	}
+	for _, s := range values {
+		if !seen[s] {
+			seen[s] = true
+			dst = append(dst, s)
+		}
+	}
+	return dst
+}
+
+func parseDraftRecipientField(raw string) ([]string, error) {
+	return splitRecipientTokens(raw), nil
 }
 
 func (s *Server) adminStats(w http.ResponseWriter, r *http.Request) {
@@ -1752,6 +1883,23 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("请求格式错误"))
 		return
 	}
+	if body.QuotaMB != nil {
+		if !validQuotaMB(*body.QuotaMB) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "邮箱配额必须是大于 0 且未溢出的整数 MB"})
+			return
+		}
+	}
+	if body.Status != nil {
+		status := strings.ToLower(strings.TrimSpace(*body.Status))
+		if status != "active" && status != "pending" && status != "disabled" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "账号状态无效"})
+			return
+		}
+		if email == e.account && status != "active" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能禁用当前登录的账号"})
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if body.IsAdmin != nil {
@@ -1789,14 +1937,6 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Status != nil {
 		status := strings.ToLower(strings.TrimSpace(*body.Status))
-		if status != "active" && status != "pending" && status != "disabled" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "账号状态无效"})
-			return
-		}
-		if email == e.account && status != "active" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能禁用当前登录的账号"})
-			return
-		}
 		if err := s.db.SetUserStatus(ctx, email, status); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -1805,13 +1945,17 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			s.sess.dropByAccount(email)
 		}
 	}
-	if body.QuotaMB != nil && *body.QuotaMB > 0 {
+	if body.QuotaMB != nil {
 		if err := s.db.UpdateUserQuota(ctx, email, *body.QuotaMB*1024*1024); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func validQuotaMB(mb int64) bool {
+	return mb > 0 && mb <= math.MaxInt64/(1024*1024)
 }
 
 func (s *Server) adminDeleteUser(w http.ResponseWriter, r *http.Request) {
@@ -1861,13 +2005,20 @@ func (s *Server) adminCreateDomain(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	if s.dkim != nil {
+		s.dkim.Invalidate(domain)
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) adminDeleteDomain(w http.ResponseWriter, r *http.Request) {
-	if err := s.db.DeleteDomain(r.Context(), r.PathValue("domain")); err != nil {
+	domain := strings.ToLower(strings.TrimSpace(r.PathValue("domain")))
+	if err := s.db.DeleteDomain(r.Context(), domain); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	if s.dkim != nil {
+		s.dkim.Invalidate(domain)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -2028,6 +2179,12 @@ func (s *Server) adminRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.restoreMu.Unlock()
+	releaseBackupGate, err := s.backups.AcquireRestore(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	defer releaseBackupGate()
 
 	if _, err := s.backups.Verify(name); err != nil {
 		log.Printf("backup restore %s rejected: verify failed: %v", name, err)
@@ -2038,6 +2195,12 @@ func (s *Server) adminRestore(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("backup restore %s rejected: read core rows failed: %v", name, err)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取备份失败: " + err.Error()})
+		return
+	}
+	flagRows, err := s.backups.ReadMessageFlags(name)
+	if err != nil {
+		log.Printf("backup restore %s rejected: read message flags failed: %v", name, err)
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取邮件标志失败: " + err.Error()})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
@@ -2061,7 +2224,22 @@ func (s *Server) adminRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stats, restoreErr := stage.Commit(ctx)
-	indexStats, indexErr := s.reindexRestoredMaildir(ctx, stats.RestoredPaths)
+	var mailboxErrs []error
+	for _, mb := range rows["mailboxes"] {
+		owner, _ := mb["owner_email"].(string)
+		folder, _ := mb["name"].(string)
+		if owner == "" || folder == "" || strings.ContainsAny(owner, `/\`) || owner == "." || owner == ".." {
+			continue
+		}
+		if _, err := maildir.SanitizeFolder(folder); err != nil {
+			mailboxErrs = append(mailboxErrs, err)
+			continue
+		}
+		if err := s.mail.EnsureFolder(owner, folder); err != nil {
+			mailboxErrs = append(mailboxErrs, err)
+		}
+	}
+	indexStats, indexErr := s.reindexRestoredMaildir(ctx, stats.RestoredPaths, flagRows)
 	// Restored settings may change the backup interval or retention; wake the scheduler
 	// only after the Maildir and index are settled so it cannot start mid-restore.
 	if s.backups != nil {
@@ -2077,7 +2255,7 @@ func (s *Server) adminRestore(w http.ResponseWriter, r *http.Request) {
 			restoredUsers++
 		}
 	}
-	restoreFailure := errors.Join(restoreErr, indexErr)
+	restoreFailure := errors.Join(append([]error{restoreErr, indexErr}, mailboxErrs...)...)
 	response := map[string]any{
 		"ok": true, "restored_users": restoredUsers,
 		"restored_files": stats.FilesRestored, "failed_files": stats.FilesFailed,

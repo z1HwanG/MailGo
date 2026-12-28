@@ -1095,10 +1095,9 @@ $('nextPageBtn').onclick = () => {
 };
 
 // --- Reading messages ---
+let openMessageSeq = 0;
 async function openMessage(id) {
-  if (state.folder === 'Drafts' && !state.quickView && !state.query) {
-    return openDraft(Number(id));
-  }
+  const seq = ++openMessageSeq;
   const scrollBox = document.querySelector('#msgDetail .detail-scroll');
   if (scrollBox) scrollBox.scrollTop = 0;
   state.selectedId = Number(id);
@@ -1112,7 +1111,11 @@ async function openMessage(id) {
   $('msgDetail').setAttribute('aria-busy', 'true');
   try {
     const m = await api('/api/messages/' + id);
-    if (state.selectedId !== Number(id)) return;
+    if (seq !== openMessageSeq || state.selectedId !== Number(id)) return;
+    if (state.folder === 'Drafts' && !state.quickView && m.folder === 'Drafts') {
+      await openDraft(Number(id), m);
+      return;
+    }
     state.currentMsg = m;
     const posIdx = state.messages.findIndex((item) => item.id === m.id);
     $('msgPositionText').textContent = posIdx >= 0 ? `${posIdx + 1} / ${state.messages.length}` : `${state.messages.length} 封`;
@@ -1159,10 +1162,11 @@ async function openMessage(id) {
       loadFolders().catch(() => {});
     }
   } catch (e) {
+    if (seq !== openMessageSeq) return;
     if (state.selectedId === Number(id)) closeCurrentDetail();
     toast(e.message, 'error');
   } finally {
-    if (state.selectedId === Number(id)) {
+    if (seq === openMessageSeq && state.selectedId === Number(id)) {
       $('msgDetail').classList.remove('detail-loading');
       $('msgDetail').removeAttribute('aria-busy');
     }
@@ -1360,16 +1364,55 @@ function closeCurrentDetail() {
 }
 
 // --- Reply / Forward / Quick Reply ---
-function replyAddress(m, all = false) {
-  const target = m.reply_to || m.from || '';
-  const addrs = [target];
-  if (all && m.to) {
-    m.to.split(',').map((s) => s.trim()).forEach((a) => {
-      const em = a.includes('<') ? (a.match(/<([^>]+)>/) || [])[1] : a;
-      if (em && em.toLowerCase() !== state.email.toLowerCase() && !addrs.some((x) => x.includes(em))) addrs.push(a);
-    });
+function addressEmailOf(s) {
+  const text = String(s || '').trim();
+  const match = text.match(/<([^<>]+)>\s*$/);
+  return (match ? match[1] : text).trim().toLowerCase();
+}
+
+function splitAddressInput(raw) {
+  const out = [];
+  let cur = '', quote = false, angle = 0, escaped = false;
+  for (const ch of String(raw || '')) {
+    if (escaped) { cur += ch; escaped = false; continue; }
+    if (ch === '\\' && quote) { cur += ch; escaped = true; continue; }
+    if (ch === '"') quote = !quote;
+    if (!quote) {
+      if (ch === '<') angle++;
+      if (ch === '>' && angle > 0) angle--;
+      if (angle === 0 && (ch === ',' || ch === ';' || ch === '\n' || ch === '\r')) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        continue;
+      }
+    }
+    cur += ch;
   }
-  return addrs.join(', ');
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function replyAllFields(m) {
+  const self = (state.email || '').toLowerCase();
+  const seen = new Set();
+  const addUnique = (list, raw) => {
+    const email = addressEmailOf(raw);
+    if (email && email !== self && !seen.has(email)) {
+      seen.add(email);
+      list.push(raw);
+    }
+  };
+  const to = [];
+  addUnique(to, m.reply_to || m.from || '');
+  splitAddressInput(m.to).forEach((a) => addUnique(to, a));
+  const cc = [];
+  splitAddressInput(m.cc).forEach((a) => addUnique(cc, a));
+  return { to: to.join(', '), cc: cc.join(', ') };
+}
+
+function replyAddress(m, all = false) {
+  if (all) return replyAllFields(m).to;
+  return (m.reply_to || m.from || '').trim();
 }
 
 function quoteBlock(m, forward = false) {
@@ -1391,14 +1434,22 @@ function replyToMessage(mode = 'reply') {
   const m = state.currentMsg;
   if (!m) return;
   if (mode === 'forward') {
+    const seq = ++openMessageSeq;
     const q = quoteBlock(m, true);
-    openCompose({ to: '', subject: 'Fwd: ' + (m.subject || ''), text: q.text, html: '<div></div>' + q.html, is_html: true, replyId: m.id });
+    loadMessageAttachmentFiles(m).then((files) => {
+      if (seq !== openMessageSeq) return;
+      openCompose({ to: '', subject: 'Fwd: ' + (m.subject || ''), text: q.text, html: '<div></div>' + q.html, is_html: true, replyId: m.id, files });
+    }).catch((e) => {
+      if (seq === openMessageSeq) toast('转发附件读取失败，已取消本次转发：' + e.message, 'error', 5000);
+    });
     return;
   }
   const q = quoteBlock(m, false);
   const subj = (m.subject || '').replace(/^(Re|回复)[:：]\s*/i, '');
+  const all = mode === 'replyAll' ? replyAllFields(m) : { cc: '' };
   openCompose({
     to: replyAddress(m, mode === 'replyAll'),
+    cc: all.cc,
     subject: 'Re: ' + subj,
     text: q.text,
     html: '<div></div>' + q.html,
@@ -1447,6 +1498,9 @@ const COMPOSE_INPUT_IDS = ['toInput', 'ccInput', 'bccInput', 'subjectInput', 'bo
 const COMPOSE_CONTROL_IDS = ['attachInput', 'saveDraftBtn', 'togglePlainCompose'];
 
 function openCompose(opts = {}) {
+  openMessageSeq++;
+  $('msgDetail').classList.remove('detail-loading');
+  $('msgDetail').removeAttribute('aria-busy');
   clearInterval(state.autoSaveTimer);
   composeFiles = opts.files ? [...opts.files] : [];
   state.compose = {
@@ -1461,6 +1515,7 @@ function openCompose(opts = {}) {
     pendingSave: null,
     pendingTransition: null,
     locked: false,
+    attachmentsReady: opts.attachmentsReady !== false,
   };
   resetComposeControls();
   $('composeTitle').textContent = opts.title || (state.compose.draftId ? '编辑草稿' : '写邮件');
@@ -1573,7 +1628,7 @@ $('composeModal').addEventListener('click', (e) => { if (e.target === $('compose
 
 function hasComposeContent() {
   const text = state.compose && state.compose.isHTML ? $('bodyRichInput').innerText : $('bodyInput').value;
-  return !!($('toInput').value.trim() || $('subjectInput').value.trim() || text.trim() || composeFiles.length);
+  return !!($('toInput').value.trim() || $('ccInput').value.trim() || $('bccInput').value.trim() || $('subjectInput').value.trim() || text.trim() || composeFiles.length);
 }
 
 function addComposeFiles(fileList) {
@@ -1594,8 +1649,21 @@ function addComposeFiles(fileList) {
 function renderComposeAttachments() {
   $('attachList').innerHTML = composeFiles.map((f, i) => `<span class="attach-pill"><span>${esc(f.name)}</span><span class="muted">(${formatBytes(f.size)})</span><button type="button" data-rmatt="${i}" title="移除">✕</button></span>`).join('');
   document.querySelectorAll('[data-rmatt]').forEach((btn) => {
-    btn.onclick = () => { composeFiles.splice(Number(btn.dataset.rmatt), 1); renderComposeAttachments(); };
+    btn.onclick = () => { composeFiles.splice(Number(btn.dataset.rmatt), 1); markComposeEdited(); renderComposeAttachments(); };
   });
+}
+
+async function loadMessageAttachmentFiles(m) {
+  const list = m.attachments || [];
+  if (!list.length) return [];
+  const files = [];
+  for (const a of list) {
+    const res = await fetch(`/api/messages/${m.id}/attachments/${a.index}`, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`附件「${a.filename}」下载失败 (${res.status})`);
+    const blob = await res.blob();
+    files.push(new File([blob], a.filename || 'attachment', { type: a.content_type || blob.type || 'application/octet-stream' }));
+  }
+  return files;
 }
 
 $('attachInput').onchange = () => addComposeFiles([...$('attachInput').files]);
@@ -1632,6 +1700,10 @@ function buildComposeForm() {
 
 async function saveDraft(silent = false, options = {}) {
   if (!state.compose || (state.compose.pendingTransition && !options.allowDuringTransition)) return null;
+  if (state.compose.attachmentsReady === false) {
+    if (!silent) toast('原草稿附件尚未完整加载，已阻止保存以避免丢失附件', 'error', 5000);
+    return null;
+  }
   if (state.compose.pendingSave) return state.compose.pendingSave;
   if (!hasComposeContent()) {
     if (!silent) toast('草稿内容为空，未保存', 'info');
@@ -1755,28 +1827,36 @@ async function sendComposeMessage() {
 
 $('sendBtn').onclick = () => sendComposeMessage().catch(() => {});
 
-async function openDraft(id) {
+async function openDraft(id, preloaded) {
+  const seq = preloaded ? openMessageSeq : ++openMessageSeq;
   try {
-    const m = await api('/api/messages/' + id);
+    const m = preloaded || await api('/api/messages/' + id);
+    if (seq !== openMessageSeq) return;
+    if (m.folder && m.folder !== 'Drafts') return;
+    const files = await loadMessageAttachmentFiles(m);
+    if (seq !== openMessageSeq) return;
     openCompose({
       draftId: id,
       title: '编辑草稿',
-      to: parseAddrStrings(m.to).join(', '),
-      cc: m.cc || '',
-      bcc: m.bcc || '',
+      to: splitAddressInput(m.to).join(', '),
+      cc: splitAddressInput(m.cc).join(', '),
+      bcc: splitAddressInput(m.bcc).join(', '),
       subject: m.subject || '',
       text: m.body || '',
       html: m.html || '',
       forcePlain: !m.html,
+      files,
+      attachmentsReady: true,
     });
-  } catch (e) { toast(e.message, 'error'); }
+  } catch (e) {
+    if (seq === openMessageSeq) toast('草稿加载失败，已阻止打开以避免覆盖原草稿：' + e.message, 'error', 5000);
+  }
 }
 
 $('saveDraftBtn').onclick = () => saveDraft(false).catch(() => {});
 
 function parseAddrStrings(s) {
-  if (!s) return [];
-  return s.split(',').map((x) => x.trim()).filter(Boolean);
+  return splitAddressInput(s);
 }
 
 // --- Admin console ---
@@ -2116,10 +2196,16 @@ async function renderAdminUsers(ctx = currentAdminRun) {
           ],
         });
         if (!vals) return;
+        const quotaRaw = String(vals[1] ?? '').trim();
+        const quotaMB = Number(quotaRaw);
+        if (!quotaRaw || !Number.isSafeInteger(quotaMB) || quotaMB <= 0 || quotaMB > Math.floor(Number.MAX_SAFE_INTEGER / 1048576)) {
+          toast('邮箱配额需为大于 0 的整数 MB，且不能超过服务端 int64 字节范围', 'error');
+          return;
+        }
         try {
           await api('/api/admin/users/' + encodeURIComponent(em), {
             method: 'PATCH',
-            body: { 'password': vals[0] || '', quota_mb: Number(vals[1]) || 0, is_admin: !!vals[2] },
+            body: { 'password': vals[0] || '', quota_mb: quotaMB, is_admin: !!vals[2] },
           });
           toast('用户信息已更新');
           reloadAdminTab('users');

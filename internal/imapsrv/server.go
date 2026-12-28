@@ -256,16 +256,11 @@ func (se *session) Append(mailbox string, r imap.LiteralReader, options *imap.Ap
 			flags = append(flags, string(f))
 		}
 	}
-	rel, size, err := se.s.mail.Deliver(se.email, name, r)
+	uidV, m, err := se.s.messages.Append(ctx, se.email, name, r, flags)
 	if err != nil {
 		return nil, err
 	}
-	uid, err := se.s.db.InsertMessageAt(ctx, se.email, name, rel, flags, size)
-	if err != nil {
-		return nil, err
-	}
-	uidV, _ := se.s.db.EnsureMailbox(ctx, se.email, name)
-	return &imap.AppendData{UIDValidity: uidV, UID: imap.UID(uid)}, nil
+	return &imap.AppendData{UIDValidity: uidV, UID: imap.UID(m.ID)}, nil
 }
 
 func (se *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
@@ -387,12 +382,23 @@ func (se *session) expunge(ctx context.Context, w expungeResponseWriter, uids *i
 	if err != nil {
 		return err
 	}
+	set := uids
+	if set != nil && set.Dynamic() {
+		if len(msgs) == 0 {
+			return nil
+		}
+		resolved := imap.UIDSet(*set)
+		for _, r := range resolveUIDRanges(resolved, uint32(msgs[len(msgs)-1].ID)) {
+			resolved.AddRange(imap.UID(r.Start), imap.UID(r.Stop))
+		}
+		set = &resolved
+	}
 	// Walk in reverse so expunging higher sequence numbers never shifts lower ones.
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
 		match := uids == nil
 		if uids != nil {
-			match = uids.Contains(imap.UID(m.ID))
+			match = set.Contains(imap.UID(m.ID))
 		}
 		if match && containsFlag(m.Flags, imap.FlagDeleted) {
 			if err := se.s.messages.Delete(ctx, se.email, m); err != nil {
@@ -410,9 +416,12 @@ func (se *session) expunge(ctx context.Context, w expungeResponseWriter, uids *i
 func (se *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria, options *imap.SearchOptions) (*imap.SearchData, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	msgs, err := se.s.messages.ListFolderMessages(ctx, se.email, se.selected)
 	if err != nil {
 		return nil, err
+	}
+	if len(msgs) > 0 && searchCriteriaDynamic(criteria) {
+		criteria = resolveSearchCriteria(criteria, uint32(len(msgs)), uint32(msgs[len(msgs)-1].ID))
 	}
 	var seqSet imap.SeqSet
 	var uidSet imap.UIDSet
@@ -429,6 +438,83 @@ func (se *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria
 		data.All = uidSet
 	}
 	return data, nil
+}
+
+func seqDynamic(sets []imap.SeqSet) bool {
+	for _, s := range sets {
+		if s.Dynamic() {
+			return true
+		}
+	}
+	return false
+}
+
+func searchCriteriaDynamic(c *imap.SearchCriteria) bool {
+	if seqDynamic(c.SeqNum) || uidDynamic(c.UID) {
+		return true
+	}
+	for i := range c.Not {
+		if searchCriteriaDynamic(&c.Not[i]) {
+			return true
+		}
+	}
+	for i := range c.Or {
+		if searchCriteriaDynamic(&c.Or[i][0]) || searchCriteriaDynamic(&c.Or[i][1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func uidDynamic(sets []imap.UIDSet) bool {
+	for _, s := range sets {
+		if s.Dynamic() {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveSearchCriteria(c *imap.SearchCriteria, maxSeq, maxUID uint32) *imap.SearchCriteria {
+	resolved := *c
+	if seqDynamic(c.SeqNum) {
+		seqNum := make([]imap.SeqSet, len(c.SeqNum))
+		for i, original := range c.SeqNum {
+			if !original.Dynamic() {
+				seqNum[i] = original
+				continue
+			}
+			var set imap.SeqSet
+			for _, r := range resolveSeqRanges(original, maxSeq) {
+				set.AddRange(uint32(r.Start), uint32(r.Stop))
+			}
+			seqNum[i] = set
+		}
+		resolved.SeqNum = seqNum
+	}
+	if uidDynamic(c.UID) {
+		uid := make([]imap.UIDSet, len(c.UID))
+		for i, original := range c.UID {
+			if !original.Dynamic() {
+				uid[i] = original
+				continue
+			}
+			var set imap.UIDSet
+			for _, r := range resolveUIDRanges(original, maxUID) {
+				set.AddRange(imap.UID(r.Start), imap.UID(r.Stop))
+			}
+			uid[i] = set
+		}
+		resolved.UID = uid
+	}
+	for i := range resolved.Not {
+		resolved.Not[i] = *resolveSearchCriteria(&resolved.Not[i], maxSeq, maxUID)
+	}
+	for i := range resolved.Or {
+		resolved.Or[i][0] = *resolveSearchCriteria(&resolved.Or[i][0], maxSeq, maxUID)
+		resolved.Or[i][1] = *resolveSearchCriteria(&resolved.Or[i][1], maxSeq, maxUID)
+	}
+	return &resolved
 }
 
 func matchCriteria(m store.MessageMeta, seq uint32, c *imap.SearchCriteria) bool {
@@ -450,6 +536,16 @@ func matchCriteria(m store.MessageMeta, seq uint32, c *imap.SearchCriteria) bool
 	for _, nf := range c.NotFlag {
 		if containsFlag(m.Flags, nf) {
 			return false
+		}
+	}
+	for i := range c.Not {
+		if matchCriteria(m, seq, &c.Not[i]) {
+			return false
+		}
+	}
+	for i := range c.Or {
+		if matchCriteria(m, seq, &c.Or[i][0]) || matchCriteria(m, seq, &c.Or[i][1]) {
+			return true
 		}
 	}
 	return true
@@ -584,6 +680,35 @@ func normalizeMessageRanges(ranges []store.MessageRange) []store.MessageRange {
 	return merged
 }
 
+// resolveDynamicNumSet rewrites a standalone `*` in a sequence/UID set to the
+// largest sequence number or UID in the selected mailbox at execution time.
+func resolveDynamicNumSet(numSet imap.NumSet, msgs []store.MessageMeta) imap.NumSet {
+	if len(msgs) == 0 {
+		return nil
+	}
+	switch ns := numSet.(type) {
+	case imap.SeqSet:
+		if !ns.Dynamic() {
+			return ns
+		}
+		var resolved imap.SeqSet
+		for _, r := range resolveSeqRanges(ns, uint32(len(msgs))) {
+			resolved.AddRange(uint32(r.Start), uint32(r.Stop))
+		}
+		return resolved
+	case imap.UIDSet:
+		if !ns.Dynamic() {
+			return ns
+		}
+		var resolved imap.UIDSet
+		for _, r := range resolveUIDRanges(ns, uint32(msgs[len(msgs)-1].ID)) {
+			resolved.AddRange(imap.UID(r.Start), imap.UID(r.Stop))
+		}
+		return resolved
+	}
+	return numSet
+}
+
 func (se *session) fetchOne(ctx context.Context, rw *imapserver.FetchResponseWriter, m store.MessageMeta, o *imap.FetchOptions) (err error) {
 	defer func() {
 		if cerr := rw.Close(); err == nil {
@@ -661,6 +786,7 @@ func (se *session) applyStoreFlags(ctx context.Context, numSet imap.NumSet, flag
 	if err != nil {
 		return nil, err
 	}
+	numSet = resolveDynamicNumSet(numSet, msgs)
 	var changedSeqs []uint32
 	for i, m := range msgs {
 		seq := uint32(i + 1)
@@ -735,11 +861,12 @@ func (se *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error)
 }
 
 func (se *session) copyMatching(ctx context.Context, numSet imap.NumSet, destName string) (*imap.CopyData, error) {
-	msgs, err := se.s.db.ListFolderMessages(ctx, se.email, se.selected)
+	msgs, err := se.s.messages.ListFolderMessages(ctx, se.email, se.selected)
 	if err != nil {
 		return nil, err
 	}
-	dstUIDV, err := se.s.db.EnsureMailbox(ctx, se.email, destName)
+	numSet = resolveDynamicNumSet(numSet, msgs)
+	dstUIDV, err := se.s.messages.EnsureMailbox(ctx, se.email, destName)
 	if err != nil {
 		return nil, err
 	}
@@ -756,16 +883,13 @@ func (se *session) copyMatching(ctx context.Context, numSet imap.NumSet, destNam
 		if !ok {
 			continue
 		}
-		rel, size, err := se.s.mail.CopyTo(se.email, m.RelPath, destName, m.Flags)
+		copied, err := se.s.messages.Copy(ctx, se.email, m, destName)
 		if err != nil {
 			log.Printf("imap copy for %s message %d failed: %v", se.email, m.ID, err)
-			continue
+			return nil, err
 		}
-		newUID, err := se.s.db.InsertMessageAt(ctx, se.email, destName, rel, m.Flags, size)
-		if err == nil {
-			srcUIDs.AddNum(imap.UID(m.ID))
-			dstUIDs.AddNum(imap.UID(newUID))
-		}
+		srcUIDs.AddNum(imap.UID(m.ID))
+		dstUIDs.AddNum(imap.UID(copied.ID))
 	}
 	return &imap.CopyData{UIDValidity: dstUIDV, SourceUIDs: srcUIDs, DestUIDs: dstUIDs}, nil
 }
@@ -791,6 +915,7 @@ func (se *session) move(ctx context.Context, w moveResponseWriter, numSet imap.N
 	if err != nil {
 		return err
 	}
+	numSet = resolveDynamicNumSet(numSet, msgs)
 	dstUIDV, err := se.s.messages.EnsureMailbox(ctx, se.email, destName)
 	if err != nil {
 		return err

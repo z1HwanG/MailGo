@@ -1,11 +1,25 @@
 package webapi
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/z1HwanG/MailGo/internal/backup"
+	"github.com/z1HwanG/MailGo/internal/maildir"
 	"github.com/z1HwanG/MailGo/internal/store"
 )
+
+func TestRestoreFlagMergeAndFilenameStandardFlags(t *testing.T) {
+	if got := maildir.FlagsFromRelPath("INBOX/cur/m:2,RSTD"); !reflect.DeepEqual(got, []string{`\Seen`, `\Answered`, `\Deleted`, `\Draft`}) {
+		t.Fatalf("standard filename flags = %v", got)
+	}
+	saved := []backup.MessageFlagRow{{OwnerEmail: "a@example.com", RelPath: "INBOX/cur/m", Flags: []string{`\Answered`, `\Flagged`}}}
+	got := mergeFlags(mergeFlags(maildir.FlagsFromRelPath("INBOX/cur/m:2,S"), saved[0].Flags), saved[0].Flags)
+	if !reflect.DeepEqual(got, []string{`\Seen`, `\Answered`, `\Flagged`}) {
+		t.Fatalf("merged restore flags = %v", got)
+	}
+}
 
 func TestParseRestoredMessagePath(t *testing.T) {
 	cases := []struct {

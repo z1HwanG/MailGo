@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"reflect"
@@ -140,6 +141,71 @@ func TestQueueResultOutcomes(t *testing.T) {
 				t.Fatalf("cleanup = %v, want %v", cleanup, wantCleanup)
 			}
 		})
+	}
+}
+
+func TestPartialRetryRetainsPermanentReasonWithoutDuplicatingIt(t *testing.T) {
+	// Use the same text shape as a temporary RCPT error from deliverBatchRecipients.
+	first := buildQueueResult(
+		store.QueueItem{},
+		1,
+		[]string{"temp@example.com"},
+		map[string]bool{},
+		map[string]string{"perm@example.com": "SMTP error 550: mailbox unavailable"},
+		errors.New("temp@example.com: SMTP error 450: try later"),
+	)
+	if first.Outcome != "retrying" || !first.HadPermanentFailure {
+		t.Fatalf("first result = %+v, want retrying with permanent failure", first)
+	}
+	if !strings.Contains(first.LastError, "perm@example.com: SMTP error 550: mailbox unavailable") {
+		t.Fatalf("first LastError = %q, missing permanent rejection", first.LastError)
+	}
+	if strings.Contains(first.LastError, "450") {
+		t.Fatalf("first LastError = %q, temporary failure must not be retained", first.LastError)
+	}
+
+	retryItem := store.QueueItem{
+		Recipients:          first.Recipients,
+		Attempts:            first.Attempts,
+		LastError:           first.LastError,
+		Outcome:             first.Outcome,
+		HadDelivery:         first.HadDelivery,
+		HadPermanentFailure: first.HadPermanentFailure,
+	}
+	final := buildQueueResult(
+		retryItem,
+		2,
+		nil,
+		map[string]bool{"temp@example.com": true},
+		map[string]string{},
+		nil,
+	)
+	if !final.Done || final.Outcome != "partial" || !final.HadPermanentFailure {
+		t.Fatalf("final result = %+v, want done partial", final)
+	}
+	if final.LastError != first.LastError {
+		t.Fatalf("final LastError = %q, want %q", final.LastError, first.LastError)
+	}
+	if count := strings.Count(final.LastError, "550: mailbox unavailable"); count != 1 {
+		t.Fatalf("permanent reason count = %d in %q, want 1", count, final.LastError)
+	}
+	if strings.Contains(final.LastError, "450") {
+		t.Fatalf("final LastError = %q, temporary failure must not be retained", final.LastError)
+	}
+}
+
+func TestMergePermanentErrorTextPreservesSemicolonsAndDeduplicates(t *testing.T) {
+	existing := "perm@example.com: SMTP error 550: first; detail"
+	got := mergePermanentErrorText(
+		existing,
+		"other@example.com: SMTP error 554: second; detail",
+	)
+	want := existing + "; other@example.com: SMTP error 554: second; detail"
+	if got != want {
+		t.Fatalf("merged permanent errors = %q, want %q", got, want)
+	}
+	if duplicate := mergePermanentErrorText(got, existing); duplicate != got {
+		t.Fatalf("duplicate permanent history = %q, want %q", duplicate, got)
 	}
 }
 

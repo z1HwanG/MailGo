@@ -207,10 +207,21 @@ func buildQueueResult(it store.QueueItem, attempts int, remaining []string, deli
 	hadDelivery := it.HadDelivery || priorPartial || len(delivered) > 0
 	hadPermanentFailure := it.HadPermanentFailure || priorPartial || len(permFailed) > 0
 	done, retrySecs, outcome := queueResult(remaining, attempts, hadDelivery, hadPermanentFailure)
+	var lastError string
+	if len(permFailed) > 0 {
+		lastError = combineErrText(nil, permFailed)
+		if it.HadPermanentFailure || priorPartial {
+			lastError = mergePermanentErrorText(it.LastError, lastError)
+		}
+	} else if it.HadPermanentFailure || priorPartial {
+		lastError = it.LastError
+	} else {
+		lastError = combineErrText(deliveryErr, nil)
+	}
 	return store.QueueResult{
 		Recipients:          remaining,
 		Attempts:            attempts,
-		LastError:           combineErrText(deliveryErr, permFailed),
+		LastError:           lastError,
 		Done:                done,
 		RetrySecs:           retrySecs,
 		Outcome:             outcome,
@@ -244,6 +255,21 @@ func combineErrText(err error, permFailed map[string]string) string {
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, "; ")
+}
+
+func mergePermanentErrorText(existing, current string) string {
+	existing = strings.TrimSpace(existing)
+	current = strings.TrimSpace(current)
+	if existing == "" {
+		return current
+	}
+	if current == "" || strings.Contains(existing, current) {
+		return existing
+	}
+	if strings.Contains(current, existing) {
+		return current
+	}
+	return existing + "; " + current
 }
 
 func retryDelay(attempts int) int {
@@ -505,7 +531,7 @@ func deliverBatchRecipients(session deliverySession, spoolPath string, recipient
 		}
 		var smtpErr *smtpclient.SMTPError
 		isSMTPError := errors.As(rcptErr, &smtpErr)
-		if isSMTPError && smtpErr.Code >= 500 && smtpErr.Code < 600 {
+		if isSMTPError && isPermanentSMTPError(smtpErr) {
 			permFailed[rcpt] = rcptErr.Error()
 			rejectedHere = true
 			continue
@@ -535,6 +561,12 @@ func deliverBatchRecipients(session deliverySession, spoolPath string, recipient
 	defer f.Close()
 	wc, err := session.Data()
 	if err != nil {
+		if smtpErr, ok := permanentSMTPError(err); ok {
+			for _, rcpt := range accepted {
+				permFailed[rcpt] = smtpErr.Error()
+			}
+			return errors.Join(tempErrs...)
+		}
 		tempErrs = append(tempErrs, err)
 		return errors.Join(tempErrs...)
 	}
@@ -549,9 +581,27 @@ func deliverBatchRecipients(session deliverySession, spoolPath string, recipient
 	}
 	_ = session.Quit()
 	if err != nil {
+		if smtpErr, ok := permanentSMTPError(err); ok {
+			for _, rcpt := range accepted {
+				permFailed[rcpt] = smtpErr.Error()
+			}
+			return errors.Join(tempErrs...)
+		}
 		tempErrs = append(tempErrs, err)
 	}
 	return errors.Join(tempErrs...)
+}
+
+func permanentSMTPError(err error) (*smtpclient.SMTPError, bool) {
+	var smtpErr *smtpclient.SMTPError
+	if !errors.As(err, &smtpErr) || !isPermanentSMTPError(smtpErr) {
+		return nil, false
+	}
+	return smtpErr, true
+}
+
+func isPermanentSMTPError(err *smtpclient.SMTPError) bool {
+	return err != nil && err.Code >= 500 && err.Code < 600
 }
 
 func domainOf(addr string) string {

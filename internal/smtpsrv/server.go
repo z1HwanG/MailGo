@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -23,10 +24,18 @@ import (
 	"github.com/z1HwanG/MailGo/internal/store"
 )
 
+const maxMessageBytes = 25 << 20
+
+type smtpStore interface {
+	CheckPassword(ctx context.Context, email, password string) bool
+	IsLocalUser(ctx context.Context, email string) (bool, error)
+	CommitDelivery(ctx context.Context, messages []store.DeliveryMessage, outbound *store.DeliveryEnqueue) error
+}
+
 // Server runs inbound SMTP (25) and authenticated submission (587).
 type Server struct {
 	cfg      config.Config
-	db       *store.DB
+	db       smtpStore
 	mail     *maildir.Store
 	spoolDir string
 	tlsCfg   *tls.Config
@@ -64,7 +73,10 @@ func (s *Server) newSMTPServer(submission bool) *smtp.Server {
 	srv := smtp.NewServer(&backend{s: s, submission: submission})
 	srv.Domain = s.cfg.Hostname
 	srv.MaxRecipients = 50
-	srv.MaxMessageBytes = 25 << 20
+	// go-smtp checks its byte limit before parsing the end-of-DATA marker, so a
+	// limit of exactly 25 MiB rejects a message that ends at the boundary.
+	// Keep go-smtp's reader unlimited and enforce the exact boundary in Data.
+	srv.MaxMessageBytes = 0
 	srv.ReadTimeout = 2 * time.Minute
 	srv.WriteTimeout = 2 * time.Minute
 	srv.TLSConfig = s.tlsCfg
@@ -156,6 +168,9 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 	if s.b.submission && from != "" && !strings.EqualFold(from, s.authed) {
 		return &smtp.SMTPError{Code: 553, Message: "Envelope sender must match authenticated user"}
 	}
+	if opts != nil && opts.Size > maxMessageBytes {
+		return smtp.ErrDataTooLarge
+	}
 	s.from = from
 	s.rcpts = nil
 	return nil
@@ -198,12 +213,15 @@ func (s *session) Data(r io.Reader) error {
 		return temporarySMTPError("create spool file", err)
 	}
 	spoolPath := f.Name()
-	_, err = io.Copy(f, io.LimitReader(r, 25<<20))
+	_, err = copyMessageLimited(f, r, maxMessageBytes)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		_ = os.Remove(spoolPath)
+		if errors.Is(err, smtp.ErrDataTooLarge) {
+			return smtp.ErrDataTooLarge
+		}
 		return temporarySMTPError("write spool file", err)
 	}
 	defer os.Remove(spoolPath)
@@ -410,6 +428,17 @@ func writeSpoolFile(path string, data []byte) error {
 		_ = os.Remove(path)
 	}
 	return err
+}
+
+func copyMessageLimited(dst io.Writer, src io.Reader, limit int64) (int64, error) {
+	n, err := io.Copy(dst, io.LimitReader(src, limit+1))
+	if err != nil {
+		return n, err
+	}
+	if n > limit {
+		return n, smtp.ErrDataTooLarge
+	}
+	return n, nil
 }
 
 func temporarySMTPError(operation string, err error) error {
