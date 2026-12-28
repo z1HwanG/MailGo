@@ -5,6 +5,8 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ## [Unreleased]
 
+## [0.0.10] - 2026-12-28
+
 ### Changed
 - **Webmail local-delivery quotas**: `POST /api/send` now enforces each local recipient's mailbox quota using current usage, pending queue reservations, and the actual MIME size. Delivery at the quota boundary succeeds, while an over-quota message fails with HTTP 507 before enqueue; self-sends reserve both the Inbox and Sent copies.
 
