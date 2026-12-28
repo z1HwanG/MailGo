@@ -19,9 +19,13 @@ Run the L1 static checks before pushing. Do not start local preview servers or h
 
 - `gofmt -l .` (output must be empty)
 - `go vet ./...`
-- `go test ./...`
+- `go test -count=1 ./...`
 - `node --check internal/webapi/static/app.js`
+- `node internal/webapi/tests/app.test.js`
+- `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the resulting binary after verification)
 - `git diff --check`
+
+GitHub Actions runs the Go suite with the race detector (`go test -race -count=1 ./...`). Gitea Actions runs the non-race suite with `-count=1` and cross-compiles the Linux amd64 binary.
 
 ## Changelog
 
