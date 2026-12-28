@@ -71,6 +71,9 @@ func TestDeliverBatchRecipients(t *testing.T) {
 	permErr := &smtpclient.SMTPError{Code: 550, Message: "mailbox unavailable"}
 	noUserErr := &smtpclient.SMTPError{Code: 550, Message: "no user"}
 	tooLargeErr := &smtpclient.SMTPError{Code: 552, Message: "too large"}
+	dataPermErr := &smtpclient.SMTPError{Code: 552, Message: "message too large"}
+	transactionFailedErr := &smtpclient.SMTPError{Code: 554, Message: "transaction failed"}
+	dataTempErr := &smtpclient.SMTPError{Code: 450, Message: "try data later"}
 	cases := []struct {
 		name            string
 		recipients      []string
@@ -161,6 +164,16 @@ func TestDeliverBatchRecipients(t *testing.T) {
 			wantErrContains: []string{"421"},
 		},
 		{
+			name:          "permanent DATA command error rejects accepted recipients",
+			recipients:    []string{"one@example.com", "two@example.com"},
+			dataErr:       dataPermErr,
+			wantDataCalls: 1,
+			wantPermFailed: map[string]string{
+				"one@example.com": dataPermErr.Error(),
+				"two@example.com": dataPermErr.Error(),
+			},
+		},
+		{
 			name:            "DATA write error keeps pending",
 			recipients:      []string{"one@example.com", "two@example.com"},
 			writeErr:        errors.New("broken pipe"),
@@ -178,6 +191,31 @@ func TestDeliverBatchRecipients(t *testing.T) {
 			wantRemaining: []string{"one@example.com", "two@example.com"},
 			wantErrIs:     io.ErrUnexpectedEOF,
 			wantQuitCalls: 1,
+		},
+		{
+			name:            "temporary DATA response keeps pending",
+			recipients:      []string{"one@example.com", "two@example.com"},
+			closeErr:        dataTempErr,
+			wantDataCalls:   1,
+			wantWritten:     raw,
+			wantRemaining:   []string{"one@example.com", "two@example.com"},
+			wantErrContains: []string{"450", "try data later"},
+			wantQuitCalls:   1,
+		},
+		{
+			name:          "permanent DATA response preserves temporary RCPT failure",
+			recipients:    []string{"one@example.com", "temp@example.com", "two@example.com"},
+			rcptErrs:      map[string]error{"temp@example.com": tempErr},
+			closeErr:      transactionFailedErr,
+			wantDataCalls: 1,
+			wantWritten:   raw,
+			wantPermFailed: map[string]string{
+				"one@example.com": transactionFailedErr.Error(),
+				"two@example.com": transactionFailedErr.Error(),
+			},
+			wantRemaining:   []string{"temp@example.com"},
+			wantErrContains: []string{"temp@example.com", "450"},
+			wantQuitCalls:   1,
 		},
 	}
 

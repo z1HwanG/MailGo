@@ -5,6 +5,24 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ## [Unreleased]
 
+### Changed
+- **Webmail local-delivery quotas**: `POST /api/send` now enforces each local recipient's mailbox quota using current usage, pending queue reservations, and the actual MIME size. Delivery at the quota boundary succeeds, while an over-quota message fails with HTTP 507 before enqueue; self-sends reserve both the Inbox and Sent copies.
+
+### Fixed
+- **Draft attachment persistence**: reopening a draft now restores its attachments, subsequent saves and sends keep them, removing an attachment marks the draft dirty, and forwarding includes the original attachments or reports a loading error.
+- **Reply-all Cc handling**: Reply-all now populates the original Cc recipients while excluding the current account and deduplicating addresses.
+- **Quoted recipient display names**: Webmail and the send API now preserve commas inside quoted display names and reject unparseable recipients instead of silently dropping them.
+- **Backup restore metadata**: restores now preserve user quotas and empty custom folders, and new backups retain persisted message flags such as `\Answered`; older backups remain restorable with the available filename-derived flags.
+- **IMAP dynamic `*` sets**: STORE, COPY, MOVE, UID EXPUNGE, SEARCH, and their UID forms now resolve a standalone `*` to the current maximum sequence number or UID.
+- **IMAP APPEND and COPY compensation**: failed metadata inserts now remove the newly written Maildir file and return an error instead of leaving an orphan or reporting a partial success.
+- **Invalid quota updates**: the admin user-update API and UI now reject empty, zero, and negative `quota_mb` values without reporting success.
+- **DKIM signer cache invalidation**: deleting or recreating a domain now clears its cached signer so signing configuration and the admin DNS guide and DNS check stay consistent.
+- **SMTP message-size boundary**: SMTP now accepts messages up to and including 25 MiB, rejects larger messages with 552 before delivery whether or not `SIZE` was declared, and no longer silently truncates oversized DATA.
+- **Backup/restore coordination**: backups and full restores now share one cancellable gate across database export/restore, Maildir staging and commit, folder creation, and reindexing, preventing mixed snapshots.
+- **Outbound DATA-stage failures**: permanent 5xx DATA responses now fail the accepted recipients without retrying; temporary 4xx responses and lost connections remain retryable.
+- **Partial queue diagnostics**: final partial jobs retain permanent rejection reasons across later successful retries without accumulating temporary errors or duplicating SMTP text.
+- **Draft search results**: opening a matching draft from Drafts search results now opens the draft editor, while clearing the search preserves the existing behavior.
+
 ## [0.0.9] - 2026-12-27
 
 ### Changed

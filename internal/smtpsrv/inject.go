@@ -8,13 +8,20 @@ import (
 	"github.com/z1HwanG/MailGo/internal/dkim"
 	"github.com/z1HwanG/MailGo/internal/maildir"
 	"github.com/z1HwanG/MailGo/internal/notify"
-	"github.com/z1HwanG/MailGo/internal/store"
 )
+
+// InjectorStore is the persistence surface used by Webmail submission.
+type InjectorStore interface {
+	Enqueue(ctx context.Context, sender string, recipients []string, spoolPath string) error
+	EnqueueWithQuota(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64) error
+	EnqueueWithQuotaWithSentCopy(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64) error
+	InsertMessageAt(ctx context.Context, owner, folder, relpath string, flags []string, size int64) (uint32, error)
+}
 
 // Injector lets non-SMTP entry points (such as the Webmail UI) submit mail into the same pipeline.
 type Injector struct {
 	Mail     *maildir.Store
-	DB       *store.DB
+	DB       InjectorStore
 	SpoolDir string
 	DKIM     *dkim.Manager
 	Notify   func()
@@ -23,12 +30,16 @@ type Injector struct {
 
 // SubmitFromWeb queues all recipients atomically and saves a Sent copy.
 func (in *Injector) SubmitFromWeb(ctx context.Context, sender string, recipients []string, raw []byte) error {
-	return in.DeliverFromWeb(ctx, sender, recipients, "Sent", true, true, raw)
+	return in.deliverFromWeb(ctx, sender, recipients, "Sent", true, true, raw, false)
 }
 
 // DeliverFromWeb enqueues all recipients in a single spool job so local and remote delivery
-// cannot diverge on enqueue failure, and optionally saves a sender copy.
+// cannot diverge on enqueue failure, enforces local-recipient quota, and optionally saves a sender copy.
 func (in *Injector) DeliverFromWeb(ctx context.Context, sender string, recipients []string, sentFolder string, seen bool, saveSent bool, raw []byte) error {
+	return in.deliverFromWeb(ctx, sender, recipients, sentFolder, seen, saveSent, raw, true)
+}
+
+func (in *Injector) deliverFromWeb(ctx context.Context, sender string, recipients []string, sentFolder string, seen bool, saveSent bool, raw []byte, enforceQuota bool) error {
 	_ = os.MkdirAll(in.SpoolDir, 0o700)
 	var queueList []string
 	seenLocal := map[string]bool{}
@@ -56,9 +67,15 @@ func (in *Injector) DeliverFromWeb(ctx context.Context, sender string, recipient
 			return err
 		}
 		_ = f.Close()
-		if err := in.DB.Enqueue(ctx, sender, queueList, f.Name()); err != nil {
+		var enqueueErr error
+		if enforceQuota {
+			enqueueErr = in.DB.EnqueueWithQuotaWithSentCopy(ctx, sender, queueList, f.Name(), int64(len(raw)))
+		} else {
+			enqueueErr = in.DB.Enqueue(ctx, sender, queueList, f.Name())
+		}
+		if enqueueErr != nil {
 			_ = os.Remove(f.Name())
-			return err
+			return enqueueErr
 		}
 		if in.Notify != nil {
 			in.Notify()

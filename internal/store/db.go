@@ -268,6 +268,7 @@ type QueueItem struct {
 	Recipients          []string
 	SpoolPath           string
 	Attempts            int
+	LastError           string
 	ClaimToken          string
 	Outcome             string
 	HadDelivery         bool
@@ -319,7 +320,7 @@ func (d *DB) ClaimPendingExcluding(ctx context.Context, limit int, excludedDomai
 		FROM locked AS l
 		WHERE q.id = l.id
 		RETURNING q.id, q.sender, q.recipients, q.spool_path, q.attempts, q.claim_token,
-			q.outcome, q.had_delivery, q.had_permanent_failure`, limit, token, excludedDomains)
+			q.last_error, q.outcome, q.had_delivery, q.had_permanent_failure`, limit, token, excludedDomains)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +329,7 @@ func (d *DB) ClaimPendingExcluding(ctx context.Context, limit int, excludedDomai
 	for rows.Next() {
 		var it QueueItem
 		if err := rows.Scan(&it.ID, &it.Sender, &it.Recipients, &it.SpoolPath, &it.Attempts,
-			&it.ClaimToken, &it.Outcome, &it.HadDelivery, &it.HadPermanentFailure); err != nil {
+			&it.ClaimToken, &it.LastError, &it.Outcome, &it.HadDelivery, &it.HadPermanentFailure); err != nil {
 			return nil, err
 		}
 		out = append(out, it)
@@ -381,7 +382,7 @@ func (d *DB) ExportCoreTables(ctx context.Context) (map[string][]map[string]any,
 	defer tx.Rollback(ctx)
 
 	out := make(map[string][]map[string]any)
-	for _, table := range []string{"domains", "users", "settings"} {
+	for _, table := range []string{"domains", "users", "settings", "mailboxes"} {
 		rows, err := tx.Query(ctx, `SELECT * FROM `+pgx.Identifier{table}.Sanitize()+` ORDER BY 1`)
 		if err != nil {
 			return nil, err

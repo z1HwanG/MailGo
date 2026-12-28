@@ -29,6 +29,20 @@ type Exporter interface {
 	ExportCoreTables(ctx context.Context) (map[string][]map[string]any, error)
 }
 
+// MessageFlagRow records persisted message flags without bloating core.json.
+type MessageFlagRow struct {
+	OwnerEmail string   `json:"owner_email"`
+	RelPath    string   `json:"relpath"`
+	Flags      []string `json:"flags"`
+}
+
+// MessageFlagsExporter is optionally implemented by Exporter to stream flags separately.
+type MessageFlagsExporter interface {
+	WriteMessageFlagsJSONL(ctx context.Context, w io.Writer) error
+}
+
+const messageFlagsEntry = "database/message-flags.jsonl"
+
 // Manifest describes archive contents and integrity hashes.
 type Manifest struct {
 	CreatedAt time.Time         `json:"created_at"`
@@ -95,9 +109,14 @@ func ScheduleFromSettings(values map[string]string, fallback Schedule) Schedule 
 	return schedule
 }
 
-// acquireCreate serializes manual and scheduled backups while still honoring
-// cancellation for callers waiting on an in-flight archive.
-func (s *Service) acquireCreate(ctx context.Context) (func(), error) {
+// AcquireRestore holds the shared backup/restore gate until the returned release
+// function is called, preventing backups from observing a half-restored state.
+func (s *Service) AcquireRestore(ctx context.Context) (func(), error) {
+	return s.acquireGate(ctx)
+}
+
+// acquireGate serializes backups and restores while honoring caller cancellation.
+func (s *Service) acquireGate(ctx context.Context) (func(), error) {
 	s.gateOnce.Do(func() { s.gate = make(chan struct{}, 1) })
 	select {
 	case s.gate <- struct{}{}:
@@ -111,7 +130,7 @@ func (s *Service) acquireCreate(ctx context.Context) (func(), error) {
 // Concurrent manual and scheduled calls are serialized, Maildir tmp entries are skipped,
 // and files that vanish during the walk (concurrent delivery or flag rename) are ignored.
 func (s *Service) Create(ctx context.Context) (Info, error) {
-	release, err := s.acquireCreate(ctx)
+	release, err := s.acquireGate(ctx)
 	if err != nil {
 		return Info{}, err
 	}
@@ -174,6 +193,17 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 	}
 	if _, err := w.Write(data); err != nil {
 		return Info{}, err
+	}
+	if flagsExporter, ok := s.Export.(MessageFlagsExporter); ok {
+		fw, err := zw.Create(messageFlagsEntry)
+		if err != nil {
+			return Info{}, err
+		}
+		hw := sha256.New()
+		if err := flagsExporter.WriteMessageFlagsJSONL(ctx, io.MultiWriter(fw, hw)); err != nil {
+			return Info{}, err
+		}
+		hashes[messageFlagsEntry] = hex.EncodeToString(hw.Sum(nil))
 	}
 
 	m := Manifest{CreatedAt: time.Now().UTC(), Version: "1", Files: hashes}
@@ -366,6 +396,19 @@ func (s *Service) List() ([]Info, error) {
 // Prune removes the oldest completed backups so at most keep archives remain.
 // A keep value of zero disables cleanup and keeps every backup.
 func (s *Service) Prune(keep int) ([]string, error) {
+	if keep <= 0 {
+		return nil, nil
+	}
+	release, err := s.acquireGate(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return s.pruneLocked(keep)
+}
+
+// pruneLocked runs without the gate; callers must hold the shared gate.
+func (s *Service) pruneLocked(keep int) ([]string, error) {
 	if keep <= 0 {
 		return nil, nil
 	}
@@ -570,6 +613,46 @@ func (s *Service) ReadCoreRows(name string) (map[string][]map[string]any, error)
 	return rows, nil
 }
 
+// ReadMessageFlags reads optional message flag rows. Old backups without the entry return nil.
+func (s *Service) ReadMessageFlags(name string) ([]MessageFlagRow, error) {
+	f, err := s.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zip.NewReader(f, st.Size())
+	if err != nil {
+		return nil, err
+	}
+	for _, zf := range zr.File {
+		if zf.Name != messageFlagsEntry {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		var out []MessageFlagRow
+		dec := json.NewDecoder(rc)
+		for {
+			var row MessageFlagRow
+			if err := dec.Decode(&row); err != nil {
+				if errors.Is(err, io.EOF) {
+					return out, nil
+				}
+				return nil, err
+			}
+			out = append(out, row)
+		}
+	}
+	return nil, nil
+}
+
 type stagedRestoreFile struct {
 	relSlash string
 	size     int64
@@ -717,6 +800,11 @@ func (stage *RestoreStage) Close() error {
 // RestoreMaildir validates, stages, and commits a Maildir restore into dest.
 func (s *Service) RestoreMaildir(name, dest string) (RestoreStats, error) {
 	ctx := context.Background()
+	release, err := s.AcquireRestore(ctx)
+	if err != nil {
+		return RestoreStats{}, err
+	}
+	defer release()
 	stage, err := s.StageRestore(ctx, name, dest)
 	if err != nil {
 		return RestoreStats{}, err

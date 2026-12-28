@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ type MetadataStore interface {
 
 // FileStore is the Maildir subset needed for reversible message mutations.
 type FileStore interface {
+	Deliver(ownerEmail, folder string, r io.Reader) (string, int64, error)
 	SyncFlags(owner, relpath string, flags []string, syncSeen bool) (string, error)
 	MoveFile(owner, srcRel, dstFolder string) (string, error)
 	MovePath(owner, srcRel, dstRel string) error
@@ -58,6 +60,61 @@ func (s *Service) GetMessage(ctx context.Context, owner string, id int64) (store
 
 func (s *Service) EnsureMailbox(ctx context.Context, owner, folder string) (uint32, error) {
 	return s.meta.EnsureMailbox(ctx, owner, folder)
+}
+
+// Append streams a message into Maildir and inserts its metadata row with a
+// new UID. If metadata insertion fails, the delivered file is removed when
+// possible, or logged as an orphan when cleanup cannot be confirmed.
+func (s *Service) Append(ctx context.Context, owner, folder string, r io.Reader, flags []string) (uint32, store.MessageMeta, error) {
+	uidV, err := s.meta.EnsureMailbox(ctx, owner, folder)
+	if err != nil {
+		return 0, store.MessageMeta{}, err
+	}
+	rel, size, err := s.files.Deliver(owner, folder, r)
+	if err != nil {
+		return 0, store.MessageMeta{}, err
+	}
+	uid, err := s.meta.InsertMessageAt(ctx, owner, folder, rel, flags, size)
+	if err != nil {
+		verifyCtx, cancel := compensationContext(ctx)
+		defer cancel()
+		rows, listErr := s.meta.ListFolderMessages(verifyCtx, owner, folder)
+		if listErr != nil {
+			wrapped := fmt.Errorf("verify delivered message metadata at %q: %w", rel, listErr)
+			log.Printf("maildir orphan: delivered file %s in %s remains after database error %v; verification failed: %v",
+				rel, folder, err, listErr)
+			return 0, store.MessageMeta{}, errors.Join(err, wrapped)
+		}
+		for _, row := range rows {
+			if row.RelPath == rel {
+				appended := row
+				appended.OwnerEmail = owner
+				appended.Folder = folder
+				if appended.SizeBytes == 0 {
+					appended.SizeBytes = size
+				}
+				if appended.Flags == nil {
+					appended.Flags = append([]string{}, flags...)
+				}
+				return uidV, appended, nil
+			}
+		}
+		if purgeErr := s.files.Purge(owner, rel); purgeErr != nil {
+			wrapped := fmt.Errorf("remove delivered maildir path %q after insert failure: %w", rel, purgeErr)
+			log.Printf("maildir orphan: delivered file %s in %s remains after database error %v: %v",
+				rel, folder, err, purgeErr)
+			return 0, store.MessageMeta{}, errors.Join(err, wrapped)
+		}
+		return 0, store.MessageMeta{}, err
+	}
+	return uidV, store.MessageMeta{
+		ID:         int64(uid),
+		OwnerEmail: owner,
+		Folder:     folder,
+		RelPath:    rel,
+		Flags:      append([]string{}, flags...),
+		SizeBytes:  size,
+	}, nil
 }
 
 func compensationContext(ctx context.Context) (context.Context, context.CancelFunc) {

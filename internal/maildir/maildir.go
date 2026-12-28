@@ -203,7 +203,7 @@ func sortRunes(r []rune) {
 	}
 }
 
-// FlagsFromRelPath extracts Maildir info flags (S -> \Seen, F -> \Flagged) from a filename.
+// FlagsFromRelPath extracts standard Maildir info flags (S, F, R, T, D) from a filename.
 func FlagsFromRelPath(relpath string) []string {
 	name := filepath.Base(relpath)
 	idx := strings.LastIndex(name, ":2,")
@@ -220,6 +220,15 @@ func FlagsFromRelPath(relpath string) []string {
 	}
 	if strings.Contains(info, "F") {
 		out = append(out, `\Flagged`)
+	}
+	if strings.Contains(info, "R") {
+		out = append(out, `\Answered`)
+	}
+	if strings.Contains(info, "T") {
+		out = append(out, `\Deleted`)
+	}
+	if strings.Contains(info, "D") {
+		out = append(out, `\Draft`)
 	}
 	return out
 }
