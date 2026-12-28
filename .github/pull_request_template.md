@@ -16,8 +16,11 @@ Closes #
 ## Local Static Checks (L1; no local preview server or browser debugging)
 - [ ] `gofmt -l .` produces no output
 - [ ] `go vet ./...` passes
-- [ ] `go test ./...` passes
+- [ ] `go test -count=1 ./...` passes
 - [ ] `node --check internal/webapi/static/app.js` passes
+- [ ] `node internal/webapi/tests/app.test.js` passes
+- [ ] `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` passes and the output binary is removed
+- [ ] `git diff --check` passes
 
 ## Changelog
 - [ ] User-visible changes are recorded under `[Unreleased]` in `CHANGELOG.md`

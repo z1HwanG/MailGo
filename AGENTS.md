@@ -27,10 +27,13 @@ Human contributor guidance lives in `CONTRIBUTING.md`; the full agent workflow i
 
 Run static checks only — do not start a local web preview server or open headless browsers for local UI debugging (user preference).
 
-- `go test ./...`
+- `gofmt -l .` (output must be empty)
 - `go vet ./...`
+- `go test -count=1 ./...`
 - `node --check internal/webapi/static/app.js`
+- `node internal/webapi/tests/app.test.js`
 - Linux cross-compile check: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (do not leave untracked binaries in the repo).
+- `git diff --check`
 
 ## Branch Model (Trunk-Based — No Permanent `dev`)
 
@@ -94,7 +97,8 @@ Keep both workflow files in their respective directories — GitHub reads `.gith
 
 Gate rules:
 1. **L1 Local static gate** (before pushing a topic branch — never start a local server or browser preview):
-   `gofmt -l .` (empty), `go vet ./...`, `go test ./...`, `node --check internal/webapi/static/app.js`, `git diff --check`.
+   `gofmt -l .` (empty), `go vet ./...`, `go test -count=1 ./...`, `node --check internal/webapi/static/app.js`, `node internal/webapi/tests/app.test.js`, `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the output binary), `git diff --check`.
+   The standalone Node regression is a local L1 check; the current GitHub and Gitea CI workflows run only the `node --check` syntax check.
 2. **L2 Merge gate** (before merging PR to `main` on GitHub): GitHub `test` and `build` jobs pass on the PR. Optionally push the branch to Gitea for a `stoke-2cpu` pre-check on high-risk protocol/storage changes.
 3. **L3 Release gate** (before tagging a production release): GitHub `main` is green **and** Gitea `main` on `stoke-2cpu` is green for the same commit.
 
@@ -138,7 +142,7 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
    `git checkout main && git pull origin main`
    `git checkout -b feat/42-short-desc`
    ... edit ...
-   `gofmt -l .` / `go vet ./...` / `go test ./...` / `node --check internal/webapi/static/app.js`
+   `gofmt -l .` / `go vet ./...` / `go test -count=1 ./...` / `node --check internal/webapi/static/app.js` / `node internal/webapi/tests/app.test.js` / `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` / `git diff --check`
 3. Commit and push topic branch to GitHub, open PR (use `gh` if installed, or GitHub web UI / API):
    `git push -u origin feat/42-short-desc`
    PR body includes `Closes #42` and fills the template checklist.
