@@ -98,6 +98,7 @@ Keep both workflow files in their respective directories — GitHub reads `.gith
 Gate rules:
 1. **L1 Local static gate** (before pushing a topic branch — never start a local server or browser preview):
    `gofmt -l .` (empty), `go vet ./...`, `go test -count=1 ./...`, `node --check internal/webapi/static/app.js`, `node internal/webapi/tests/app.test.js`, `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the output binary), `git diff --check`.
+   The standalone Node regression is a local L1 check; the current GitHub and Gitea CI workflows run only the `node --check` syntax check.
 2. **L2 Merge gate** (before merging PR to `main` on GitHub): GitHub `test` and `build` jobs pass on the PR. Optionally push the branch to Gitea for a `stoke-2cpu` pre-check on high-risk protocol/storage changes.
 3. **L3 Release gate** (before tagging a production release): GitHub `main` is green **and** Gitea `main` on `stoke-2cpu` is green for the same commit.
 

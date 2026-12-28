@@ -25,7 +25,7 @@ Run the L1 static checks before pushing. Do not start local preview servers or h
 - `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the resulting binary after verification)
 - `git diff --check`
 
-GitHub Actions runs the Go suite with the race detector (`go test -race -count=1 ./...`). Gitea Actions runs the non-race suite with `-count=1` and cross-compiles the Linux amd64 binary.
+GitHub Actions runs the Go suite with the race detector (`go test -race -count=1 ./...`), while Gitea Actions runs the non-race suite with `-count=1` and cross-compiles the Linux amd64 binary. Both workflows run `node --check internal/webapi/static/app.js`; the standalone Node regression (`node internal/webapi/tests/app.test.js`) is a local L1 check and is not currently run by either CI workflow.
 
 ## Changelog
 
