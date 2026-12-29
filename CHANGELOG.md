@@ -5,6 +5,9 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ## [Unreleased]
 
+### Security
+- **Authentication hardening**: failed logins on Webmail, SMTP submission (587), and IMAP are persisted to PostgreSQL for auditing and per-IP/per-account throttling that survives restarts; IMAP and SMTP record the actual TCP peer address, Webmail defaults to the direct peer and honors forwarded headers only from explicitly configured `TRUSTED_PROXY_CIDRS`, and IMAP returns `NO [UNAVAILABLE]` / SMTP 451 when throttled. Per-account hourly send limits (`SEND_LIMIT_PER_HOUR`, default 100, `0` disables) are enforced on Webmail send and SMTP submission in the same transaction as quota checks and delivery/enqueue (serialized per account, counted only on successful commit), returning HTTP 429 or SMTP 452 and emitting a security alert notification when exceeded.
+
 ### Added
 - **Webmail version display**: the running MailGO version is injected into the binary at build time, exposed at `GET /api/version`, and shown in the login footer and sidebar.
 - **Admin API hardening**: `ADMIN_TOKEN` now accepts multiple comma-separated tokens for zero-downtime rotation, and optional `ADMIN_ALLOW_IPS` restricts `/api/admin/*` access to configured IPs/CIDRs.

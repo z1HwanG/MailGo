@@ -57,7 +57,7 @@ func (s *Server) Start() {
 func (s *Server) serve(ln net.Listener, implicitTLS bool) {
 	srv := imapserver.New(&imapserver.Options{
 		NewSession: func(c *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-			return &session{s: s, tlsActive: implicitTLS}, nil, nil
+			return &session{s: s, tlsActive: implicitTLS, remoteIP: remoteIPFromConn(c)}, nil, nil
 		},
 		TLSConfig:    s.tlsCfg,
 		InsecureAuth: s.tlsCfg == nil,
@@ -79,6 +79,33 @@ type session struct {
 	email     string
 	selected  string
 	tlsActive bool
+	remoteIP  string
+}
+
+func remoteIPFromAddr(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		host = addr.String()
+	}
+	host = strings.TrimSpace(host)
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return host
+}
+
+func remoteIPFromConn(c *imapserver.Conn) string {
+	if c == nil {
+		return ""
+	}
+	nc := c.NetConn()
+	if nc == nil {
+		return ""
+	}
+	return remoteIPFromAddr(nc.RemoteAddr())
 }
 
 func (se *session) Close() error { return nil }
@@ -86,10 +113,39 @@ func (se *session) Close() error { return nil }
 func (se *session) Login(username, password string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if !se.s.db.CheckPassword(ctx, username, password) {
+	email := store.NormalizeLoginEmail(username)
+	ip := se.remoteIP
+	if se.s != nil && se.s.db != nil {
+		if ip != "" {
+			if n, err := se.s.db.RecentFailedLoginsByIP(ctx, ip, 10*time.Minute); err != nil {
+				log.Printf("imap login throttle check by ip failed: %v", err)
+			} else if n >= 20 {
+				log.Printf("imap login throttled ip=%q email=%q", ip, email)
+				return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeUnavailable, Text: "Too many failed login attempts"}
+			}
+		}
+		if n, err := se.s.db.RecentFailedLoginsByAccount(ctx, email, 10*time.Minute); err != nil {
+			log.Printf("imap login throttle check by account failed: %v", err)
+		} else if n >= 10 {
+			log.Printf("imap login throttled ip=%q email=%q", ip, email)
+			return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeUnavailable, Text: "Too many failed login attempts"}
+		}
+	}
+	if se.s == nil || se.s.db == nil || !se.s.db.CheckPassword(ctx, username, password) {
+		if se.s != nil && se.s.db != nil {
+			if err := se.s.db.RecordLoginAttempt(ctx, ip, email, "failed"); err != nil {
+				log.Printf("imap record failed login attempt failed: %v", err)
+			}
+		}
+		log.Printf("imap login failed ip=%q email=%q", ip, email)
 		return imapserver.ErrAuthFailed
 	}
-	se.email = strings.ToLower(username)
+	if se.s != nil && se.s.db != nil {
+		if err := se.s.db.RecordLoginAttempt(ctx, ip, email, "success"); err != nil {
+			log.Printf("imap record successful login attempt failed: %v", err)
+		}
+	}
+	se.email = email
 	_, _ = se.s.db.EnsureMailbox(ctx, se.email, "INBOX")
 	return nil
 }

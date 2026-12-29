@@ -226,7 +226,7 @@ func (s *Server) adminClientAllowed(r *http.Request) bool {
 	if len(s.cfg.AdminAllowIPs) == 0 {
 		return true
 	}
-	addr, err := netip.ParseAddr(clientIP(r))
+	addr, err := netip.ParseAddr(clientIP(r, s.cfg.TrustedProxies))
 	if err != nil {
 		return false
 	}
@@ -323,7 +323,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "邮箱和密码不能为空"})
 		return
 	}
-	ip := clientIP(r)
+	ip := clientIP(r, s.cfg.TrustedProxies)
 	now := time.Now()
 	if !s.regLimiter.allowLogin(ip, now) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "登录尝试过于频繁，请 10 分钟后再试"})
@@ -331,10 +331,32 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	email := strings.ToLower(strings.TrimSpace(body.Email))
+	email := store.NormalizeLoginEmail(body.Email)
+	if s.db != nil && s.db.Pool != nil {
+		if n, err := s.db.RecentFailedLoginsByIP(ctx, ip, 10*time.Minute); err != nil {
+			log.Printf("login throttle check by ip failed: %v", err)
+		} else if n >= 20 {
+			log.Printf("login throttled ip=%q email=%q", ip, email)
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "登录尝试过于频繁，请 10 分钟后再试"})
+			return
+		}
+		if n, err := s.db.RecentFailedLoginsByAccount(ctx, email, 10*time.Minute); err != nil {
+			log.Printf("login throttle check by account failed: %v", err)
+		} else if n >= 10 {
+			log.Printf("login throttled ip=%q email=%q", ip, email)
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "登录尝试过于频繁，请 10 分钟后再试"})
+			return
+		}
+	}
 	isAdmin, status, err := s.db.CheckUserCredentials(ctx, email, body.Password)
 	if err != nil {
 		s.regLimiter.addLoginFail(ip, now)
+		if s.db != nil && s.db.Pool != nil {
+			if rerr := s.db.RecordLoginAttempt(ctx, ip, email, "failed"); rerr != nil {
+				log.Printf("record failed login attempt failed: %v", rerr)
+			}
+		}
+		log.Printf("login failed ip=%q email=%q", ip, email)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "邮箱或密码错误"})
 		return
 	}
@@ -351,6 +373,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.regLimiter.clearLoginFail(ip)
+	if s.db != nil && s.db.Pool != nil {
+		if rerr := s.db.RecordLoginAttempt(ctx, ip, email, "success"); rerr != nil {
+			log.Printf("record successful login attempt failed: %v", rerr)
+		}
+	}
 	token := s.sess.create(email, email, isAdmin)
 	secure := isSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
@@ -1641,8 +1668,17 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	// Deliver without Bcc header, then save Sent copy separately so Bcc is visible to the sender only.
-	if err := s.inject.DeliverFromWeb(ctx, e.email, allRecipients, "Sent", true, false, raw); err != nil {
+	// The hourly send limit is enforced in the same transaction as quota and queue insertion.
+	if err := s.inject.DeliverFromWebWithSendLimit(ctx, e.email, allRecipients, "Sent", true, false, raw, s.cfg.SendLimitPerHour); err != nil {
 		log.Printf("web send failed: %v", err)
+		if errors.Is(err, store.ErrSendRateLimited) {
+			log.Printf("web send rate limit exceeded account=%q limit=%d", e.email, s.cfg.SendLimitPerHour)
+			if s.notifier != nil {
+				s.notifier.NotifySecurityAlert("send_rate_limit", e.email, s.cfg.SendLimitPerHour)
+			}
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "已达到每小时发送上限，请稍后再试"})
+			return
+		}
 		if errors.Is(err, store.ErrQuotaExceeded) {
 			writeErr(w, http.StatusInsufficientStorage, err)
 			return

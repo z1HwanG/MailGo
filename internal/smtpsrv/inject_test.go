@@ -16,6 +16,7 @@ type fakeInjectorStore struct {
 	sentQuotaCalls  int
 	quotaBytes      int64
 	quotaRecipients []string
+	sendLimit       int
 	enqueueCalls    int
 	insertCalls     int
 }
@@ -31,6 +32,12 @@ func (s *fakeInjectorStore) EnqueueWithQuota(_ context.Context, _ string, recipi
 
 func (s *fakeInjectorStore) EnqueueWithQuotaWithSentCopy(_ context.Context, _ string, recipients []string, _ string, messageBytes int64) error {
 	s.sentQuotaCalls++
+	return s.recordQuota(recipients, messageBytes)
+}
+
+func (s *fakeInjectorStore) EnqueueWithQuotaWithSentCopyAndSendLimit(_ context.Context, _ string, recipients []string, _ string, messageBytes int64, sendLimit int) error {
+	s.sentQuotaCalls++
+	s.sendLimit = sendLimit
 	return s.recordQuota(recipients, messageBytes)
 }
 
@@ -119,5 +126,23 @@ func TestDeliverFromWebRequestsSentCopyQuotaAccountingForSelfRecipient(t *testin
 	}
 	if db.insertCalls != 0 {
 		t.Fatalf("DeliverFromWeb unexpectedly saved a Sent copy: %d", db.insertCalls)
+	}
+}
+
+func TestDeliverFromWebWithSendLimitPropagatesLimitAndRollsBackSpool(t *testing.T) {
+	db := &fakeInjectorStore{quotaErr: &store.SendRateLimitError{Account: "alice@example.com", Limit: 100}}
+	injector := &Injector{Mail: &maildir.Store{Root: t.TempDir()}, DB: db, SpoolDir: t.TempDir()}
+	raw := []byte("From: alice@example.com\r\nTo: bob@example.com\r\nSubject: limited\r\n\r\nbody\r\n")
+	err := injector.DeliverFromWebWithSendLimit(
+		context.Background(), "alice@example.com", []string{"bob@example.com"}, "Sent", true, true, raw, 100,
+	)
+	if !errors.Is(err, store.ErrSendRateLimited) {
+		t.Fatalf("DeliverFromWebWithSendLimit error = %v, want ErrSendRateLimited", err)
+	}
+	if db.sendLimit != 100 || db.sentQuotaCalls != 1 || db.insertCalls != 0 {
+		t.Fatalf("send limit=%d sent-copy calls=%d inserts=%d, want 100, 1, 0", db.sendLimit, db.sentQuotaCalls, db.insertCalls)
+	}
+	if entries, err := os.ReadDir(injector.SpoolDir); err != nil || len(entries) != 0 {
+		t.Fatalf("rate-limited web send left spool files=%d err=%v", len(entries), err)
 	}
 }

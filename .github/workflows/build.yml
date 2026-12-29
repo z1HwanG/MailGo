@@ -17,6 +17,20 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: mailgo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d mailgo_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,6 +52,10 @@ jobs:
           go vet ./...
       - name: Run tests with race detector
         run: go test -race -count=1 ./...
+      - name: Run PostgreSQL-gated tests serially
+        env:
+          MAILGO_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/mailgo_test?sslmode=disable
+        run: go test -count=1 -p 1 -v -run 'Postgres' ./internal/store ./internal/imapsrv ./internal/webapi
       - name: Check frontend syntax and static references
         run: |
           set -euo pipefail

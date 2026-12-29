@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -59,16 +60,44 @@ func TestValidateRegistrationEmail(t *testing.T) {
 	}
 }
 
-func TestClientIPUsesTrustedProxyHeaders(t *testing.T) {
+func TestClientIPUsesConfiguredTrustedProxyHeaders(t *testing.T) {
+	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("::1/128")}
 	req := httptest.NewRequest(http.MethodPost, "/api/login", nil)
 	req.RemoteAddr = "10.0.0.1:1234"
 	req.Header.Set("X-Forwarded-For", "1.1.1.1, 2.2.2.2")
-	if got := clientIP(req); got != "2.2.2.2" {
+	if got := clientIP(req, trusted); got != "2.2.2.2" {
 		t.Fatalf("clientIP should use the proxy-appended XFF entry, got %q", got)
 	}
 	req.Header.Set("X-Real-IP", "3.3.3.3")
-	if got := clientIP(req); got != "3.3.3.3" {
+	if got := clientIP(req, trusted); got != "3.3.3.3" {
 		t.Fatalf("clientIP should prefer X-Real-IP, got %q", got)
+	}
+}
+
+func TestClientIPDefaultsToDirectPeer(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/login", nil)
+	req.RemoteAddr = "10.0.0.1:1234"
+	req.Header.Set("X-Forwarded-For", "1.1.1.1, 2.2.2.2")
+	req.Header.Set("X-Real-IP", "3.3.3.3")
+	if got := clientIP(req, nil); got != "10.0.0.1" {
+		t.Fatalf("clientIP without trusted proxies = %q, want direct peer address", got)
+	}
+
+	req.RemoteAddr = "[::1]:1234"
+	req.Header.Set("X-Real-IP", "not-an-ip")
+	req.Header.Set("X-Forwarded-For", "1.1.1.1, 2001:db8::7")
+	if got := clientIP(req, []netip.Prefix{netip.MustParsePrefix("::1/128")}); got != "2001:db8::7" {
+		t.Fatalf("clientIP from configured loopback proxy = %q, want normalized XFF entry", got)
+	}
+}
+
+func TestClientIPRejectsUntrustedProxyHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/login", nil)
+	req.RemoteAddr = "203.0.113.9:1234"
+	req.Header.Set("X-Forwarded-For", "1.1.1.1, 2.2.2.2")
+	req.Header.Set("X-Real-IP", "3.3.3.3")
+	if got := clientIP(req, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}); got != "203.0.113.9" {
+		t.Fatalf("clientIP from public peer = %q, want direct peer address", got)
 	}
 }
 

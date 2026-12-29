@@ -37,22 +37,31 @@ func (e *QuotaExceededError) Unwrap() error {
 // It counts one local Inbox copy per queue recipient.
 // Pending queue files count against quota until the worker records local delivery.
 func (d *DB) EnqueueWithQuota(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64) error {
-	return d.enqueueWithQuota(ctx, sender, recipients, spoolPath, messageBytes, false)
+	return d.enqueueWithQuota(ctx, sender, recipients, spoolPath, messageBytes, false, 0)
 }
 
 // EnqueueWithQuotaWithSentCopy also reserves the separate Sent copy when the sender is
 // one of the deduplicated local recipients.
 func (d *DB) EnqueueWithQuotaWithSentCopy(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64) error {
-	return d.enqueueWithQuota(ctx, sender, recipients, spoolPath, messageBytes, true)
+	return d.enqueueWithQuota(ctx, sender, recipients, spoolPath, messageBytes, true, 0)
 }
 
-func (d *DB) enqueueWithQuota(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64, accountSentCopy bool) error {
+// EnqueueWithQuotaWithSentCopyAndSendLimit atomically enforces the sender's hourly send
+// limit in the same transaction as quota checks and the outbound queue insert.
+func (d *DB) EnqueueWithQuotaWithSentCopyAndSendLimit(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64, sendLimit int) error {
+	return d.enqueueWithQuota(ctx, sender, recipients, spoolPath, messageBytes, true, sendLimit)
+}
+
+func (d *DB) enqueueWithQuota(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64, accountSentCopy bool, sendLimit int) error {
 	tx, err := d.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 
+	if err := checkAndRecordSendTx(ctx, tx, sender, sendLimit); err != nil {
+		return err
+	}
 	if err := enqueueWithQuotaTx(ctx, tx, sender, recipients, spoolPath, messageBytes, accountSentCopy); err != nil {
 		return err
 	}
