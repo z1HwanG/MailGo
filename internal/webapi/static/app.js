@@ -372,7 +372,7 @@ async function loadVersion() {
   try {
     const data = await api('/api/version');
     const raw = data && data.version ? String(data.version).trim() : '';
-    const text = raw ? (raw.startsWith('v') ? raw : 'v' + raw) : '';
+    const text = !raw ? '' : (raw.startsWith('v') || !/^\d/.test(raw) ? raw : 'v' + raw);
     if ($('loginVersion')) $('loginVersion').textContent = text;
     if ($('appVersion')) $('appVersion').textContent = text;
   } catch (_) {}

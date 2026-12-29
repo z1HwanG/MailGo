@@ -84,7 +84,7 @@ SSH to the server via alias `1panel`; if local DNS for the server domain fails, 
 Keep both workflow files in their respective directories — GitHub reads `.github/workflows/`, Gitea reads `.gitea/workflows/`:
 
 - **GitHub Actions** (`.github/workflows/build.yml`, `ubuntu-latest`):
-  - Job `test`: checks `gofmt -l .` (must be empty), `go vet ./...`, `go test -race -count=1 ./...`, `node --check internal/webapi/static/app.js`, and verifies JS/CSS references in `index.html` exist.
+  - Job `test`: checks `gofmt -l .` (must be empty), `go vet ./...`, `go test -race -count=1 ./...`, `node --check internal/webapi/static/app.js`, verifies JS/CSS references in `index.html` exist, and runs `node internal/webapi/tests/app.test.js`.
   - Job `build`: `needs: test`, runs with read-only `contents: read`, cross-compiles `mail-server-linux-amd64`, writes `checksums.txt` (SHA-256), uploads a per-SHA artifact (`retention-days: 14`).
   - Job `release`: `if: startsWith(github.ref, 'refs/tags/v')`, `needs: build`, sole job with `permissions: contents: write`. It rebuilds the release binary, validates the SemVer tag, and publishes an **immutable** GitHub Release named `$TAG_NAME` with `mail-server-linux-amd64`, `checksums.txt`, and release notes built from the tag's `CHANGELOG.md` section plus grouped commits (`-rc`/suffix tags become GitHub prereleases). It fails if the release already exists, the tag is invalid, or the changelog section is missing — **never delete and re-tag an existing release**.
   - `test`/`build` run on fork PRs with GitHub's read-only token and `persist-credentials: false`; only `release` has write permission and it only runs on `v*` tag pushes.
@@ -98,7 +98,7 @@ Keep both workflow files in their respective directories — GitHub reads `.gith
 Gate rules:
 1. **L1 Local static gate** (before pushing a topic branch — never start a local server or browser preview):
    `gofmt -l .` (empty), `go vet ./...`, `go test -count=1 ./...`, `node --check internal/webapi/static/app.js`, `node internal/webapi/tests/app.test.js`, `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the output binary), `git diff --check`.
-   The standalone Node regression is a local L1 check; the current GitHub and Gitea CI workflows run only the `node --check` syntax check.
+   The standalone Node regression runs in the local L1 gate and the GitHub `test` job; the Gitea workflow runs only the `node --check` syntax check.
 2. **L2 Merge gate** (before merging PR to `main` on GitHub): GitHub `test` and `build` jobs pass on the PR. Optionally push the branch to Gitea for a `stoke-2cpu` pre-check on high-risk protocol/storage changes.
 3. **L3 Release gate** (before tagging a production release): GitHub `main` is green **and** Gitea `main` on `stoke-2cpu` is green for the same commit.
 
