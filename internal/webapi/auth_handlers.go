@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -110,19 +111,60 @@ func validateRegistrationPassword(password, local string) error {
 	return nil
 }
 
-func clientIP(r *http.Request) string {
-	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
-		return realIP
+func parseClientIPValue(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
 	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
-			return last
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
+func isTrustedProxyIP(ip net.IP, trustedProxies []netip.Prefix) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range trustedProxies {
+		if prefix.Contains(addr) {
+			return true
 		}
 	}
+	return false
+}
+
+// clientIP returns the normalized client address. Forwarded headers are honored only when
+// the direct peer matches an explicitly configured trusted reverse proxy; by default the
+// direct TCP peer is used. SMTP and IMAP always use their TCP peer address instead.
+func clientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	peer := net.ParseIP(host)
+	if isTrustedProxyIP(peer, trustedProxies) {
+		if realIP := parseClientIPValue(r.Header.Get("X-Real-IP")); realIP != "" {
+			return realIP
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			if last := parseClientIPValue(parts[len(parts)-1]); last != "" {
+				return last
+			}
+		}
+	}
+	if peer != nil {
+		return peer.String()
 	}
 	return host
 }
@@ -239,7 +281,7 @@ func (s *Server) registrationOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := clientIP(r, s.cfg.TrustedProxies)
 	now := time.Now()
 	if !s.regLimiter.allowAttempt(ip, now) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "操作过于频繁，请稍后再试"})

@@ -15,6 +15,7 @@ type InjectorStore interface {
 	Enqueue(ctx context.Context, sender string, recipients []string, spoolPath string) error
 	EnqueueWithQuota(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64) error
 	EnqueueWithQuotaWithSentCopy(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64) error
+	EnqueueWithQuotaWithSentCopyAndSendLimit(ctx context.Context, sender string, recipients []string, spoolPath string, messageBytes int64, sendLimit int) error
 	InsertMessageAt(ctx context.Context, owner, folder, relpath string, flags []string, size int64) (uint32, error)
 }
 
@@ -30,16 +31,22 @@ type Injector struct {
 
 // SubmitFromWeb queues all recipients atomically and saves a Sent copy.
 func (in *Injector) SubmitFromWeb(ctx context.Context, sender string, recipients []string, raw []byte) error {
-	return in.deliverFromWeb(ctx, sender, recipients, "Sent", true, true, raw, false)
+	return in.deliverFromWeb(ctx, sender, recipients, "Sent", true, true, raw, false, 0)
 }
 
 // DeliverFromWeb enqueues all recipients in a single spool job so local and remote delivery
 // cannot diverge on enqueue failure, enforces local-recipient quota, and optionally saves a sender copy.
 func (in *Injector) DeliverFromWeb(ctx context.Context, sender string, recipients []string, sentFolder string, seen bool, saveSent bool, raw []byte) error {
-	return in.deliverFromWeb(ctx, sender, recipients, sentFolder, seen, saveSent, raw, true)
+	return in.deliverFromWeb(ctx, sender, recipients, sentFolder, seen, saveSent, raw, true, 0)
 }
 
-func (in *Injector) deliverFromWeb(ctx context.Context, sender string, recipients []string, sentFolder string, seen bool, saveSent bool, raw []byte, enforceQuota bool) error {
+// DeliverFromWebWithSendLimit is DeliverFromWeb plus the per-account hourly send limit,
+// enforced in the same database transaction as the quota check and queue insert.
+func (in *Injector) DeliverFromWebWithSendLimit(ctx context.Context, sender string, recipients []string, sentFolder string, seen bool, saveSent bool, raw []byte, sendLimit int) error {
+	return in.deliverFromWeb(ctx, sender, recipients, sentFolder, seen, saveSent, raw, true, sendLimit)
+}
+
+func (in *Injector) deliverFromWeb(ctx context.Context, sender string, recipients []string, sentFolder string, seen bool, saveSent bool, raw []byte, enforceQuota bool, sendLimit int) error {
 	_ = os.MkdirAll(in.SpoolDir, 0o700)
 	var queueList []string
 	seenLocal := map[string]bool{}
@@ -69,7 +76,7 @@ func (in *Injector) deliverFromWeb(ctx context.Context, sender string, recipient
 		_ = f.Close()
 		var enqueueErr error
 		if enforceQuota {
-			enqueueErr = in.DB.EnqueueWithQuotaWithSentCopy(ctx, sender, queueList, f.Name(), int64(len(raw)))
+			enqueueErr = in.DB.EnqueueWithQuotaWithSentCopyAndSendLimit(ctx, sender, queueList, f.Name(), int64(len(raw)), sendLimit)
 		} else {
 			enqueueErr = in.DB.Enqueue(ctx, sender, queueList, f.Name())
 		}

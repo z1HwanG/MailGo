@@ -411,6 +411,11 @@ type Notifier struct {
 	client *http.Client
 }
 
+var (
+	securityAlertMu   sync.Mutex
+	securityAlertLast = map[string]time.Time{}
+)
+
 // New creates a notifier bound to the settings database.
 func New(db *store.DB) *Notifier {
 	return &Notifier{db: db, client: &http.Client{Timeout: 12 * time.Second}}
@@ -436,6 +441,50 @@ func (n *Notifier) NotifyNewMail(mailbox string, raw []byte) {
 		defer cancel()
 		if err := n.notifyNewMail(ctx, mail); err != nil {
 			log.Printf("notify new mail failed: %v", err)
+		}
+	}()
+}
+
+// NotifySecurityAlert dispatches a security alert such as an exceeded send limit asynchronously.
+// Repeats for the same event and account within one minute are suppressed to avoid alert storms.
+func (n *Notifier) NotifySecurityAlert(event, account string, limit int) {
+	if n == nil || n.db == nil {
+		return
+	}
+	now := time.Now()
+	key := event + "\x00" + account
+	securityAlertMu.Lock()
+	if last, ok := securityAlertLast[key]; ok && now.Sub(last) < time.Minute {
+		securityAlertMu.Unlock()
+		return
+	}
+	for k, sentAt := range securityAlertLast {
+		if now.Sub(sentAt) >= time.Minute {
+			delete(securityAlertLast, k)
+		}
+	}
+	securityAlertLast[key] = now
+	securityAlertMu.Unlock()
+
+	title := "MailGO security alert"
+	body := fmt.Sprintf("event=%q account=%q limit=%d", event, account, limit)
+	extra := map[string]any{"event": event, "account": account, "limit": limit}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		channels, err := LoadChannels(ctx, n.db)
+		if err != nil {
+			log.Printf("notify security alert load channels failed: %v", err)
+			return
+		}
+		enabled := make([]Config, 0, len(channels))
+		for _, cfg := range channels {
+			if cfg.Enabled {
+				enabled = append(enabled, cfg)
+			}
+		}
+		if err := n.sendAll(ctx, enabled, title, body, extra); err != nil {
+			log.Printf("notify security alert failed: %v", err)
 		}
 	}()
 }

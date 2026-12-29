@@ -78,6 +78,7 @@ Runtime configuration is read from environment variables (`internal/config/confi
 | `DATABASE_URL` | — (required) | PostgreSQL connection string |
 | `ADMIN_TOKEN` | — (required) | Bearer token for non-browser admin API clients; comma-separated values allow zero-downtime token rotation |
 | `ADMIN_ALLOW_IPS` | empty | Optional comma-separated IPs/CIDRs allowed to call `/api/admin/*`; empty allows any client that passes authentication |
+| `TRUSTED_PROXY_CIDRS` | empty | Optional comma-separated IPs/CIDRs of trusted reverse proxies for Webmail client-IP derivation; empty keeps the direct TCP peer and ignores forwarded headers |
 | `MAIL_HOSTNAME` | `mail.localhost` | SMTP greeting hostname |
 | `DATA_DIR` | `/data` | Data root; the spool directory is `$DATA_DIR/spool` |
 | `MAILDIR_ROOT` | `/data/maildir` | Maildir root |
@@ -95,7 +96,12 @@ Runtime configuration is read from environment variables (`internal/config/confi
 | `RELAY_USERNAME`, `RELAY_PASSWORD` | empty | Smarthost PLAIN credentials |
 | `BACKUP_INTERVAL` | `24h` | Default auto-backup interval (`0` disables); the admin setting overrides it once saved |
 | `BACKUP_KEEP` | `7` | Default retention count (`0` keeps all); the admin setting overrides it once saved |
+| `SEND_LIMIT_PER_HOUR` | `100` | Per-account hourly outbound send limit enforced on Webmail send and SMTP submission (`0` disables) |
 | `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | empty | One-time initialization of the admin account and INBOX on a brand-new empty user database (same transaction); skipped when users already exist or after initialization, including disabled, demoted or deleted admins. An empty database with these variables unset is not marked initialized |
+
+Authentication failures from Webmail login, authenticated SMTP submission (587), and IMAP are recorded in PostgreSQL (`login_attempts`) and throttled per IP and per account across restarts: 20 failures per IP or 10 failures per account within 10 minutes return HTTP 429 on Webmail, SMTP 451 on submission, or an IMAP tagged `NO [UNAVAILABLE]` response. Webmail derives the client address from the direct TCP peer by default. `X-Real-IP` / the last `X-Forwarded-For` entry are honored only when that peer matches a CIDR in `TRUSTED_PROXY_CIDRS` (for example the 1Panel OpenResty proxy); with no trusted proxies configured, forwarded headers are ignored. Because the same derived address also feeds per-IP throttling and `ADMIN_ALLOW_IPS`, configure only proxies that overwrite these headers rather than passing client-supplied values through. SMTP and IMAP always use the TCP peer address rather than proxy headers. Audit rows older than 30 days and send-limit rows older than 7 days are pruned periodically.
+
+`SEND_LIMIT_PER_HOUR` counts accepted outbound messages per account in a sliding one-hour window inside the same PostgreSQL transaction that enqueues or commits the message, so quota failures, local-delivery rollback, and failed transactions do not consume quota. Webmail and authenticated SMTP submission share the same counter and per-account serialization; over-limit requests return HTTP 429 or SMTP 452, are logged, and are sent to configured notification channels as a security alert (`event=send_rate_limit`). Setting `SEND_LIMIT_PER_HOUR=0` disables enforcement.
 
 ## API quick reference
 

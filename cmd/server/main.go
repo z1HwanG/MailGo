@@ -46,6 +46,22 @@ func main() {
 	if err := db.Migrate(ctx); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
+	go func() {
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := db.PruneAuthSecurityData(pruneCtx); err != nil {
+				log.Printf("prune auth security data: %v", err)
+			}
+			cancel()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 
 	mail := &maildir.Store{Root: cfg.MaildirRoot}
 	var tlsCfg *tls.Config

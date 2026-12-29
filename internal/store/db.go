@@ -36,6 +36,9 @@ var messageCacheStatsSQL string
 //go:embed migrations/006_mailbox_uidnext.sql
 var mailboxUIDNextSQL string
 
+//go:embed migrations/007_auth_audit_and_limits.sql
+var authAuditLimitsSQL string
+
 // DB provides repositories for accounts, metadata, and the outbound queue.
 type DB struct {
 	Pool *pgxpool.Pool
@@ -80,7 +83,10 @@ func (d *DB) Migrate(ctx context.Context) error {
 	if _, err := d.Pool.Exec(ctx, messageCacheStatsSQL); err != nil {
 		return err
 	}
-	_, err := d.Pool.Exec(ctx, mailboxUIDNextSQL)
+	if _, err := d.Pool.Exec(ctx, mailboxUIDNextSQL); err != nil {
+		return err
+	}
+	_, err := d.Pool.Exec(ctx, authAuditLimitsSQL)
 	return err
 }
 
@@ -171,12 +177,25 @@ type DeliveryEnqueue struct {
 
 // CommitDelivery records all local messages and an optional outbound job atomically.
 func (d *DB) CommitDelivery(ctx context.Context, messages []DeliveryMessage, outbound *DeliveryEnqueue) error {
+	return d.commitDelivery(ctx, messages, outbound, "", 0)
+}
+
+// CommitDeliveryWithSendLimit atomically enforces the account's hourly send limit together
+// with local/remote delivery and outbound enqueue. A non-positive limit disables enforcement.
+func (d *DB) CommitDeliveryWithSendLimit(ctx context.Context, messages []DeliveryMessage, outbound *DeliveryEnqueue, account string, sendLimit int) error {
+	return d.commitDelivery(ctx, messages, outbound, account, sendLimit)
+}
+
+func (d *DB) commitDelivery(ctx context.Context, messages []DeliveryMessage, outbound *DeliveryEnqueue, account string, sendLimit int) error {
 	tx, err := d.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 
+	if err := checkAndRecordSendTx(ctx, tx, account, sendLimit); err != nil {
+		return err
+	}
 	for _, message := range messages {
 		folder := message.Folder
 		if folder == "" {

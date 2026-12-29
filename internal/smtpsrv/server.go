@@ -32,6 +32,19 @@ type smtpStore interface {
 	CommitDelivery(ctx context.Context, messages []store.DeliveryMessage, outbound *store.DeliveryEnqueue) error
 }
 
+// authAuditStore is optionally implemented by the real store for DB-backed auth throttling.
+type authAuditStore interface {
+	RecentFailedLoginsByIP(ctx context.Context, ip string, window time.Duration) (int, error)
+	RecentFailedLoginsByAccount(ctx context.Context, email string, window time.Duration) (int, error)
+	RecordLoginAttempt(ctx context.Context, ip, email, result string) error
+}
+
+// sendLimitedDeliveryStore is optionally implemented by the real store to commit delivery
+// and enforce the per-account send limit in one transaction.
+type sendLimitedDeliveryStore interface {
+	CommitDeliveryWithSendLimit(ctx context.Context, messages []store.DeliveryMessage, outbound *store.DeliveryEnqueue, account string, sendLimit int) error
+}
+
 // Server runs inbound SMTP (25) and authenticated submission (587).
 type Server struct {
 	cfg      config.Config
@@ -143,18 +156,55 @@ func (s *session) Auth(mechanism string) (sasl.Server, error) {
 	}
 
 	return sasl.NewPlainServer(func(identity, username, password string) error {
-		email := strings.ToLower(strings.TrimSpace(username))
+		email := store.NormalizeLoginEmail(username)
 		if identity != "" && !strings.EqualFold(identity, email) {
 			return smtp.ErrAuthFailed
 		}
+		ip := ""
+		if s.remoteIP != nil {
+			ip = s.remoteIP.String()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var audit authAuditStore
+		if s.b != nil && s.b.s != nil && s.b.s.db != nil {
+			audit, _ = s.b.s.db.(authAuditStore)
+		}
+		if audit != nil {
+			if ip != "" {
+				if n, err := audit.RecentFailedLoginsByIP(ctx, ip, 10*time.Minute); err != nil {
+					log.Printf("smtp auth throttle check by ip failed: %v", err)
+				} else if n >= 20 {
+					log.Printf("smtp auth throttled ip=%q email=%q", ip, email)
+					return &smtp.SMTPError{Code: 451, Message: "Too many failed authentication attempts"}
+				}
+			}
+			if n, err := audit.RecentFailedLoginsByAccount(ctx, email, 10*time.Minute); err != nil {
+				log.Printf("smtp auth throttle check by account failed: %v", err)
+			} else if n >= 10 {
+				log.Printf("smtp auth throttled ip=%q email=%q", ip, email)
+				return &smtp.SMTPError{Code: 451, Message: "Too many failed authentication attempts"}
+			}
+		}
 		ok := false
 		if s.checkPassword != nil {
-			ok = s.checkPassword(context.Background(), email, password)
+			ok = s.checkPassword(ctx, email, password)
 		} else if s.b != nil && s.b.s != nil && s.b.s.db != nil {
-			ok = s.b.s.db.CheckPassword(context.Background(), email, password)
+			ok = s.b.s.db.CheckPassword(ctx, email, password)
 		}
 		if !ok {
+			if audit != nil {
+				if err := audit.RecordLoginAttempt(ctx, ip, email, "failed"); err != nil {
+					log.Printf("smtp record failed login attempt failed: %v", err)
+				}
+			}
+			log.Printf("smtp auth failed ip=%q email=%q", ip, email)
 			return smtp.ErrAuthFailed
+		}
+		if audit != nil {
+			if err := audit.RecordLoginAttempt(ctx, ip, email, "success"); err != nil {
+				log.Printf("smtp record successful login attempt failed: %v", err)
+			}
 		}
 		s.authed = email
 		return nil
@@ -355,9 +405,26 @@ func (s *session) Data(r io.Reader) error {
 	if len(outbound) > 0 {
 		enqueue = &store.DeliveryEnqueue{Sender: s.from, Recipients: outbound, SpoolPath: outboundSpool}
 	}
-	if err := s.b.s.db.CommitDelivery(ctx, records, enqueue); err != nil {
+	var commitErr error
+	if s.b.submission && s.authed != "" && s.b.s.cfg.SendLimitPerHour > 0 {
+		if limited, ok := s.b.s.db.(sendLimitedDeliveryStore); ok {
+			commitErr = limited.CommitDeliveryWithSendLimit(ctx, records, enqueue, s.authed, s.b.s.cfg.SendLimitPerHour)
+		} else {
+			commitErr = errors.New("send rate limit store is unavailable")
+		}
+	} else {
+		commitErr = s.b.s.db.CommitDelivery(ctx, records, enqueue)
+	}
+	if commitErr != nil {
 		cleanupDeliveredFiles()
-		return temporarySMTPError("commit delivery", err)
+		if errors.Is(commitErr, store.ErrSendRateLimited) {
+			log.Printf("smtp send rate limit exceeded account=%q limit=%d", s.authed, s.b.s.cfg.SendLimitPerHour)
+			if s.b.s.notifier != nil {
+				s.b.s.notifier.NotifySecurityAlert("send_rate_limit", s.authed, s.b.s.cfg.SendLimitPerHour)
+			}
+			return &smtp.SMTPError{Code: 452, Message: "Send rate limit exceeded"}
+		}
+		return temporarySMTPError("commit delivery", commitErr)
 	}
 	keepOutboundSpool = true
 

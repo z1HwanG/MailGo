@@ -48,3 +48,36 @@ func TestAdminAllowIPsBlocksAndAllows(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminAllowIPsUsesConfiguredTrustedProxy(t *testing.T) {
+	prefix := netip.MustParsePrefix("10.0.0.0/8")
+	trustedProxy := netip.MustParsePrefix("127.0.0.0/8")
+	s := &Server{cfg: config.Config{
+		AdminTokens:    []string{"tok"},
+		AdminAllowIPs:  []netip.Prefix{prefix},
+		TrustedProxies: []netip.Prefix{trustedProxy},
+	}, sess: newSessions()}
+	handler := s.admin(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+
+	req := httptest.NewRequest(http.MethodGet, "/api/admin/stats", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Real-IP", "10.1.2.3")
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("trusted proxy status = %d, want 204 (admin allowlist saw real client IP)", rec.Code)
+	}
+
+	direct := &Server{cfg: config.Config{AdminTokens: []string{"tok"}, AdminAllowIPs: []netip.Prefix{prefix}}, sess: newSessions()}
+	directHandler := direct.admin(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/stats", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Real-IP", "10.1.2.3")
+	req.Header.Set("Authorization", "Bearer tok")
+	rec = httptest.NewRecorder()
+	directHandler(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("untrusted forwarded header status = %d, want 403 (proxy peer itself is not allowlisted)", rec.Code)
+	}
+}
