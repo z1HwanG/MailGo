@@ -1052,5 +1052,88 @@ function deferredSwitchHarness(extra) {
   for (const token of ['id="filterSelect"', 'id="accountMenu"', 'id="themeToggleBtn"']) assert(indexHtml.includes(token));
   assert(indexHtml.includes('role="menu"'));
 
+  // Batch 2 T7/T14: queue markup keeps existing columns and actions, labels mobile cards, and marks machine data.
+  const queueUi = uiHarness({ state: { mode: 'admin', adminTab: 'queue' } });
+  queueUi.sb.api = async (path) => {
+    if (path !== '/api/admin/queue?limit=100') return {};
+    return {
+      stats: { pending: 1, retrying: 2, in_progress: 0, failed: 1, partial: 0, delivered: 3, unknown: 0 },
+      items: [
+        {
+          id: 42, sender: 'sender@example.com', original_recipients: ['very-long-recipient@example.com'],
+          outcome: 'failed', attempts: 4, last_error: '550 permanent <rejected>', can_retry: true, in_progress: false,
+        },
+        { id: 43, sender: 'a@example.com', recipients: ['b@example.com'], in_progress: true, attempts: 1 },
+      ],
+    };
+  };
+  Object.assign(queueUi.sb, {
+    formatDateFull: String,
+    adminRunIsCurrent: () => true,
+    adminErr: (e) => { throw e; },
+  });
+  vm.runInContext(fn('renderAdminQueue'), queueUi.sb);
+  await queueUi.sb.renderAdminQueue({});
+  const queueHtml = queueUi.$('adminContent').innerHTML;
+  for (const token of [
+    'class="data-table queue-table"', 'class="queue-status-col"', 'class="queue-id mono tabular" data-label="ID"',
+    'class="queue-route mono" data-label="发件人 → 收件人"', 'class="queue-status" data-label="状态"',
+    'class="queue-error" data-label="重试次数 / 最后错误"', 'class="queue-actions" data-label="操作"',
+    'class="queue-route-values"', 'class="queue-status-values"', 'class="queue-error-values"',
+    'data-retry-q="42"', 'data-del-q="42"', 'class="queue-attempts mono tabular"',
+  ]) assert(queueHtml.includes(token), `queue markup missing ${token}`);
+  assert(queueHtml.includes('&lt;rejected&gt;'), 'queue error text is escaped');
+  assert(!queueHtml.includes('data-del-q="43"'), 'in-progress queue jobs keep delete disabled');
+
+  for (const token of [
+    'class="usage-quota mono tabular"', 'class="muted small mono"', 'class="muted small tabular"',
+  ]) assert(source.includes(token), `machine-data markup missing ${token}`);
+  const notifySource = fn('renderAdminNotify');
+  assert(notifySource.includes('<div class="notify-layout">'), 'notify form is wrapped in the constrained layout');
+  assert(!notifySource.includes('<span class="spacer"></span>'), 'notify actions stay left aligned without a spacer');
+
+  for (const token of [
+    'id="emptyRead"', '<kbd>C</kbd> 写邮件', '<kbd>/</kbd> 搜索', '<kbd>R</kbd> 刷新',
+    '<kbd>J</kbd>/<kbd>K</kbd> 上下封', '<kbd>Esc</kbd> 返回列表',
+  ]) assert(indexHtml.includes(token), `reading empty state missing ${token}`);
+
+  const styleCss = fs.readFileSync(path.join(__dirname, '..', 'static', 'style.css'), 'utf8');
+  for (const [name, value] of [['space-1', '4px'], ['space-2', '8px'], ['space-3', '12px'], ['space-4', '16px'], ['space-5', '24px'], ['space-6', '32px'], ['space-7', '48px'], ['space-8', '64px'], ['radius-card', '20px'], ['radius-button', '12px'], ['radius-input', '12px'], ['radius-badge', '8px']]) {
+    assert(styleCss.includes(`--${name}: ${value};`), `missing scale token --${name}`);
+  }
+  assert(styleCss.includes('font-family: var(--font-mono);') && styleCss.includes('font-variant-numeric: tabular-nums;'), 'machine-data utilities exist');
+  assert(/\.stat-value\s*\{[^}]*font-variant-numeric:\s*tabular-nums/.test(styleCss), 'stat values use tabular numerals');
+  assert(/\.data-table\s*\{[^}]*font-variant-numeric:\s*tabular-nums/.test(styleCss), 'table numbers use tabular numerals');
+  assert(/\.dns-code\s*\{[^}]*font-family:\s*var\(--font-mono\)/.test(styleCss), 'DNS records use monospace');
+  assert(/\.dns-check-item \.found\s*\{[^}]*font-family:\s*var\(--font-mono\)/.test(styleCss), 'DNS check values use monospace');
+
+  assert(/\.tag\s*\{[^}]*white-space:\s*nowrap/.test(styleCss), 'status badges never wrap');
+  assert(/\.queue-id\s*\{[^}]*white-space:\s*nowrap/.test(styleCss), 'queue IDs never wrap');
+  assert(/\.queue-status-col,\s*\.queue-status\s*\{[^}]*min-width:\s*112px/.test(styleCss), 'queue status column has a minimum width');
+  assert(/\.queue-actions-col,\s*\.queue-actions\s*\{[^}]*min-width:\s*136px/.test(styleCss), 'queue action column has a minimum width');
+
+  assert(/\.admin-topbar\s*\{[^}]*padding:\s*var\(--space-5\) var\(--space-5\)/.test(styleCss), 'admin title uses the shared left baseline');
+  assert(/\.admin-content\s*\{[^}]*padding:\s*var\(--space-4\) var\(--space-5\)/.test(styleCss), 'admin cards use the shared left baseline');
+  assert(/\.notify-layout\s*\{[^}]*max-width:\s*640px/.test(styleCss), 'notification form is limited to 640px');
+  assert(/\.notify-fields \.field\s*\{[^}]*flex-direction:\s*column/.test(styleCss), 'notification fields stack in one left-aligned column');
+  assert(/\.notify-channel-grid\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(min\(100%,\s*200px\),\s*1fr\)\)/.test(styleCss), 'notification channel grid adapts to container width');
+  assert(!/\.notify-channel-grid[^}]*grid-template-columns:\s*repeat\(2,/.test(styleCss), 'notification channel grid is not forced to two columns');
+  assert(!styleCss.includes('.notify-actions .spacer'), 'notification actions no longer push buttons to the right');
+  assert(/\.empty-state\s*\{[^}]*padding:\s*var\(--space-5\) var\(--space-6\) var\(--space-8\)/.test(styleCss), 'reading empty state sits above the vertical center');
+  assert(/\.empty-art\s*\{[^}]*width:\s*72px;\s*height:\s*72px/.test(styleCss), 'reading empty-state icon block is smaller');
+  assert(/\.empty-art svg\s*\{[^}]*width:\s*32px;\s*height:\s*32px/.test(styleCss), 'reading empty-state icon is smaller');
+  assert(/\.usage-quota\s*\{[^}]*white-space:\s*nowrap/.test(styleCss), 'desktop usage quota keeps tabular nowrap');
+  assert(/\.data-table\.queue-table td\.queue-route,\s*\.data-table\.queue-table td\.queue-status,\s*\.data-table\.queue-table td\.queue-error\s*\{[^}]*flex-direction:\s*column[^}]*text-align:\s*left/.test(styleCss), 'mobile queue route/status/error stack label and content');
+  assert(/\.data-table\.queue-table \.queue-route-values,\s*\.data-table\.queue-table \.queue-status-values,\s*\.data-table\.queue-table \.queue-error-values\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column[^}]*width:\s*100%/.test(styleCss), 'mobile queue multi-part cells use one vertical container');
+  assert(/\.data-table\.queue-table \.queue-route-values > div\s*\{[^}]*overflow-wrap:\s*anywhere/.test(styleCss), 'mobile queue addresses wrap');
+  assert(/\.data-table\.queue-table \.queue-error-detail\s*\{[^}]*max-width:\s*100%/.test(styleCss), 'mobile queue errors wrap');
+  assert(/\.data-table:not\(\.keep-table\) td\.usage-cell\s*\{[^}]*flex-wrap:\s*wrap/.test(styleCss), 'mobile usage cell wraps instead of clipping');
+  assert(/\.data-table:not\(\.keep-table\) td\.usage-cell \.usage-quota\s*\{[^}]*white-space:\s*normal[^}]*overflow-wrap:\s*anywhere/.test(styleCss), 'mobile usage quota can wrap');
+  assert(/\.data-table:not\(\.keep-table\) td\.usage-cell \.progress-mini\s*\{[^}]*flex:\s*1 0 100%[^}]*width:\s*100%[^}]*margin-left:\s*0/.test(styleCss), 'mobile usage progress bar takes its own row');
+  const rawSpacing = [...styleCss.matchAll(/(?:padding|margin|gap)(?:-[a-z]+)?\s*:\s*([^;{}]+);/g)]
+    .filter(([, value]) => /(?<![\w-])([4-9]|\d{2,})px/.test(value));
+  assert.strictEqual(rawSpacing.length, 0, `spacing declarations should reference the scale: ${rawSpacing.map((m) => m[0]).join(' | ')}`);
+  assert.strictEqual((styleCss.match(/\{/g) || []).length, (styleCss.match(/\}/g) || []).length, 'CSS braces stay balanced');
+
   console.log('Webmail source regression tests passed');
 })().catch((err) => { console.error(err); process.exit(1); });
