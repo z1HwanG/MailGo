@@ -21,6 +21,8 @@ const ICONS = {
   globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
   bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
   archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>',
+  sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
 };
 
 const state = {
@@ -271,7 +273,7 @@ $('dialogModal').addEventListener('click', (e) => { if (e.target === $('dialogMo
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   const toggle = $('themeToggleBtn');
-  toggle.textContent = theme === 'dark' ? '☀️' : '🌙';
+  toggle.innerHTML = theme === 'dark' ? ICONS.sun : ICONS.moon;
   toggle.setAttribute('aria-label', theme === 'dark' ? '切换到浅色主题' : '切换到深色主题');
 }
 function toggleTheme() {
@@ -285,7 +287,7 @@ $('themeToggleBtn').onclick = () => {
   toggleTheme();
 };
 
-const AVATAR_COLORS = ['#4f46e5', '#0891b2', '#059669', '#d97706', '#dc2626', '#7c3aed', '#db2777', '#2563eb'];
+const AVATAR_COLORS = ['#4f46e5', '#2563eb', '#0369a1', '#7c3aed', '#4338ca', '#075985', '#7e22ce', '#1d4ed8'];
 function avatarColor(str) {
   let h = 0;
   for (const ch of String(str || '')) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
@@ -296,6 +298,129 @@ function initialsFromEmail(raw) {
   const match = s.match(/^([^<]*?)\s*</);
   const name = (match ? match[1].trim() : s.split('@')[0]) || '?';
   return (name[0] || '?').toUpperCase();
+}
+function decodeRfc2047(raw) {
+  const text = String(raw || '');
+  const wordRe = /=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=/g;
+  const decodeWord = (match) => {
+    const charset = String(match[1]).toLowerCase().replace(/\*.*$/, '');
+    const encoding = String(match[2]).toUpperCase();
+    const payload = String(match[3]);
+    const label = ({
+      'utf-8': 'utf-8',
+      'utf8': 'utf-8',
+      'us-ascii': 'utf-8',
+      'ascii': 'utf-8',
+      'iso-8859-1': 'iso-8859-1',
+      'latin1': 'iso-8859-1',
+      'latin-1': 'iso-8859-1',
+      'gb2312': 'gbk',
+      'gbk': 'gbk',
+      'gb18030': 'gb18030',
+      'big5': 'big5',
+      'big5-hkscs': 'big5',
+    })[charset];
+    if (!label || typeof TextDecoder !== 'function') return null;
+    try {
+      let bytes;
+      if (encoding === 'B') {
+        const binary = atob(payload.replace(/\s+/g, ''));
+        bytes = [];
+        for (let i = 0; i < binary.length; i++) bytes.push(binary.charCodeAt(i));
+      } else {
+        bytes = [];
+        for (let i = 0; i < payload.length; i++) {
+          const ch = payload[i];
+          if (ch === '_') bytes.push(0x20);
+          else if (ch === '=' && /^[0-9a-fA-F]{2}$/.test(payload.slice(i + 1, i + 3))) {
+            bytes.push(parseInt(payload.slice(i + 1, i + 3), 16));
+            i += 2;
+          } else {
+            bytes.push(ch.charCodeAt(0) & 0xff);
+          }
+        }
+      }
+      return new TextDecoder(label, { fatal: true }).decode(new Uint8Array(bytes));
+    } catch (_) {
+      return null;
+    }
+  };
+  const tokens = [];
+  let last = 0;
+  let match;
+  while ((match = wordRe.exec(text))) {
+    tokens.push({ type: 'text', value: text.slice(last, match.index) });
+    tokens.push({ type: 'word', raw: match[0], decoded: decodeWord(match) });
+    last = match.index + match[0].length;
+  }
+  if (!tokens.some((token) => token.type === 'word')) return text;
+  tokens.push({ type: 'text', value: text.slice(last) });
+  let out = '';
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === 'word') {
+      out += token.decoded !== null ? token.decoded : token.raw;
+    } else if (token.value) {
+      const prev = tokens[i - 1];
+      const next = tokens[i + 1];
+      const betweenDecoded = prev && prev.type === 'word' && prev.decoded !== null
+        && next && next.type === 'word' && next.decoded !== null;
+      out += /^\s+$/.test(token.value) && betweenDecoded ? '' : token.value;
+    }
+  }
+  return out;
+}
+function messageSenderLabel(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '未知发件人';
+  const match = text.match(/^(.*)<([^<>]*)>\s*$/);
+  if (match) {
+    let name = match[1].trim();
+    if (name.length >= 2 && name[0] === '"' && name[name.length - 1] === '"') {
+      name = name.slice(1, -1).replace(/\\(.)/g, '$1');
+    }
+    name = decodeRfc2047(name).trim();
+    if (name) return name;
+    const address = match[2].trim();
+    return address || '未知发件人';
+  }
+  const decoded = decodeRfc2047(text).trim();
+  return decoded || '未知发件人';
+}
+function messagePreviewSnippet(raw) {
+  const text = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  const chars = Array.from(text);
+  const closers = new Set(['"', "'", '”', '’', '」', '』', '》', '）', ')', '】', ']']);
+  const abbrev = /^(?:dr|mr|mrs|ms|prof|sr|jr|st|vs|etc|inc|ltd|co|no|fig|vol|dept|approx|ave|blvd|rd)$/i;
+  let end = chars.length;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const next = chars[i + 1];
+    const sentenceEnd = ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?'
+      || (ch === '.' && (next === undefined || next === ' ' || closers.has(next)));
+    if (!sentenceEnd) continue;
+    if (ch === '.') {
+      const before = chars.slice(0, i).join('').trimEnd();
+      const token = (before.match(/([A-Za-z0-9.]+)$/) || [''])[0];
+      if (token
+        && ((token.length === 1 && /[A-Za-z]/.test(token))
+          || /^\d{1,3}$/.test(token)
+          || abbrev.test(token)
+          || /^(?:[A-Za-z]\.)+[A-Za-z]$/.test(token))) {
+        continue;
+      }
+    }
+    end = i + 1;
+    while (end < chars.length && closers.has(chars[end])) end++;
+    break;
+  }
+  let out = chars.slice(0, end).join('').trim();
+  const max = 80;
+  if (Array.from(out).length > max) {
+    out = Array.from(out).slice(0, max).join('').replace(/…$/, '') + '…';
+  }
+  return out;
 }
 function formatBytes(n) {
   n = Number(n || 0);
@@ -889,8 +1014,17 @@ $('loginForm').addEventListener('submit', async (e) => {
 });
 
 $('toggleLoginPass').onclick = () => {
-  $('loginPass').type = $('loginPass').type === 'password' ? 'text' : 'password';
+  setLoginPassVisible($('loginPass').type === 'password');
 };
+function setLoginPassVisible(visible) {
+  $('loginPass').type = visible ? 'text' : 'password';
+  const btn = $('toggleLoginPass');
+  if (!btn) return;
+  const label = visible ? '隐藏密码' : '显示密码';
+  btn.setAttribute('aria-label', label);
+  btn.setAttribute('aria-pressed', String(!!visible));
+  btn.title = label;
+}
 
 async function handleLogout() {
   mailboxSwitchSeq++;
@@ -1228,9 +1362,29 @@ function renderMessageList() {
   updateListSummary();
 
   if (!state.messages.length) {
-    const html = state.listStale
-      ? '<div class="list-empty"><strong>结果已变化</strong>当前页已超出范围，请刷新或翻页查看最新列表。</div>'
-      : `<div class="list-empty"><strong>${state.query ? '没有找到匹配的邮件' : '这里空空如也'}</strong>${state.query ? '试试其他关键词' : '新邮件到达后会自动显示在这里'}</div>`;
+    let html;
+    if (state.listStale) {
+      html = '<div class="list-empty"><strong>结果已变化</strong>当前页已超出范围，请刷新或翻页查看最新列表。</div>';
+    } else {
+      const filteredView = state.quickView === 'unread' || state.quickView === 'starred'
+        || state.filter === 'unread' || state.filter === 'starred';
+      let title, detail;
+      if (state.query) {
+        title = '没有找到匹配的邮件';
+        detail = filteredView
+          ? '试试其他关键词，在搜索框中按 Esc 清除搜索，或将筛选切回「全部」。'
+          : '试试其他关键词，或在搜索框中按 Esc 清除搜索。';
+      } else if (filteredView) {
+        title = '当前筛选下没有邮件';
+        detail = '将筛选切回「全部」，或在侧栏切换其他文件夹查看。';
+      } else {
+        title = '这个文件夹还没有邮件';
+        detail = state.folder === 'Drafts'
+          ? '在侧栏点击「写邮件」开始撰写第一封邮件。'
+          : '按 R 刷新，或在侧栏切换其他文件夹查看。';
+      }
+      html = `<div class="list-empty"><strong>${title}</strong>${detail}</div>`;
+    }
     if (html !== messageListHTML) { list.innerHTML = html; messageListHTML = html; }
     renderBatchBar();
     return;
@@ -1244,7 +1398,7 @@ function renderMessageList() {
       <label class="msg-check" data-stop="1"><input type="checkbox" data-check="${m.id}" ${checked ? 'checked' : ''}></label>
       <div class="msg-body" data-open="${m.id}">
         <div class="msg-top">
-          <span class="msg-sender">${esc(m.from || '未知发件人').replace(/<.*>/, '').trim() || esc(m.from)}</span>
+          <span class="msg-sender">${esc(messageSenderLabel(m.from))}</span>
           <span class="msg-time">${formatDateShort(m.date)}</span>
         </div>
         <div class="msg-subj-row">
@@ -1254,7 +1408,7 @@ function renderMessageList() {
         </div>
         <div class="msg-bottom">
           ${m.has_attachment ? `<span class="attach-mini" title="含附件">${ICONS.paperclip}</span>` : ''}
-          <span class="msg-preview">${esc(m.preview || '')}</span>
+          <span class="msg-preview">${esc(messagePreviewSnippet(m.preview))}</span>
         </div>
       </div>
     </div>`;
@@ -2292,11 +2446,11 @@ async function renderAdminOverview(ctx = currentAdminRun) {
         <div class="stat-card"><div class="stat-label">外发队列</div><div class="stat-value">${s.queue_pending}</div>${Number(s.queue_failed || 0) > 0 ? `<div class="stat-sub danger-text">${s.queue_failed} 封投递失败</div>` : ''}</div>
       </div>
       <div class="card">
-        <h3>运行配置状态</h3>
+        <div class="card-head"><div><h3>运行配置</h3><p class="muted small" style="margin:4px 0 0">以下为服务器当前配置值；TLS / DKIM 标签仅表示配置是否齐备，不代表 SMTP / IMAP 连通性或实时投递探测结果。</p></div></div>
         <div class="kv-grid">
           <div class="kv-row"><span>服务主机名</span><strong>${esc(s.hostname)}</strong></div>
-          <div class="kv-row"><span>TLS / STARTTLS</span><span class="tag ${s.tls_enabled ? 'green' : 'amber'}">${s.tls_enabled ? '已启用' : '未配置'}</span></div>
-          <div class="kv-row"><span>DKIM 签名</span><span class="tag ${s.dkim_enabled ? 'green' : 'amber'}">${s.dkim_enabled ? '已启用' : '未配置'}</span></div>
+          <div class="kv-row"><span>TLS / STARTTLS 证书</span><span class="tag ${s.tls_enabled ? 'green' : 'amber'}">${s.tls_enabled ? '已配置' : '未配置'}</span></div>
+          <div class="kv-row"><span>DKIM 签名</span><span class="tag ${s.dkim_enabled ? 'green' : 'amber'}">${s.dkim_enabled ? '已配置' : '未配置'}</span></div>
           <div class="kv-row"><span>智能中继 (RELAY_HOST)</span><strong>${s.relay_host ? esc(s.relay_host) : '直连对方 MX'}</strong></div>
         </div>
         <div class="backup-policy-section">
@@ -2412,7 +2566,7 @@ async function renderAdminUsers(ctx = currentAdminRun) {
               <button class="btn ghost sm" data-edit-user="${esc(u.email)}" data-admin="${u.is_admin ? 1 : 0}" data-quota="${Math.round((u.quota_bytes || 0) / 1048576)}">管理</button>
               ${u.email !== state.account ? `<button class="btn danger sm" data-del-user="${esc(u.email)}">删除</button>` : ''}
             </td>
-          </tr>`).join('')}</tbody>
+          </tr>`).join('') || '<tr><td colspan="5" class="muted">尚无用户。填写上方「创建新邮箱用户」表单并点击「创建用户」创建第一个账号。</td></tr>'}</tbody>
         </table></div>
       </div>`;
     const readNonNegativeInt = (input, label, max) => {
@@ -2681,7 +2835,7 @@ async function renderAdminDomains(ctx = currentAdminRun) {
               <button class="btn ghost sm" data-dkim="${esc(d.name)}">${d.dkim_enabled ? '轮换 DKIM' : '生成 DKIM'}</button>
               <button class="btn danger sm" data-del-domain="${esc(d.name)}">删除</button>
             </td>
-          </tr>`).join('') || '<tr><td colspan="6" class="muted">暂无域名记录</td></tr>'}</tbody>
+          </tr>`).join('') || '<tr><td colspan="6" class="muted">尚无域名。在上方输入域名并点击「添加域名」。</td></tr>'}</tbody>
         </table></div>
       </div>
       <div id="dnsCheckBox"></div>
@@ -2801,12 +2955,16 @@ async function showDNSCheck(domain) {
   try {
     const data = await api('/api/admin/dns/check?domain=' + encodeURIComponent(domain));
     const s = data.summary || {};
+    const checkedRaw = data.checked_at ? String(data.checked_at).trim() : '';
+    const checkedTime = checkedRaw ? (formatDateFull(checkedRaw) || checkedRaw) : '';
+    const checkedLabel = checkedTime ? `本次检测：${checkedTime}` : '本次检测已完成';
     const statusTag = { ok: '<span class="tag green">通过</span>', warn: '<span class="tag amber">警告</span>', fail: '<span class="tag red">未通过</span>' };
     box.innerHTML = `<div class="card">
       <div class="card-head">
         <h3>${esc(domain)} 的 DNS 解析检测</h3>
-        <span class="muted small tabular">通过 ${s.ok || 0} · 警告 ${s.warn || 0} · 未通过 ${s.fail || 0} · ${esc(data.checked_at || '')}</span>
+        <span class="muted small tabular">通过 ${s.ok || 0} · 警告 ${s.warn || 0} · 未通过 ${s.fail || 0} · ${esc(checkedLabel)}</span>
       </div>
+      <p class="muted small" style="margin:0 0 10px">检测范围：MX、A/AAAA、SPF、DKIM、DMARC。结果为本次实时 DNS 查询，不保存历史记录。</p>
       <div class="dns-check-list">${(data.items || []).map((it) => `<div class="dns-check-item">
         <div class="head">${statusTag[it.status] || ''}<strong>${esc(it.label)}</strong><span class="muted small">${esc(it.detail || '')}</span></div>
         ${it.expected ? `<div class="found">期望：${esc(it.expected)}</div>` : ''}
@@ -2863,7 +3021,7 @@ async function renderAdminQueue(ctx = currentAdminRun) {
               ${q.in_progress ? '' : `<button class="btn danger sm" data-del-q="${q.id}">删除</button>`}
             </td>
           </tr>`;
-          }).join('') || '<tr><td colspan="5" class="muted">外发队列为空</td></tr>'}</tbody>
+          }).join('') || '<tr><td colspan="5" class="muted">外发队列为空。点击「返回邮箱」写邮件，新提交的邮件会显示在这里。</td></tr>'}</tbody>
         </table></div>
       </div>`;
     document.querySelectorAll('[data-retry-q]').forEach((btn) => {
@@ -3485,7 +3643,7 @@ function backupRowsHTML(backups) {
       <button class="btn subtle sm" data-restore-bk="${esc(b.name)}">恢复</button>
       <button class="btn danger sm" data-del-bk="${esc(b.name)}">删除</button>
     </td>
-  </tr>`).join('') || '<tr><td colspan="4" class="muted">还没有备份文件，点击右上角立即备份</td></tr>';
+  </tr>`).join('') || '<tr><td colspan="4" class="muted">尚无备份。点击「立即创建备份」创建第一份备份。</td></tr>';
 }
 
 async function renderAdminBackups(ctx = currentAdminRun) {

@@ -145,6 +145,7 @@ html[data-theme="dark"] .btn.ghost { background: rgba(255, 255, 255, 0.04); }
 .btn.sm { padding: var(--space-1) var(--space-3); font-size: 12px; border-radius: var(--radius-button); }
 .btn.lg { padding: var(--space-3) var(--space-5); font-size: 15px; border-radius: var(--radius-button); }
 .btn.full { width: 100%; }
+.file-btn svg { width: 16px; height: 16px; display: block; flex: none; }
 .icon-btn {
   display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px;
   border-radius: var(--radius-button); border: 1px solid transparent; background: transparent; color: var(--text-2);
@@ -171,7 +172,10 @@ input:focus, textarea:focus, select:focus, .body-rich-input:focus { border-color
 .field input, .field select { width: 100%; margin-top: var(--space-2); }
 .input-wrap { position: relative; margin-top: var(--space-2); }
 .input-wrap input { width: 100%; margin-top: 0; }
-.input-suffix { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: none; cursor: pointer; color: var(--muted); padding: var(--space-1) var(--space-2); }
+.input-suffix { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: inline-flex; align-items: center; justify-content: center; background: none; border: none; cursor: pointer; color: var(--muted); padding: var(--space-1) var(--space-2); }
+.input-suffix:hover { color: var(--text); }
+.input-suffix:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; border-radius: var(--radius-badge); }
+.input-suffix svg { width: 16px; height: 16px; display: block; }
 .check-label { display: inline-flex; align-items: center; gap: var(--space-1); font-size: 12px; cursor: pointer; color: var(--text-2); }
 .check-label input, .msg-check input, .domain-check input { width: 15px; height: 15px; padding: 0; accent-color: var(--primary); cursor: pointer; box-shadow: none; backdrop-filter: none; }
 input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; min-width: 16px; flex: 0 0 16px; margin: 0; padding: 0; border: 1px solid var(--border-strong); box-shadow: none; backdrop-filter: none; appearance: auto; accent-color: var(--primary); vertical-align: middle; }
@@ -290,6 +294,7 @@ html[data-theme="dark"] .login-card { background: transparent; }
 .account-menu-btn[aria-expanded="true"] .account-chevron { transform: rotate(180deg); }
 .account-theme-btn { width: 36px; height: 44px; border-radius: var(--radius-button); border-color: var(--border); background: var(--surface-2); }
 .account-theme-btn:hover:not(:disabled) { border-color: var(--primary); }
+.account-theme-btn svg { width: 18px; height: 18px; display: block; }
 .mailbox-opt-avatar { width: 20px; height: 20px; border-radius: 50%; flex-shrink: 0; color: #fff; font-size: 9px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; }
 .mailbox-opt-text { flex: 1; min-width: 0; display: flex; align-items: center; flex-wrap: nowrap; gap: var(--space-1); }
 .mailbox-opt-email { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.2; font-size: 11.5px; font-weight: 600; }

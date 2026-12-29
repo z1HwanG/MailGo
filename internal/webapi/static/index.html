@@ -39,7 +39,7 @@
             <label class="field">密码
               <div class="input-wrap">
                 <input id="loginPass" type="password" placeholder="请输入密码" autocomplete="current-password" required>
-                <button type="button" id="toggleLoginPass" class="input-suffix" title="显示密码">👁</button>
+                <button type="button" id="toggleLoginPass" class="input-suffix" title="显示密码" aria-label="显示密码" aria-pressed="false"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
               </div>
             </label>
             <button id="loginBtn" type="submit" class="btn primary full lg">登录邮箱</button>
@@ -156,7 +156,7 @@
               </span>
               <svg class="account-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
             </button>
-            <button id="themeToggleBtn" class="icon-btn account-theme-btn" title="切换深浅色主题" aria-label="切换深浅色主题">🌙</button>
+            <button id="themeToggleBtn" class="icon-btn account-theme-btn" title="切换深浅色主题" aria-label="切换深浅色主题"><span data-icon="moon"></span></button>
           </div>
         </div>
         <div class="storage-card">
@@ -368,7 +368,7 @@
         <div id="attachList" class="compose-attach-list"></div>
       </div>
       <div class="compose-footer">
-        <label class="btn ghost sm file-btn">📎 添加附件<input id="attachInput" type="file" multiple hidden></label>
+        <label class="btn ghost sm file-btn"><span data-icon="paperclip"></span> 添加附件<input id="attachInput" type="file" multiple hidden></label>
         <button id="saveDraftBtn" type="button" class="btn ghost sm">存草稿</button>
         <span class="muted small" id="sendMsg"></span>
         <div class="spacer"></div>

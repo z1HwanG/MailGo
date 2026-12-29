@@ -254,6 +254,8 @@ function uiHarness(extra = {}) {
   }, extra.state || {});
   const sb = {
     console, Number, String, Map, Set, Promise, URLSearchParams, AbortController,
+    atob: (value) => Buffer.from(String(value), 'base64').toString('binary'),
+    TextDecoder: global.TextDecoder || require('util').TextDecoder,
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
     localStorage,
     window: { innerWidth: extra.innerWidth || 1200, innerHeight: extra.innerHeight || 800, matchMedia: () => ({ matches: false }), addEventListener() {}, getSelection: () => null },
@@ -261,7 +263,10 @@ function uiHarness(extra = {}) {
     location: { origin: 'https://mail.example' },
     document, $: getEl, state,
     esc: (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
-    ICONS: { inbox: '', send: '', file: '', trash: '', folder: '' },
+    ICONS: {
+      inbox: '', send: '', file: '', trash: '', folder: '',
+      moon: '<svg data-theme-icon="moon"></svg>', sun: '<svg data-theme-icon="sun"></svg>',
+    },
     initialsFromEmail: (raw) => String(raw || '?').trim().charAt(0).toUpperCase() || '?',
     avatarColor: () => '#000',
     folderLabel: (f) => ({ INBOX: '收件箱', Sent: '已发送', Drafts: '草稿箱', Trash: '已删除' })[f] || f,
@@ -337,6 +342,9 @@ function uiHarness(extra = {}) {
   const actualLoadMessages = sb.__loadMessages;
   sb.loadMessages = (...args) => { calls.loadMessages++; return actualLoadMessages(...args); };
   for (const name of ['fitAccountMenu', 'handleViewportResize', 'focusAccountEntry']) {
+    if (source.includes('function ' + name + '(')) vm.runInContext(fn(name), sb);
+  }
+  for (const name of ['decodeRfc2047', 'messageSenderLabel', 'messagePreviewSnippet', 'setLoginPassVisible']) {
     if (source.includes('function ' + name + '(')) vm.runInContext(fn(name), sb);
   }
 
@@ -631,7 +639,7 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
   assert.strictEqual(emptyUi.$('listRangeText').textContent, '0 封邮件');
   assert.strictEqual(emptyUi.$('prevPageBtn').disabled, true);
   assert.strictEqual(emptyUi.$('nextPageBtn').disabled, true);
-  assert(emptyUi.$('msgList').innerHTML.includes('这里空空如也'));
+  assert(emptyUi.$('msgList').innerHTML.includes('这个文件夹还没有邮件'));
 
   // T2: an out-of-range page response refetches the last valid page instead of rendering a clamped empty page.
   for (const [startOffset, total, lastOffset, range] of [
@@ -1139,17 +1147,18 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
   const themeUi = uiHarness();
   themeUi.sb.applyTheme('light');
   assert.strictEqual(themeUi.document.documentElement.dataset.theme, 'light');
-  assert.strictEqual(themeUi.$('themeToggleBtn').textContent, '🌙');
+  assert.strictEqual(themeUi.$('themeToggleBtn').innerHTML, themeUi.sb.ICONS.moon);
+  assert(!/[🌙☀️]/u.test(themeUi.$('themeToggleBtn').innerHTML), 'light theme uses a line icon, not an emoji');
   assert.strictEqual(themeUi.$('themeToggleBtn').getAttribute('aria-label'), '切换到深色主题');
   themeUi.sb.toggleTheme();
   assert.strictEqual(themeUi.document.documentElement.dataset.theme, 'dark');
   assert.strictEqual(themeUi.sb.localStorage.getItem('mailgo_theme'), 'dark');
-  assert.strictEqual(themeUi.$('themeToggleBtn').textContent, '☀️');
+  assert.strictEqual(themeUi.$('themeToggleBtn').innerHTML, themeUi.sb.ICONS.sun);
   assert.strictEqual(themeUi.$('themeToggleBtn').getAttribute('aria-label'), '切换到浅色主题');
   themeUi.sb.toggleTheme();
   assert.strictEqual(themeUi.document.documentElement.dataset.theme, 'light');
   assert.strictEqual(themeUi.sb.localStorage.getItem('mailgo_theme'), 'light');
-  assert.strictEqual(themeUi.$('themeToggleBtn').textContent, '🌙');
+  assert.strictEqual(themeUi.$('themeToggleBtn').innerHTML, themeUi.sb.ICONS.moon);
   assert.strictEqual(themeUi.$('themeToggleBtn').getAttribute('aria-label'), '切换到深色主题');
 
   // Shortcuts: C / / R J K, Escape, and input/select/account-menu guards.
@@ -1641,6 +1650,10 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
       return {};
     };
     await ui.sb.renderAdminUsers({ tab: 'users', seq: 1 });
+    const emptyUsersHtml = ui.$('adminContent').innerHTML;
+    assert(emptyUsersHtml.includes('尚无用户。填写上方「创建新邮箱用户」表单并点击「创建用户」创建第一个账号。'),
+      'empty user list points to the existing create-user form');
+    assert(!emptyUsersHtml.includes('暂无数据'));
     ui.$('regInviteLimit').value = '4';
     ui.$('regGenInviteBtn').onclick();
     await flushMicrotasks();
@@ -2143,6 +2156,236 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
     assert.strictEqual(confirmCalls, 2, 'delete still confirms before acting');
     assert.strictEqual(deleteCalls, 0, 'cancelled delete does nothing');
     assert.strictEqual(intervalInput.value, '11', 'row actions keep unsaved policy draft');
+  }
+
+  // Batch 4 T12: configuration, live statistics, and this-run DNS checks are labeled accurately.
+  {
+    const ovUi = uiHarness({ state: { mode: 'admin', adminTab: 'overview' } });
+    Object.assign(ovUi.sb, {
+      adminRunIsCurrent: () => true,
+      adminErr: (e) => { throw e; },
+      waitForPendingBackupSettingsSave: async () => {},
+      backupSettingsEditorHTML: () => '<div data-backup-settings></div>',
+      bindBackupSettingsEditor: () => {},
+    });
+    vm.runInContext(fn('renderAdminOverview'), ovUi.sb);
+    ovUi.sb.api = async (path) => {
+      if (path === '/api/admin/stats') {
+        return {
+          users: 2, domains: 1, messages: 7, queue_pending: 0, queue_failed: 0,
+          hostname: 'mail.example', tls_enabled: true, dkim_enabled: false, relay_host: '',
+        };
+      }
+      if (path === '/api/admin/backup-settings') return { interval_seconds: 3600, keep: 5 };
+      return {};
+    };
+    await ovUi.sb.renderAdminOverview({ tab: 'overview', seq: 1 });
+    const overviewHtml = ovUi.$('adminContent').innerHTML;
+    assert(overviewHtml.includes('<div class="stat-label">邮箱账户</div><div class="stat-value">2</div>'),
+      'overview keeps real database statistics');
+    assert(overviewHtml.includes('运行配置') && overviewHtml.includes('不代表 SMTP / IMAP 连通性'),
+      'overview labels configuration instead of claiming SMTP/IMAP probes');
+    assert(overviewHtml.includes('TLS / STARTTLS 证书') && overviewHtml.includes('已配置') && overviewHtml.includes('未配置'),
+      'certificate and DKIM tags describe configured state');
+    assert(overviewHtml.includes('直连对方 MX'));
+    for (const token of ['系统状态正常', '全部通过', '上次检查', '最近一封邮件已于']) {
+      assert(!overviewHtml.includes(token), `overview must not fabricate status text: ${token}`);
+    }
+
+    const dnsUi = uiHarness({ state: { mode: 'admin', adminTab: 'domains' } });
+    const formatted = [];
+    dnsUi.sb.formatDateFull = (iso) => {
+      formatted.push(iso);
+      return iso === '2026-12-30T09:05:00Z' ? '2026/12/30 09:05:00' : '';
+    };
+    vm.runInContext(fn('showDNSCheck'), dnsUi.sb);
+    dnsUi.sb.api = async (path) => {
+      if (!path.startsWith('/api/admin/dns/check')) return {};
+      return {
+        checked_at: '2026-12-30T09:05:00Z',
+        summary: { ok: 3, warn: 1, fail: 1 },
+        items: [{ key: 'mx', label: 'MX 邮件交换记录', status: 'ok', detail: 'MX 已指向本机邮件主机名' }],
+      };
+    };
+    await dnsUi.sb.showDNSCheck('example.com');
+    const dnsHtml = dnsUi.$('dnsCheckBox').innerHTML;
+    assert.deepStrictEqual(formatted, ['2026-12-30T09:05:00Z'], 'DNS check formats the API checked_at value');
+    assert(dnsHtml.includes('通过 3 · 警告 1 · 未通过 1'), 'DNS check shows the real summary counts');
+    assert(dnsHtml.includes('本次检测：2026/12/30 09:05:00'), 'DNS check labels the timestamp as this run');
+    assert(dnsHtml.includes('检测范围：MX、A/AAAA、SPF、DKIM、DMARC'));
+    assert(dnsHtml.includes('不保存历史记录'), 'DNS check does not imply persisted history');
+    assert(!dnsHtml.includes('上次检查'));
+
+    dnsUi.sb.api = async () => ({ checked_at: '', summary: { ok: 0, warn: 0, fail: 0 }, items: [] });
+    await dnsUi.sb.showDNSCheck('example.com');
+    const dnsNoTime = dnsUi.$('dnsCheckBox').innerHTML;
+    assert(dnsNoTime.includes('本次检测已完成') && !dnsNoTime.includes('本次检测：'),
+      'missing checked_at falls back without an empty timestamp placeholder');
+  }
+
+  // Batch 4 T13: list sender display names and first-sentence previews stay escaped and preserve body labels.
+  {
+    const ui = uiHarness({
+      state: {
+        messages: [
+          { id: 1, from: '"Doe, John" <john@example.com>', preview: 'First sentence. Second sentence.', subject: 'S1', flags: ['\\Seen'], date: '' },
+          { id: 2, from: '=?utf-8?q?J=C3=B6hn_Doe?= <john@example.com>', preview: 'Hello world. Second sentence.', subject: 'S2', flags: ['\\Seen'], date: '' },
+          { id: 3, from: '<pure@example.com>', preview: '<b>Escaped</b> & "quotes". Later', subject: 'S3', flags: ['\\Seen'], date: '' },
+          { id: 4, from: 'plain@example.com', preview: '> From: Carol\n> Subject: Quote\n> 引用第一句。引用第二句。', subject: 'S4', flags: ['\\Seen'], date: '' },
+          { id: 5, from: '', preview: '<img src=x onerror=alert(1)>. Later', subject: 'S5', flags: ['\\Seen'], date: '' },
+          { id: 6, from: '=?UTF-8?B?5byg5LiJ?= <zhang@example.com>', preview: 'Base64 name. Later', subject: 'S6', flags: ['\\Seen'], date: '' },
+          { id: 7, from: '"John \\"Q\\" Doe" <j@example.com>', preview: '', subject: 'S7', flags: ['\\Seen'], date: '' },
+        ],
+      },
+    });
+    ui.$('msgList').innerHTML = '';
+    ui.sb.renderMessageList();
+    const html = ui.$('msgList').innerHTML;
+    const senders = [...html.matchAll(/<span class="msg-sender">([\s\S]*?)<\/span>/g)].map((m) => m[1]);
+    const previews = [...html.matchAll(/<span class="msg-preview">([\s\S]*?)<\/span>/g)].map((m) => m[1]);
+    assert.deepStrictEqual(senders, [
+      'Doe, John', 'Jöhn Doe', 'pure@example.com', 'plain@example.com',
+      '未知发件人', '张三', 'John &quot;Q&quot; Doe',
+    ]);
+    assert.strictEqual(previews[0], 'First sentence.');
+    assert.strictEqual(previews[1], 'Hello world.');
+    assert.strictEqual(previews[2], '&lt;b&gt;Escaped&lt;/b&gt; &amp; &quot;quotes&quot;.');
+    assert(previews[3].includes('From: Carol') && previews[3].includes('Subject: Quote')
+      && previews[3].includes('引用第一句。') && !previews[3].includes('引用第二句'),
+      'forwarded From/Subject lines are preserved while truncating after the first sentence');
+    assert(previews[4].includes('&lt;img') && !html.includes('<img src=x'), 'preview content is escaped');
+    assert.strictEqual(previews[5], 'Base64 name.');
+    assert.strictEqual(ui.calls.api.length, 0, 'list rendering does not fetch raw messages per row');
+    assert.strictEqual(ui.sb.messagePreviewSnippet('From: Alice Actual body. Next sentence.'), 'From: Alice Actual body.');
+    assert.strictEqual(ui.sb.messagePreviewSnippet('Hi Dr. Smith, e.g. this is one. Next sentence.'), 'Hi Dr. Smith, e.g. this is one.');
+    assert.strictEqual(ui.sb.messagePreviewSnippet('1. First item. Second item.'), '1. First item.');
+    assert.strictEqual(ui.sb.messagePreviewSnippet('他说「你好。」然后走了。'), '他说「你好。」');
+    assert.strictEqual(ui.sb.messagePreviewSnippet('He said "Hi." Then left.'), 'He said "Hi."');
+    assert.strictEqual(ui.sb.messagePreviewSnippet('Complete first sentence. Second sentence.'), 'Complete first sentence.');
+    assert.strictEqual(ui.sb.messagePreviewSnippet('A'.repeat(89) + '. Second'), 'A'.repeat(80) + '…');
+    assert.strictEqual(ui.sb.messagePreviewSnippet('A'.repeat(90)), 'A'.repeat(80) + '…');
+    assert.strictEqual(ui.sb.decodeRfc2047('=?utf-8?q?Doe=2C_John?= =?utf-8?q?_Smith?='), 'Doe, John Smith');
+    assert.strictEqual(ui.sb.messageSenderLabel('"Doe, John" <john@example.com>'), 'Doe, John');
+    assert.strictEqual(ui.sb.messageSenderLabel('<pure@example.com>'), 'pure@example.com');
+    assert.strictEqual(ui.sb.messageSenderLabel('plain@example.com'), 'plain@example.com');
+    assert.strictEqual(ui.sb.decodeRfc2047('=?gb2312?q?=D5=C5=C8=FD?='), '张三');
+    assert.strictEqual(ui.sb.decodeRfc2047('=?gbk?q?=D5=C5=C8=FD?='), '张三');
+    assert.strictEqual(ui.sb.decodeRfc2047('=?gb18030?q?=95=32=82=36?='), '𠀀');
+    assert.strictEqual(ui.sb.decodeRfc2047('=?big5?q?=B1=69=A4=54?='), '張三');
+    assert.strictEqual(ui.sb.decodeRfc2047('=?x-unknown?q?Hello?= =?utf-8?q?World?='), '=?x-unknown?q?Hello?= World');
+    assert.strictEqual(ui.sb.decodeRfc2047('=?x-unknown?q?Hello?= =?x-unknown?q?World?='), '=?x-unknown?q?Hello?= =?x-unknown?q?World?=');
+  }
+
+  // Batch 4 T15: emoji controls become line icons and default avatars stay in the blue-purple palette.
+  {
+    assert(!/[🌙☀️👁📎]/u.test(indexHtml + source), 'emoji control glyphs are removed from the Webmail UI');
+    const loginToggleTag = indexHtml.match(/<button[^>]*id="toggleLoginPass"[^>]*>/)[0];
+    assert(loginToggleTag.includes('aria-label="显示密码"') && loginToggleTag.includes('aria-pressed="false"'));
+    assert(/<button[^>]*id="toggleLoginPass"[^>]*>[\s\S]*?<svg[\s\S]*?aria-hidden="true"[\s\S]*?<\/button>/.test(indexHtml),
+      'login password toggle uses an aria-hidden line SVG');
+    assert(indexHtml.includes('<span data-icon="paperclip"></span> 添加附件'), 'attachment control keeps its text with the shared line icon');
+    assert(/moon:\s*'<svg[^']*stroke="currentColor"/.test(source) && /sun:\s*'<svg[^']*stroke="currentColor"/.test(source),
+      'theme line icons follow the existing SVG style');
+
+    const paletteMatch = source.match(/const AVATAR_COLORS = (\[[^\]]+\]);/);
+    assert(paletteMatch, 'avatar palette declaration exists');
+    const palette = JSON.parse(paletteMatch[1].replace(/'/g, '"'));
+    assert.strictEqual(palette.length, 8);
+    const hue = (hex) => {
+      const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+      const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+      if (!d) return 0;
+      let h;
+      if (max === r) h = ((g - b) / d) % 6;
+      else if (max === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h *= 60;
+      return h < 0 ? h + 360 : h;
+    };
+    assert(palette.every((hex) => { const h = hue(hex); return h >= 185 && h <= 290; }),
+      `avatar palette must stay blue-purple, got ${palette.join(', ')}`);
+    assert(!palette.includes('#0ea5e9'), 'bright sky blue with low white-text contrast is removed');
+    const whiteContrast = (hex) => {
+      const channels = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+        .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      const luminance = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+      return 1.05 / (luminance + 0.05);
+    };
+    for (const hex of palette) {
+      assert(whiteContrast(hex) >= 4.5, `${hex} white-text contrast ${whiteContrast(hex).toFixed(2)} must be >= 4.5`);
+    }
+    const colorSb = {};
+    vm.createContext(colorSb);
+    vm.runInContext(`const AVATAR_COLORS = ${paletteMatch[1]};` + fn('avatarColor'), colorSb);
+    for (const addr of ['a@example.com', 'b@example.com', 'c@example.com', 'd@example.com', 'e@example.com', 'f@example.com', 'g@example.com', 'h@example.com']) {
+      assert(palette.includes(colorSb.avatarColor(addr)), `avatar color for ${addr} stays in palette`);
+    }
+
+    const passUi = uiHarness();
+    assert.strictEqual(typeof passUi.sb.setLoginPassVisible, 'function', 'login password toggle helper exists');
+    passUi.$('loginPass').type = 'password';
+    passUi.sb.setLoginPassVisible(true);
+    assert.strictEqual(passUi.$('loginPass').type, 'text');
+    assert.strictEqual(passUi.$('toggleLoginPass').getAttribute('aria-label'), '隐藏密码');
+    assert.strictEqual(passUi.$('toggleLoginPass').getAttribute('aria-pressed'), 'true');
+    assert.strictEqual(passUi.$('toggleLoginPass').title, '隐藏密码');
+    passUi.sb.setLoginPassVisible(false);
+    assert.strictEqual(passUi.$('loginPass').type, 'password');
+    assert.strictEqual(passUi.$('toggleLoginPass').getAttribute('aria-label'), '显示密码');
+    assert.strictEqual(passUi.$('toggleLoginPass').getAttribute('aria-pressed'), 'false');
+    assert.strictEqual(passUi.$('toggleLoginPass').title, '显示密码');
+  }
+
+  // Batch 4 T17: empty states distinguish filters and point to real existing actions.
+  {
+    const cases = [
+      {
+        state: { folder: 'INBOX', filter: 'all', quickView: '', query: '', total: 0, messages: [] },
+        must: ['这个文件夹还没有邮件', '按 R 刷新', '在侧栏切换其他文件夹'], mustNot: ['当前筛选下没有邮件', '暂无数据'],
+      },
+      {
+        state: { folder: 'INBOX', filter: 'starred', quickView: 'starred', query: '', total: 0, messages: [] },
+        must: ['当前筛选下没有邮件', '「全部」', '在侧栏切换其他文件夹'], mustNot: ['这个文件夹还没有邮件', '新邮件到达', '暂无数据'],
+      },
+      {
+        state: { folder: 'INBOX', filter: 'all', quickView: '', query: 'missing', total: 0, messages: [] },
+        must: ['没有找到匹配的邮件', '在搜索框中按 Esc 清除搜索'], mustNot: ['或按 Esc 清除搜索', '新邮件到达', '暂无数据'],
+      },
+      {
+        state: { folder: 'INBOX', filter: 'unread', quickView: '', query: 'missing', total: 0, messages: [] },
+        must: ['没有找到匹配的邮件', '在搜索框中按 Esc 清除搜索', '「全部」'], mustNot: ['新邮件到达', '暂无数据'],
+      },
+      {
+        state: { folder: 'Drafts', filter: 'all', quickView: '', query: '', total: 0, messages: [] },
+        must: ['在侧栏点击「写邮件」开始撰写第一封邮件。'], mustNot: ['新邮件到达', '暂无数据'],
+      },
+    ];
+    for (const c of cases) {
+      const ui = uiHarness({ state: c.state });
+      ui.$('msgList').innerHTML = '';
+      ui.sb.renderMessageList();
+      const html = ui.$('msgList').innerHTML;
+      for (const token of c.must) assert(html.includes(token), `empty list missing ${token}: ${html}`);
+      for (const token of c.mustNot) assert(!html.includes(token), `empty list should not include ${token}: ${html}`);
+    }
+
+    const queueUi = uiHarness({ state: { mode: 'admin', adminTab: 'queue' } });
+    Object.assign(queueUi.sb, { formatDateFull: String, adminRunIsCurrent: () => true, adminErr: (e) => { throw e; } });
+    queueUi.sb.api = async () => ({ stats: {}, items: [] });
+    vm.runInContext(fn('renderAdminQueue'), queueUi.sb);
+    await queueUi.sb.renderAdminQueue({});
+    const queueBody = queueUi.$('adminContent').innerHTML.match(/<tbody>([\s\S]*?)<\/tbody>/)[1];
+    assert(queueBody.includes('外发队列为空') && queueBody.includes('「返回邮箱」写邮件'));
+    assert(!queueBody.includes('暂无数据') && !/\d{4}/.test(queueBody), 'empty queue does not fabricate a delivery time');
+
+    const backupUi = uiHarness();
+    vm.runInContext(fn('backupRowsHTML'), backupUi.sb);
+    const backupEmpty = backupUi.sb.backupRowsHTML([]);
+    assert(backupEmpty.includes('尚无备份') && backupEmpty.includes('「立即创建备份」'));
+    assert(!backupEmpty.includes('暂无数据') && !/\d{4}/.test(backupEmpty), 'empty backups do not fabricate a timestamp');
+
+    assert(fn('renderAdminDomains').includes('尚无域名。在上方输入域名并点击「添加域名」。'),
+      'empty domain list points to the existing add-domain form');
   }
 
   console.log('Webmail source regression tests passed');
