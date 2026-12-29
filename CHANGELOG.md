@@ -5,6 +5,8 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ## [Unreleased]
 
+## [0.0.11] - 2026-12-30
+
 ### Security
 - **Authentication hardening**: failed logins on Webmail, SMTP submission (587), and IMAP are persisted to PostgreSQL for auditing and per-IP/per-account throttling that survives restarts; IMAP and SMTP record the actual TCP peer address, Webmail defaults to the direct peer and honors forwarded headers only from explicitly configured `TRUSTED_PROXY_CIDRS`, and IMAP returns `NO [UNAVAILABLE]` / SMTP 451 when throttled. Per-account hourly send limits (`SEND_LIMIT_PER_HOUR`, default 100, `0` disables) are enforced on Webmail send and SMTP submission in the same transaction as quota checks and delivery/enqueue (serialized per account, counted only on successful commit), returning HTTP 429 or SMTP 452 and emitting a security alert notification when exceeded.
 - **Backup archive protection**: when encryption is enabled, plaintext ZIP archives are never written under `BACKUP_DIR`, downloads and offsite hooks receive ciphertext, and runtime configuration snapshots omit secrets from unencrypted archives and never include the backup decryption key. Legacy plaintext archives remain supported for backward compatibility.
