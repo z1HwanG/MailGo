@@ -1,11 +1,43 @@
 # MailGO
 
+English (canonical) | [中文部署指南](docs/zh-CN/deployment.md) | [Deployment guide](docs/deployment.md)
+
 MailGO is a compact self-hosted mail server written in Go: SMTP inbound and authenticated submission, IMAP4rev1, DKIM signing, SPF/DKIM/DMARC verification, a PostgreSQL-backed outbound queue, scheduled Maildir backups, and an embedded Webmail + admin console with no Node build step.
 
 - Latest tagged release: [GitHub Releases](https://github.com/z1HwanG/MailGo/releases/latest) · [All releases](https://github.com/z1HwanG/MailGo/releases)
 - Version state: the behavior below reflects the current `main` branch and the `v0.0.10` feature set. Immutable tagged releases may not include later `main` changes.
 - Release history: [CHANGELOG.md](CHANGELOG.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) · Security: [SECURITY.md](SECURITY.md)
+
+## Supported and unsupported capabilities
+
+MailGO is designed for a single self-hosted Linux deployment backed by PostgreSQL 17 and local
+Maildir storage. See [docs/deployment.md](docs/deployment.md) for operator workflows and
+[docs/zh-CN/deployment.md](docs/zh-CN/deployment.md) for the Chinese beginner supplement.
+
+| Area | Supported | Not built in / limits |
+|---|---|---|
+| SMTP :25 / :587 | Local-only inbound on 25 with SPF/DKIM/DMARC checks (no open relay); STARTTLS + AUTH PLAIN submission on 587 with sender match, local/remote recipients, Sent copy and hourly send limit | Plaintext AUTH, OAuth2/XOAUTH2; inbound port 25 never relays remote recipients; no automatic remote DSNs |
+| IMAP | IMAP4rev1 on :143 (STARTTLS) and implicit TLS on :993; LOGIN/AUTH PLAIN, SELECT/LIST/STATUS/APPEND/FETCH/STORE/SEARCH/EXPUNGE/COPY/MOVE/IDLE/UIDPLUS | IMAP `RENAME` is not supported; SASL mechanisms other than PLAIN; POP3 is not provided |
+| Webmail/admin HTTP | Embedded Webmail/admin API on plain HTTP `HTTP_ADDR`, cookie sessions and CSRF protection, `GET /healthz` | No native HTTPS listener on `HTTP_ADDR`; terminate TLS at a reverse proxy; no public unauthenticated metrics |
+| Accounts/domains | Admin-managed users/domains, optional invite/approval/cap/rate-limited registration, per-domain DKIM generation, DNS guidance and live DNS checks | Automatic registrar/DNS record creation |
+| Delivery queue | PostgreSQL-persistent outbound queue, direct MX STARTTLS or relay STARTTLS+PLAIN, retries/backoff, manual retry/delete | Built-in active-active clustering; `REDIS_URL` is read but currently unused (no Redis cache/coordination) |
+| Failure notifications | At most one local `multipart/report` DSN to the local envelope sender's INBOX | Remote DSN sending/forwarding; backfill of historical jobs |
+| Backups/restore | Scheduled/manual archives, optional encrypted `.zip.enc`, verify/stage/restore with reindexing, offsite upload command hook, offline config extraction/bare-metal recovery | Native S3 client (use `BACKUP_UPLOAD_COMMAND`); queue/spool and external TLS/DKIM key files or upload hook are not archived |
+| Monitoring/platform | Admin-protected Prometheus `/metrics` for queue/disk/loaded leaf cert/backup+upload states; optional cooldown-limited alerts via enabled notify channels. Linux amd64 (`statfs`) and Windows (`GetDiskFreeSpaceExW`) disk collection | No built-in Prometheus/Grafana/panel or email-specific notification channel; alert cooldown is in-memory per process; disk metrics explicitly fail on other platforms; no exhaustive external client certification |
+
+## Production readiness
+
+Before exposing MailGO to real mail traffic, follow the [production readiness checklist](docs/deployment.md#production-readiness-checklist):
+configure public DNS (MX/SPF/DKIM/DMARC/PTR), firewall/port 25 routing, a matching trusted TLS
+certificate (restart the process after renewal), persistent PostgreSQL 17 with TLS/private
+network and backups, mounted persistent Maildir/backup/spool volumes, mode-`0600` `.env` with a
+fresh strong `ADMIN_TOKEN` (remove bootstrap credentials after first login), restricted
+`ADMIN_ALLOW_IPS`/exact `TRUSTED_PROXY_CIDRS` behind an HTTPS reverse proxy, `BACKUP_ENCRYPTION_KEY`
+kept offline with verified restore/offsite drills, and monitoring/alerts tested without leaking
+secrets. Automated CI validates real SMTP/IMAP/Webmail behavior only on CI loopback with a
+temporary CA and `.example` users; real Internet DNS, public CA issuance, outbound port 25,
+third-party clients and external notification providers must be verified on your own host.
 
 ## Architecture
 
@@ -160,8 +192,8 @@ Runtime configuration is read from environment variables (`internal/config/confi
 | `OPS_ALERT_QUEUE_OLDEST` | `30m` | Oldest unfinished job age alert duration (`>=`); `<=0` disables this sub-condition |
 | `OPS_ALERT_DISK_FREE_PERCENT` | `10` | Minimum disk free percent before alert (`<=`); `<=0` disables (`>100` is invalid) |
 | `OPS_ALERT_CERT_DAYS` | `14` | Loaded TLS leaf expiry warning window in days (`<=`); `<=0` disables |
-| `OPS_ALERT_BACKUP_FAILURE` | `true` | Enable local backup failure and upload failure/timeout alerts when `OPS_ALERTS_ENABLED=true` |
-| `OPS_ALERT_COOLDOWN` | `1h` | Positive minimum repeat-alert interval per firing category; one recovery message is sent per notified episode |
+| `OPS_ALERT_BACKUP_FAILURE` | `true` | Boolean (`true`/`false`, not a numeric disable switch): enable local backup failure and upload failure/timeout alerts when `OPS_ALERTS_ENABLED=true` |
+| `OPS_ALERT_COOLDOWN` | `1h` | Must be a strictly positive duration (`0s`, negative, or malformed values are rejected as invalid config); minimum repeat-alert interval per firing category, with one recovery message per notified episode |
 | `SEND_LIMIT_PER_HOUR` | `100` | Per-account hourly outbound send limit enforced on Webmail send and SMTP submission (`0` disables) |
 | `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | empty | One-time initialization of the admin account and INBOX on a brand-new empty user database (same transaction); skipped when users already exist or after initialization, including disabled, demoted or deleted admins. An empty database with these variables unset is not marked initialized |
 
@@ -237,7 +269,11 @@ MailGO uses trunk-based development: short-lived topic branches, GitHub PRs gate
 
 ### Server update and rollback
 
-`deploy/update.sh` is the versioned deployment and rollback script for a Docker Compose deployment (`deploy/docker-compose.yml` builds `deploy/Dockerfile.runtime` from the verified `mail-server-linux-amd64` binary, reads runtime configuration from `.env`, and mounts the Maildir, backups and spool volumes). Run it from the deployment directory:
+See [docs/deployment.md](docs/deployment.md) (English canonical) or [docs/zh-CN/deployment.md](docs/zh-CN/deployment.md) (中文新手补充) for the full `.env.example`-based deployment checklist and production readiness guidance.
+
+`deploy/update.sh` is the versioned deployment and rollback script for a Docker Compose deployment (`deploy/docker-compose.yml` builds `deploy/Dockerfile.runtime` from the verified prebuilt `mail-server-linux-amd64` release binary — it does not compile Go source — reads runtime configuration from `.env`, and mounts the Maildir, backups and spool volumes). Run it from the deployment directory:
+
+Scripts and example commands require Docker Engine with Compose v2 (`docker compose`), `curl`, `python3` (used by `update.sh` GitHub JSON parsing and `smoke-check.sh` socket checks), `openssl` (for `ADMIN_TOKEN`/`BACKUP_ENCRYPTION_KEY` and certificate generation examples), GNU coreutils (`sha256sum`, `od`, `tr`, `sort -V`, `tail`, `mktemp`, `cp`, `mv`, `rm`, `mkdir`, `chmod`), `grep`, and `sed`; provisioning PostgreSQL from the host additionally needs `psql`/`createdb`. Optional `GITHUB_TOKEN` only helps GitHub API rate limits. The bundled `deploy/docker-compose.yml` contains only the `mail` service (no PostgreSQL service); set `DATABASE_URL` to a host reachable from inside the container as explained in `.env.example` and [docs/deployment.md](docs/deployment.md), and never expose PostgreSQL publicly.
 
 ```bash
 # Deploy the latest stable GitHub Release (GitHub's releases/latest skips -rc prereleases)
@@ -252,9 +288,11 @@ MailGO uses trunk-based development: short-lived topic branches, GitHub PRs gate
 # Roll back to a previously deployed version, or to the pre-versioning snapshot
 ./update.sh pre-tags
 
-# Read-only post-deploy health, container, port and log checks
-./smoke-check.sh
+# Read-only post-deploy health, container, port and log checks for this deployment directory
+MAILGO_DIR="$PWD" ./smoke-check.sh
 ```
+
+`smoke-check.sh` defaults `MAILGO_DIR` to `/opt/1panel/apps/mailgo/mailgo`; from any other deployment directory pass `MAILGO_DIR="$PWD"` as shown (and likewise set `MAILGO_DIR` for `update.sh` if invoking it outside its own directory) so release/version/log checks point at your real deployment directory. The root `Dockerfile` source-build path is separate from this release-binary Compose workflow; see [docs/deployment.md](docs/deployment.md) for its explicit `docker build`/`docker run` usage.
 
 What `update.sh` does:
 
@@ -266,8 +304,8 @@ What `update.sh` does:
 Rollback notes:
 
 - Database migrations are forward-only and expand-only (new tables, columns with defaults, indexes and triggers). Rolling the binary back to a previous release is safe; keep the new table, columns, indexes and triggers in place. Do not drop or rename them in the same release that stops using them.
-- To roll back, deploy the previous version (`./update.sh vX.Y.Z`, or `pre-tags` for the pre-versioning snapshot), run `./smoke-check.sh`, then fix forward with a new patch tag. Never rewrite an existing tag or release.
-- After deployment, verify with `smoke-check.sh`, check the admin console (queue, backups, notification channels), and send/receive a test message locally and externally to confirm Inbox/Sent delivery and that the outbound queue drains.
+- To roll back, deploy the previous version (`./update.sh vX.Y.Z`, or `pre-tags` for the pre-versioning snapshot), run `MAILGO_DIR="$PWD" ./smoke-check.sh` from the deployment directory, then fix forward with a new patch tag. Never rewrite an existing tag or release.
+- After deployment, verify with `MAILGO_DIR="$PWD" ./smoke-check.sh`, check the admin console (queue, backups, notification channels), and send/receive a test message locally and externally to confirm Inbox/Sent delivery and that the outbound queue drains.
 
 ## License
 
