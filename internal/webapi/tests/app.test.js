@@ -8,9 +8,15 @@ const path = require('path');
 const vm = require('vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'app.js'), 'utf8');
+const productionMotionConst = () => {
+  const match = source.match(/const MOTION_MS = \{[^}]*\};/);
+  if (!match) throw new Error('missing production MOTION_MS');
+  return match[0];
+};
 
 function fn(name) {
   let idx = source.indexOf('function ' + name + '(');
+  if (idx < 0) throw new Error('missing function ' + name);
   const asyncIdx = source.lastIndexOf('async ', idx);
   if (asyncIdx === idx - 6) idx = asyncIdx;
   let depth = 0;
@@ -71,7 +77,8 @@ function harness(fetchImpl) {
     },
   };
   vm.createContext(sb);
-  vm.runInContext('let openMessageSeq = 0;', sb);
+  vm.runInContext('let openMessageSeq = 0; const motionCleanups = new WeakMap(); let motionTokenSeq = 0;', sb);
+  for (const name of ['prefersReducedMotion', 'releaseMotionCleanup', 'cancelMotionClass', 'beginMotionCleanup', 'replayMotionClass']) vm.runInContext(fn(name), sb);
   for (const name of [
     'addressEmailOf', 'splitAddressInput', 'replyAllFields',
     'quoteBlock', 'replyToMessage', 'loadMessageAttachmentFiles', 'renderComposeAttachments', 'buildComposeForm', 'openDraft', 'openMessage', 'loadVersion',
@@ -320,11 +327,20 @@ function uiHarness(extra = {}) {
 
   vm.createContext(sb);
   vm.runInContext(
-    "let mailboxList = []; let accountMenuOpen = false; let mailboxSwitching = false; let mailboxSwitchSeq = 0; " +
+    productionMotionConst() +
+    "const numberMotionFrames = new Map(); const motionCleanups = new WeakMap(); let motionTokenSeq = 0;" +
+    "let overviewStatsSnapshot = null; let overviewStatsContext = '';" +
+    "let storageMotionContext = ''; let storageMotionUsed = null; let storageMotionQuota = null; let storageMotionHasQuota = false;" +
+    "let openMessageSeq = 0; let mailboxList = []; let accountMenuOpen = false; let mailboxSwitching = false; let mailboxSwitchSeq = 0; " +
     "let folderNavHTML = ''; let messageListHTML = ''; let searchTimer = null; " +
     "let messageListRequest = null; let dialogResolve = null; const starPending = new Map();",
     sb
   );
+  for (const name of ['prefersReducedMotion', 'releaseMotionCleanup', 'cancelMotionClass', 'beginMotionCleanup', 'replayMotionClass',
+    'stopNumberMotion', 'animateNumberValue', 'updateStorageVisual', 'resetOverviewStatMotion', 'resetStorageMotion', 'resetMotionState',
+    'applyOverviewStatMotion', 'captureRowTops', 'applyRowRefill']) {
+    vm.runInContext(fn(name), sb);
+  }
   for (const name of [
     'applyTheme', 'toggleTheme',
     'canSwitchMailboxes', 'loginAccount', 'isViewingOtherMailbox', 'isAccountMenuOpen', 'closeAccountMenu',
@@ -2386,6 +2402,711 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
 
     assert(fn('renderAdminDomains').includes('尚无域名。在上方输入域名并点击「添加域名」。'),
       'empty domain list points to the existing add-domain form');
+  }
+
+  // Batch 5 T18/T21/T22: restrained motion tokens, numeric tweens, and motion-safe pane/list transitions.
+  {
+    const motionCss = fs.readFileSync(path.join(__dirname, '..', 'static', 'style.css'), 'utf8');
+    for (const token of [
+      '--motion-fast: 120ms;', '--motion-base: 180ms;', '--motion-slow: 240ms;',
+      '--ease-out: cubic-bezier(0.22, 1, 0.36, 1);', '--ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);', '--ease-linear: linear;',
+    ]) assert(motionCss.includes(token), `missing motion token ${token}`);
+    assert.strictEqual((motionCss.match(/cubic-bezier\(/g) || []).length, 2, 'easing curves live only in the shared tokens');
+    const timingDecls = motionCss.match(/\b(?:transition|animation)(?:-[a-z]+)?\s*:[^;{}]+/g) || [];
+    for (const decl of timingDecls) {
+      if (/\bnone\b|0\.01ms|0s !important/.test(decl)) continue;
+      assert(!/\d+(?:\.\d+)?m?s\b/.test(decl), `raw motion duration in ${decl}`);
+      const withoutVars = decl.replace(/var\(--[a-z-]+\)/g, '');
+      assert(!/cubic-bezier|\blinear\b|\bease(?:-in|-out|-in-out)?\b/.test(withoutVars), `raw motion curve in ${decl}`);
+      assert(/var\(--motion-(?:fast|base|slow)\)/.test(decl), `motion declaration must use one of the three interactive duration tokens: ${decl}`);
+    }
+    assert(motionCss.includes('animation: spin calc(var(--motion-slow) * 5) var(--ease-linear) infinite'), 'spinner derives its loop period from the slow token with shared linear easing');
+    assert(motionCss.includes('animation: loadingSweep calc(var(--motion-slow) * 5) var(--ease-linear) infinite'), 'loading sweep derives its loop period from the slow token with shared linear easing');
+    assert(motionCss.includes('animation: pulse calc(var(--motion-slow) * 5) var(--ease-in-out) infinite'), 'skeleton pulse derives its loop period and stays gentle');
+    assert(!motionCss.includes('--motion-loop') && !/\b1200ms\b/.test(motionCss), 'loading loop period is derived instead of hardcoded');
+    assert(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*animation:\s*none\s*!important[^}]*transition-duration:\s*(?:0\.01ms|\.01ms)\s*!important/.test(motionCss),
+      'reduced-motion CSS disables animations and transitions');
+    assert(/\.motion-enter\s*\{[^}]*animation:[^}]*var\(--motion-base\)/.test(motionCss), 'pane/view enter uses the base motion token');
+    assert(/\.msg-item\.motion-refill\s*\{[^}]*animation:[^}]*var\(--motion-base\)/.test(motionCss), 'list refill uses the base motion token');
+    const refillKeyframes = motionCss.match(/@keyframes rowRefill\s*\{[\s\S]*?\n\}/);
+    assert(refillKeyframes && /transform:/.test(refillKeyframes[0]) && /opacity:/.test(refillKeyframes[0]) && !/height|top:|margin/.test(refillKeyframes[0]),
+      'list refill animates transform/opacity only');
+    assert(/\.toast\.is-leaving\s*\{[^}]*opacity:\s*0/.test(motionCss), 'toast fade-out uses a CSS state class');
+    assert(/#storageText\s*\{[^}]*font-variant-numeric:\s*tabular-nums/.test(motionCss), 'storage usage text uses tabular numerals');
+
+    const fakeFrames = () => {
+      let now = 0, seq = 0;
+      const pending = new Map(), canceled = [];
+      return {
+        requestAnimationFrame(cb) { const id = ++seq; pending.set(id, cb); return id; },
+        cancelAnimationFrame(id) { if (pending.delete(id)) canceled.push(id); },
+        step(ms, times = 1) {
+          for (let i = 0; i < times; i++) {
+            now += ms;
+            const batch = [...pending.entries()];
+            pending.clear();
+            for (const [, cb] of batch) cb(now);
+          }
+        },
+        pending() { return pending.size; },
+        current() { return now; },
+        canceled,
+      };
+    };
+    const bootMotion = (sb, names) => {
+      vm.runInContext(
+        productionMotionConst() +
+        "const numberMotionFrames = new Map(); const motionCleanups = new WeakMap(); let motionTokenSeq = 0;" +
+        "let overviewStatsSnapshot = null; let overviewStatsContext = '';" +
+        "let storageMotionContext = ''; let storageMotionUsed = null; let storageMotionQuota = null; let storageMotionHasQuota = false;",
+        sb
+      );
+      for (const name of names) vm.runInContext(fn(name), sb);
+    };
+    const makeMotion = (opts = {}) => {
+      const frames = fakeFrames();
+      const timers = fakeTimers();
+      const sb = {
+        console, state: { email: 'me@example.com', account: 'me@example.com' },
+        window: { matchMedia: () => ({ matches: !!opts.reduced }) }, $: () => null,
+        requestAnimationFrame: frames.requestAnimationFrame,
+        cancelAnimationFrame: frames.cancelAnimationFrame,
+        performance: { now: () => frames.current() },
+        setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+      };
+      vm.createContext(sb);
+      sb.frames = frames;
+      sb.timers = timers;
+      sb.setReduced = (on) => { sb.window.matchMedia = () => ({ matches: !!on }); };
+      return sb;
+    };
+    const makeMotionEl = (top = 0) => {
+      const classes = new Set(), props = {}, listeners = {};
+      const el = {
+        offsetWidth: 0, props, listeners, _top: top,
+        classList: {
+          add(c) { classes.add(c); }, remove(c) { classes.delete(c); }, contains(c) { return classes.has(c); },
+        },
+        style: {
+          setProperty(k, v) { props[k] = v; },
+          removeProperty(k) { delete props[k]; },
+          has(k) { return Object.prototype.hasOwnProperty.call(props, k); },
+        },
+        addEventListener(type, fn) { (listeners[type] ||= new Set()).add(fn); },
+        removeEventListener(type, fn) { if (listeners[type]) listeners[type].delete(fn); },
+        dispatch(type) { for (const fn of [...(listeners[type] || [])]) fn({ type, target: el }); },
+        listenerCount() { return Object.values(listeners).reduce((n, set) => n + set.size, 0); },
+        getBoundingClientRect() { return { top: this._top }; },
+      };
+      return el;
+    };
+
+    // T21: number tween only runs on real changes, uses 360ms frames, can be interrupted, and cleans up.
+    {
+      const sb = makeMotion();
+      bootMotion(sb, ['prefersReducedMotion', 'stopNumberMotion', 'animateNumberValue']);
+      assert.strictEqual(vm.runInContext('MOTION_MS.stat', sb), 360, 'stat numbers use the 360ms motion duration');
+      const values = [];
+      const push = (v) => values.push(v);
+      sb.animateNumberValue('k', 100, push, { from: 0 });
+      assert.strictEqual(values[0], 0, 'tween starts from the previous value');
+      sb.frames.step(180);
+      assert(values.at(-1) > 0 && values.at(-1) < 100, 'tween is mid-flight at 180ms');
+      sb.frames.step(180);
+      assert.strictEqual(values.at(-1), 100, 'tween lands exactly on the target at 360ms');
+      assert.strictEqual(sb.frames.pending(), 0, 'finished tween leaves no scheduled frame');
+      assert.strictEqual(vm.runInContext('numberMotionFrames.size', sb), 0, 'finished tween releases its map entry');
+
+      values.length = 0;
+      sb.animateNumberValue('k', 100, push, { from: 0 });
+      sb.frames.step(180);
+      const mid = values.at(-1);
+      values.length = 0;
+      sb.animateNumberValue('k', 200, push);
+      assert.strictEqual(values[0], mid, 'interrupted tween resumes from the currently displayed value');
+      assert(sb.frames.canceled.length >= 1, 'interrupted tween cancels its old frame');
+      sb.frames.step(180);
+      sb.frames.step(180);
+      assert.strictEqual(values.at(-1), 200, 'interrupted tween still lands on the latest target');
+      assert.strictEqual(sb.frames.pending(), 0);
+
+      values.length = 0;
+      sb.animateNumberValue('same', 7, push, { from: 7 });
+      assert.deepStrictEqual(values, [7], 'equal value skips tweening');
+      assert.strictEqual(sb.frames.pending(), 0);
+
+      sb.setReduced(true);
+      values.length = 0;
+      sb.animateNumberValue('reduced', 50, push, { from: 0 });
+      assert.deepStrictEqual(values, [50], 'reduced motion jumps directly to the final value');
+      assert.strictEqual(sb.frames.pending(), 0);
+      sb.setReduced(false);
+
+      for (const api of ['requestAnimationFrame', 'cancelAnimationFrame']) {
+        const direct = makeMotion();
+        bootMotion(direct, ['prefersReducedMotion', 'stopNumberMotion', 'animateNumberValue']);
+        direct[api] = undefined;
+        const seen = [];
+        direct.animateNumberValue('missing', 42, (v) => seen.push(v), { from: 0 });
+        assert.deepStrictEqual(seen, [42], `missing ${api} falls back to the final value`);
+        assert.strictEqual(direct.frames.pending(), 0);
+      }
+    }
+
+    // T21: mailbox usage text number and percentage bar tween together only after a real change in the same mailbox context.
+    {
+      const sb = makeMotion();
+      bootMotion(sb, ['prefersReducedMotion', 'stopNumberMotion', 'animateNumberValue', 'resetStorageMotion', 'updateStorageVisual']);
+      vm.runInContext(fn('formatBytes'), sb);
+      let fillSets = 0, textSets = 0;
+      const fill = { style: { _w: '', get width() { return this._w; }, set width(v) { this._w = v; fillSets++; } } };
+      const text = { _t: '', get textContent() { return this._t; }, set textContent(v) { this._t = v; textSets++; } };
+      sb.$ = (id) => (id === 'storageBarFill' ? fill : id === 'storageText' ? text : null);
+      sb.updateStorageVisual(10, 100, 'a|a');
+      assert.strictEqual(fill.style.width, '10%');
+      assert.strictEqual(text.textContent, '10 B / 100 B');
+      assert.strictEqual(sb.frames.pending(), 0, 'first storage usage renders directly');
+      const firstFillSets = fillSets, firstTextSets = textSets;
+      sb.updateStorageVisual(10, 100, 'a|a');
+      assert.strictEqual(fillSets, firstFillSets, 'unchanged percentage does not touch the bar or start a tween');
+      assert.strictEqual(textSets, firstTextSets, 'unchanged used value does not touch the number');
+      assert.strictEqual(sb.frames.pending(), 0);
+
+      sb.updateStorageVisual(50, 100, 'a|a');
+      assert.strictEqual(fill.style.width, '10%', 'changed percentage starts from the old width');
+      assert.strictEqual(text.textContent, '10 B / 100 B', 'changed used number starts from the old value');
+      assert.strictEqual(sb.frames.pending(), 1);
+      sb.frames.step(180);
+      const mid = parseFloat(fill.style.width);
+      assert(mid > 10 && mid < 50, 'storage percentage animates between values');
+      assert.strictEqual(text.textContent, '45 B / 100 B', 'visible used number animates in sync with the bar');
+      sb.frames.step(180);
+      assert.strictEqual(fill.style.width, '50%', 'storage percentage lands on the exact final width');
+      assert.strictEqual(text.textContent, '50 B / 100 B', 'visible used number lands on the formatter output');
+      assert.strictEqual(sb.frames.pending(), 0);
+      assert.strictEqual(vm.runInContext('numberMotionFrames.size', sb), 0);
+
+      sb.updateStorageVisual(80, 100, 'a|a');
+      sb.frames.step(180);
+      const rapidMid = parseFloat(fill.style.width), rapidText = text.textContent;
+      assert.strictEqual(rapidText, '76 B / 100 B', 'sub-1024 intermediate frames round bytes for formatting');
+      sb.updateStorageVisual(20, 100, 'a|a');
+      assert.strictEqual(parseFloat(fill.style.width), rapidMid, 'rapid storage updates resume from the displayed width');
+      assert.strictEqual(text.textContent, rapidText, 'rapid storage updates resume from the displayed used number');
+      assert(sb.frames.canceled.length >= 1, 'rapid storage updates cancel the old frame');
+      sb.frames.step(180);
+      sb.frames.step(180);
+      assert.strictEqual(fill.style.width, '20%');
+      assert.strictEqual(text.textContent, '20 B / 100 B');
+      assert.strictEqual(sb.frames.pending(), 0);
+
+      sb.updateStorageVisual(80, 100, 'a|a');
+      sb.frames.step(180);
+      sb.updateStorageVisual(30, 100, 'b|b');
+      assert.strictEqual(fill.style.width, '30%', 'switch to another mailbox renders directly with no stale value');
+      assert.strictEqual(text.textContent, '30 B / 100 B');
+      assert.strictEqual(sb.frames.pending(), 0, 'old mailbox frame is cancelled on switch');
+
+      sb.updateStorageVisual(10, 0, 'c|c');
+      assert.strictEqual(fill.style.width, '2%', 'no quota renders the default bar directly');
+      assert.strictEqual(text.textContent, '10 B', 'no quota shows only the used formatter output');
+      assert.strictEqual(sb.frames.pending(), 0);
+      sb.updateStorageVisual(10, 100, 'c|c');
+      assert.strictEqual(fill.style.width, '10%', 'quota appearing after no quota renders directly');
+      assert.strictEqual(text.textContent, '10 B / 100 B');
+      assert.strictEqual(sb.frames.pending(), 0);
+      sb.updateStorageVisual(10, 100, 'c|c');
+      assert.strictEqual(fill.style.width, '10%', 'repeated boundary keeps final value');
+
+      sb.updateStorageVisual(10, 100, 'g|g');
+      sb.updateStorageVisual(20, 200, 'g|g');
+      assert.strictEqual(fill.style.width, '10%', 'quota change renders the new real quota directly');
+      assert.strictEqual(text.textContent, '20 B / 200 B');
+      assert.strictEqual(sb.frames.pending(), 0);
+
+      sb.setReduced(true);
+      sb.updateStorageVisual(10, 100, 'd|d');
+      sb.updateStorageVisual(60, 100, 'd|d');
+      assert.strictEqual(fill.style.width, '60%', 'reduced motion storage updates immediately');
+      assert.strictEqual(text.textContent, '60 B / 100 B');
+      assert.strictEqual(sb.frames.pending(), 0);
+      sb.setReduced(false);
+
+      sb.updateStorageVisual(10, 100, 'e|e');
+      sb.requestAnimationFrame = undefined;
+      sb.updateStorageVisual(60, 100, 'e|e');
+      assert.strictEqual(fill.style.width, '60%', 'missing requestAnimationFrame falls back to the final width');
+      assert.strictEqual(text.textContent, '60 B / 100 B');
+      assert.strictEqual(sb.frames.pending(), 0);
+
+      sb.requestAnimationFrame = sb.frames.requestAnimationFrame;
+      sb.updateStorageVisual(10, 100, 'f|f');
+      sb.updateStorageVisual(80, 100, 'f|f');
+      sb.frames.step(180);
+      sb.resetStorageMotion();
+      assert.strictEqual(sb.frames.pending(), 0, 'reset cancels active storage frames');
+
+      const sub = makeMotion();
+      bootMotion(sub, ['prefersReducedMotion', 'stopNumberMotion', 'animateNumberValue', 'resetStorageMotion', 'updateStorageVisual']);
+      vm.runInContext(fn('formatBytes'), sub);
+      const subFill = { style: { width: '' } };
+      const subText = { textContent: '' };
+      sub.$ = (id) => (id === 'storageBarFill' ? subFill : id === 'storageText' ? subText : null);
+      sub.updateStorageVisual(100, 1000, 'sub|sub');
+      assert.strictEqual(subText.textContent, '100 B / 1000 B');
+      sub.updateStorageVisual(347, 1000, 'sub|sub');
+      sub.frames.step(180);
+      assert.strictEqual(subText.textContent, '316 B / 1000 B', 'fractional under-1KiB interpolation rounds only the text input');
+      assert(Math.abs(parseFloat(subFill.style.width) - 31.6125) < 1e-9, 'progress bar keeps the unrounded interpolated percentage');
+      sub.frames.step(180);
+      assert.strictEqual(subText.textContent, '347 B / 1000 B', 'final used bytes stay exact');
+      assert(Math.abs(parseFloat(subFill.style.width) - 34.7) < 1e-9, 'final progress percentage stays exact');
+      assert.strictEqual(sub.frames.pending(), 0);
+    }
+
+    // T21: overview KPIs animate only changed values, isolate accounts/tabs, and never touch list badges.
+    {
+      const sb = makeMotion();
+      bootMotion(sb, ['prefersReducedMotion', 'stopNumberMotion', 'animateNumberValue', 'resetOverviewStatMotion', 'applyOverviewStatMotion']);
+      const els = { users: { textContent: '0' }, domains: { textContent: '0' }, messages: { textContent: '0' }, queue_pending: { textContent: '0' } };
+      const content = { querySelector(sel) { const m = sel.match(/data-stat="([^"]+)"/); return m ? (els[m[1]] || null) : null; } };
+      const stats = (users, domains = 1, messages = 7, queue_pending = 0) => ({ users, domains, messages, queue_pending });
+      Object.assign(els, { users: { textContent: '2' }, domains: { textContent: '1' }, messages: { textContent: '7' }, queue_pending: { textContent: '0' } });
+      sb.applyOverviewStatMotion(content, stats(2));
+      assert.strictEqual(sb.frames.pending(), 0, 'first overview render shows final values without animation');
+
+      Object.assign(els, { users: { textContent: '5' }, domains: { textContent: '1' }, messages: { textContent: '7' }, queue_pending: { textContent: '0' } });
+      sb.applyOverviewStatMotion(content, stats(5));
+      assert.strictEqual(sb.frames.pending(), 1, 'only the changed KPI starts a tween');
+      assert.strictEqual(els.users.textContent, '2', 'changed KPI starts from its previous value');
+      assert.strictEqual(els.domains.textContent, '1', 'unchanged KPIs are untouched');
+      sb.frames.step(60);
+      assert(Number(els.users.textContent) > 2 && Number(els.users.textContent) < 5);
+      sb.frames.step(300);
+      assert.strictEqual(els.users.textContent, '5');
+      assert.strictEqual(sb.frames.pending(), 0);
+      assert.strictEqual(vm.runInContext('numberMotionFrames.size', sb), 0);
+
+      els.users.textContent = '5';
+      sb.applyOverviewStatMotion(content, stats(5));
+      assert.strictEqual(sb.frames.pending(), 0, 'refresh with unchanged KPI values does not re-animate');
+
+      els.users.textContent = '10';
+      sb.applyOverviewStatMotion(content, stats(10));
+      sb.frames.step(180);
+      const mid = Number(els.users.textContent);
+      els.users.textContent = '20';
+      sb.applyOverviewStatMotion(content, stats(20));
+      assert.strictEqual(Number(els.users.textContent), mid, 'rapid overview refresh interrupts from current value');
+      assert(sb.frames.canceled.length >= 1);
+      sb.frames.step(180);
+      sb.frames.step(180);
+      assert.strictEqual(els.users.textContent, '20');
+      assert.strictEqual(sb.frames.pending(), 0);
+
+      els.users.textContent = '8';
+      sb.state.email = 'other@example.com';
+      sb.applyOverviewStatMotion(content, stats(8));
+      assert.strictEqual(els.users.textContent, '8', 'account switch renders directly without carrying old KPI motion');
+      assert.strictEqual(sb.frames.pending(), 0);
+
+      sb.state.email = 'me@example.com';
+      sb.state.account = 'boss@example.com';
+      els.users.textContent = '9';
+      sb.applyOverviewStatMotion(content, stats(9));
+      assert.strictEqual(els.users.textContent, '9', 'managed mailbox switch renders directly');
+      assert.strictEqual(sb.frames.pending(), 0);
+
+      sb.setReduced(true);
+      els.users.textContent = '12';
+      sb.applyOverviewStatMotion(content, stats(12));
+      assert.strictEqual(els.users.textContent, '12', 'reduced motion jumps to the final KPI');
+      assert.strictEqual(sb.frames.pending(), 0);
+      sb.setReduced(false);
+
+      els.users.textContent = '30';
+      sb.applyOverviewStatMotion(content, stats(30));
+      sb.frames.step(100);
+      assert(Number(els.users.textContent) > 12 && Number(els.users.textContent) < 30, 'leaving overview starts from a mid-flight value');
+      sb.resetOverviewStatMotion();
+      assert.strictEqual(sb.frames.pending(), 0, 'leaving overview cancels active KPI frames');
+      assert.strictEqual(els.users.textContent, '30', 'leaving overview lands on the real final KPI');
+
+      sb.state.email = 'node@example.com';
+      sb.state.account = 'node@example.com';
+      els.users.textContent = '1';
+      sb.applyOverviewStatMotion(content, stats(1));
+      els.users.textContent = '5';
+      sb.applyOverviewStatMotion(content, stats(5));
+      assert.strictEqual(sb.frames.pending(), 1);
+      sb.applyOverviewStatMotion({ querySelector: () => null }, stats(9));
+      assert.strictEqual(sb.frames.pending(), 0, 'missing KPI nodes cancel old frames');
+      assert.strictEqual(vm.runInContext('numberMotionFrames.size', sb), 0);
+
+      const direct = makeMotion();
+      bootMotion(direct, ['prefersReducedMotion', 'stopNumberMotion', 'animateNumberValue', 'resetOverviewStatMotion', 'applyOverviewStatMotion']);
+      direct.requestAnimationFrame = undefined;
+      const el = { textContent: '1' };
+      const content2 = { querySelector: (sel) => (String(sel).includes('data-stat="users"') ? el : null) };
+      direct.applyOverviewStatMotion(content2, stats(1));
+      el.textContent = '4';
+      direct.applyOverviewStatMotion(content2, stats(4));
+      assert.strictEqual(el.textContent, '4', 'missing animation API shows the final KPI directly');
+      assert.strictEqual(direct.frames.pending(), 0);
+      assert(fn('renderAdminOverview').includes('data-stat="users"') && fn('renderAdminOverview').includes('applyOverviewStatMotion('),
+        'overview markup and render path wire KPI motion');
+      assert(!fn('renderFolderNav').includes('animateNumberValue') && !fn('renderAdminQueue').includes('animateNumberValue'),
+        'mailbox badges and queue table numbers are not animated');
+    }
+
+    // T21: overview failures clean current KPI frames and land old DOM on the true target; stale failures cannot reset newer motion.
+    {
+      const sb = makeMotion();
+      bootMotion(sb, ['prefersReducedMotion', 'stopNumberMotion', 'animateNumberValue', 'resetOverviewStatMotion', 'applyOverviewStatMotion', 'adminErr']);
+      for (const name of ['adminErr', 'renderAdminOverview']) vm.runInContext(fn(name), sb);
+      let currentCtx = null, html = '';
+      const statEls = {};
+      const content = {
+        classList: { add() {}, remove() {} }, setAttribute() {}, removeAttribute() {},
+        querySelector(sel) { const m = String(sel).match(/data-stat="([^"]+)"/); return m ? (statEls[m[1]] || null) : null; },
+      };
+      Object.defineProperty(content, 'innerHTML', {
+        get() { return html; },
+        set(v) {
+          html = v;
+          for (const key of Object.keys(statEls)) delete statEls[key];
+          const re = /<div class="stat-card" data-stat="([^"]+)"[\s\S]*?<div class="stat-value">([^<]*)<\/div>/g;
+          let m;
+          while ((m = re.exec(v))) statEls[m[1]] = { textContent: m[2] };
+        },
+      });
+      sb.$ = (id) => (id === 'adminContent' ? content : { onclick: null });
+      sb.location = { origin: 'https://mail.example' };
+      sb.esc = (v) => String(v);
+      sb.state.email = 'me@example.com';
+      sb.state.account = 'me@example.com';
+      sb.adminRunIsCurrent = (ctx) => ctx === currentCtx;
+      sb.waitForPendingBackupSettingsSave = async () => {};
+      sb.backupSettingsEditorHTML = () => '';
+      sb.bindBackupSettingsEditor = () => {};
+      const statReqs = [];
+      sb.api = (path) => {
+        if (path === '/api/admin/stats') return new Promise((resolve, reject) => statReqs.push({ resolve, reject }));
+        if (path === '/api/admin/backup-settings') return Promise.resolve({ interval_seconds: 3600, keep: 5 });
+        return Promise.resolve({});
+      };
+      const stats = (users) => ({ users, domains: 1, messages: 7, queue_pending: 0, queue_failed: 0, hostname: 'h', tls_enabled: false, dkim_enabled: false, relay_host: '' });
+      const ctx0 = { tab: 'overview', seq: 0 };
+      currentCtx = ctx0;
+      const p0 = sb.renderAdminOverview(ctx0);
+      await flushMicrotasks();
+      statReqs[0].resolve(stats(2));
+      await p0;
+      assert.strictEqual(statEls.users.textContent, '2');
+      const oldCtx = { tab: 'overview', seq: 1 }, newCtx = { tab: 'overview', seq: 2 };
+      currentCtx = newCtx;
+      const pOld = sb.renderAdminOverview(oldCtx);
+      const pNew = sb.renderAdminOverview(newCtx);
+      await flushMicrotasks();
+      statReqs[2].resolve(stats(5));
+      await pNew;
+      assert.strictEqual(sb.frames.pending(), 1, 'new overview refresh starts KPI animation');
+      assert.strictEqual(statEls.users.textContent, '2');
+      sb.frames.step(60);
+      const midText = statEls.users.textContent;
+      assert(Number(midText) > 2 && Number(midText) < 5);
+      statReqs[1].reject(new Error('stale failure'));
+      await pOld;
+      assert.strictEqual(sb.frames.pending(), 1, 'stale failed request does not cancel the newer KPI animation');
+      assert.strictEqual(statEls.users.textContent, midText, 'stale failure does not reset newer KPI display');
+      assert(!html.includes('加载失败'));
+
+      const failCtx = { tab: 'overview', seq: 3 };
+      currentCtx = failCtx;
+      const pFail = sb.renderAdminOverview(failCtx);
+      await flushMicrotasks();
+      const oldEl = statEls.users;
+      statReqs[3].reject(new Error('refresh failed'));
+      await pFail;
+      assert.strictEqual(sb.frames.pending(), 0, 'current overview failure cancels KPI frames');
+      assert.strictEqual(vm.runInContext('numberMotionFrames.size', sb), 0, 'current overview failure clears KPI frame entries');
+      assert.strictEqual(oldEl.textContent, '5', 'current overview failure lands old DOM on the true final KPI');
+      assert(html.includes('加载失败'));
+    }
+
+    // T22: list refill is transform/opacity only, skipped for unchanged rows and reduced motion.
+    {
+      const sb = makeMotion();
+      bootMotion(sb, ['prefersReducedMotion', 'captureRowTops', 'applyRowRefill', 'cancelMotionClass', 'releaseMotionCleanup', 'beginMotionCleanup']);
+      const makeRow = (id, top) => {
+        const classes = new Set(), props = {};
+        return {
+          dataset: { id: String(id) }, _top: top, props,
+          classList: { add(c) { classes.add(c); }, remove(c) { classes.delete(c); }, contains(c) { return classes.has(c); } },
+          style: { setProperty(k, v) { props[k] = v; }, removeProperty(k) { delete props[k]; } },
+          getBoundingClientRect() { return { top: this._top }; },
+        };
+      };
+      const makeList = (rows) => ({ rows, querySelectorAll(sel) { return sel === '.msg-item' ? rows : []; } });
+      const before = makeList([makeRow(1, 0), makeRow(2, 60), makeRow(3, 120)]);
+      const tops = sb.captureRowTops(before);
+      assert.deepStrictEqual(Array.from(tops, (entry) => [String(entry[0]), Number(entry[1])]), [['1', 0], ['2', 60], ['3', 120]]);
+      const after = makeList([makeRow(1, 0), makeRow(3, 60)]);
+      sb.applyRowRefill(after, tops);
+      assert(!after.rows[0].classList.contains('motion-refill'), 'unchanged first row does not animate');
+      assert(after.rows[1].classList.contains('motion-refill'), 'row filling the deleted gap animates');
+      assert.strictEqual(after.rows[1].props['--refill-y'], '60.0px', 'row starts from its previous visual position');
+
+      const toppedUp = makeList([makeRow(1, 0), makeRow(3, 60), makeRow(4, 120)]);
+      sb.applyRowRefill(toppedUp, tops);
+      assert.strictEqual(toppedUp.rows[2].props['--refill-y'], '0.0px', 'newly fetched row fades in from its target position');
+      assert(toppedUp.rows[2].classList.contains('motion-refill'));
+
+      sb.setReduced(true);
+      const reducedRows = makeList([makeRow(3, 60)]);
+      sb.applyRowRefill(reducedRows, tops);
+      assert(!reducedRows.rows[0].classList.contains('motion-refill'), 'reduced motion skips list refill animation');
+      assert.strictEqual(reducedRows.rows[0].props['--refill-y'], undefined);
+    }
+
+    // T22 cleanup: completion, cancel, replay, and reduced motion leave no classes, inline offsets, timers, or stale callbacks.
+    {
+      const sb = makeMotion();
+      bootMotion(sb, ['prefersReducedMotion', 'replayMotionClass', 'cancelMotionClass', 'releaseMotionCleanup', 'beginMotionCleanup', 'applyRowRefill']);
+      const el = makeMotionEl();
+      sb.replayMotionClass(el, 'motion-enter');
+      assert(el.classList.contains('motion-enter') && el.listenerCount() === 2 && sb.timers.pending() === 1, 'enter starts one cleanup listener pair and timer');
+      const oldEnter = [...(el.listeners.animationend || [])][0];
+      sb.replayMotionClass(el, 'motion-enter');
+      assert(el.classList.contains('motion-enter') && el.listenerCount() === 2 && sb.timers.pending() === 1, 'replay replaces previous listener and timer');
+      oldEnter({ type: 'animationend', target: el });
+      assert(el.classList.contains('motion-enter'), 'old animation callback cannot clear a replayed animation');
+      el.dispatch('animationend');
+      assert(!el.classList.contains('motion-enter') && el.listenerCount() === 0 && sb.timers.pending() === 0, 'animationend removes class, listeners, and timer');
+      sb.replayMotionClass(el, 'motion-enter');
+      const cancelled = [...(el.listeners.animationend || [])][0];
+      sb.cancelMotionClass(el, 'motion-enter');
+      assert(!el.classList.contains('motion-enter') && el.listenerCount() === 0 && sb.timers.pending() === 0, 'early hide/cancel clears enter state');
+      sb.replayMotionClass(el, 'motion-enter');
+      cancelled({ type: 'animationend', target: el });
+      assert(el.classList.contains('motion-enter'), 'cancelled callback cannot clear the next animation');
+      el.dispatch('animationcancel');
+      assert(!el.classList.contains('motion-enter') && el.listenerCount() === 0 && sb.timers.pending() === 0, 'animationcancel cleans up');
+      sb.setReduced(true);
+      sb.replayMotionClass(el, 'motion-enter');
+      assert(!el.classList.contains('motion-enter') && el.listenerCount() === 0, 'reduced motion cleans old state and starts no animation');
+      sb.setReduced(false);
+
+      const row = makeMotionEl(0);
+      row.dataset = { id: '1' };
+      const list = (rows) => ({ querySelectorAll: (sel) => (sel === '.msg-item' ? rows : []) });
+      const tops = new Map([['1', 120]]);
+      sb.applyRowRefill(list([row]), tops);
+      assert(row.classList.contains('motion-refill') && row.props['--refill-y'] === '120.0px' && row.listenerCount() === 2 && sb.timers.pending() === 1);
+      const oldRowEnd = [...(row.listeners.animationend || [])][0];
+      sb.applyRowRefill(list([row]), new Map([['1', 80]]));
+      assert(row.props['--refill-y'] === '80.0px' && row.listenerCount() === 2 && sb.timers.pending() === 1, 'repeated refill replaces cleanup without accumulating');
+      oldRowEnd({ type: 'animationend', target: row });
+      assert(row.classList.contains('motion-refill') && row.props['--refill-y'] === '80.0px', 'old row callback cannot clear new offset');
+      row.dispatch('animationend');
+      assert(!row.classList.contains('motion-refill') && row.props['--refill-y'] === undefined && row.listenerCount() === 0 && sb.timers.pending() === 0, 'row animationend removes class, inline offset, listener, timer');
+      sb.applyRowRefill(list([row]), new Map([['1', 30]]));
+      sb.cancelMotionClass(row, 'motion-refill');
+      assert(!row.classList.contains('motion-refill') && row.props['--refill-y'] === undefined && row.listenerCount() === 0 && sb.timers.pending() === 0, 'row cancel clears inline offset');
+      sb.applyRowRefill(list([row]), new Map([['1', 10]]));
+      assert(row.props['--refill-y'] === '10.0px');
+      sb.timers.advance(179);
+      assert(row.classList.contains('motion-refill'), 'row refill stays until its 180ms duration');
+      sb.timers.advance(1);
+      assert(!row.classList.contains('motion-refill') && row.props['--refill-y'] === undefined && row.listenerCount() === 0, 'row timeout fallback cleans hidden or detached rows');
+      sb.applyRowRefill(list([row]), new Map([['1', 40]]));
+      sb.setReduced(true);
+      sb.applyRowRefill(list([row]), new Map([['1', 20]]));
+      assert(!row.classList.contains('motion-refill') && row.props['--refill-y'] === undefined && row.listenerCount() === 0 && sb.timers.pending() === 0, 'reduced motion immediately clears refill residue');
+      sb.setReduced(false);
+    }
+
+    // T22 + T18: pane/view transitions replay without queuing; reduce and API fallbacks still switch state.
+    {
+      const loadPane = (ui) => {
+        Object.assign(ui.sb, {
+          formatDateFull: String, analyzeEmailHTML: () => ({ text: '', hasRemote: false, hasVisible: false }),
+          plainTextToEmailHTML: (s) => s, renderBodyView() {}, renderAttachments() {}, updateStarBtn() {},
+          renderAuthBadges() {}, initialsFromEmail: () => 'A', avatarColor: () => '#000',
+          loadFolders: () => Promise.resolve(), openDraft: () => {}, loadAdminTab() {},
+        });
+        for (const name of ['openMessage', 'closeCurrentDetail', 'openAdminMode']) {
+          vm.runInContext(fn(name), ui.sb);
+        }
+      };
+      const ui = uiHarness({ state: { email: 'me@example.com', account: 'me@example.com', messages: [{ id: 1 }, { id: 2 }] } });
+      loadPane(ui);
+      ui.$('msgDetail').classList.add('hidden');
+      const seenIds = [];
+      ui.sb.api = async (path) => {
+        const id = Number(String(path).split('/').pop());
+        seenIds.push(id);
+        return { id, subject: 'S' + id, from: 'a@example.com', date: '', body: 'body', folder: 'INBOX', flags: [] };
+      };
+      const first = ui.sb.openMessage(1);
+      assert(!ui.$('msgDetail').classList.contains('hidden'), 'opening detail updates DOM immediately');
+      assert(ui.$('msgDetail').classList.contains('motion-enter'), 'opening the reading pane replays the enter transition');
+      await first;
+      ui.$('msgDetail').classList.remove('motion-enter');
+      await ui.sb.openMessage(2);
+      assert(!ui.$('msgDetail').classList.contains('motion-enter'), 'J/K message switching does not replay the pane transition');
+      assert.deepStrictEqual(seenIds, [1, 2], 'rapid sequential opens still resolve each requested message');
+      ui.sb.closeCurrentDetail();
+      assert(ui.$('msgDetail').classList.contains('hidden') && !ui.$('emptyRead').classList.contains('hidden'));
+      assert(!ui.$('msgDetail').classList.contains('motion-enter'), 'closing detail clears its enter class');
+      assert(ui.$('emptyRead').classList.contains('motion-enter'), 'closing detail fades the empty reading state back in');
+
+      ui.$('adminView').classList.remove('hidden');
+      ui.$('mailView').classList.add('hidden');
+      ui.sb.state.mode = 'admin';
+      ui.sb.showMailMode();
+      assert(ui.$('mailView').classList.contains('motion-enter'), 'switching from admin back to mail fades the mail view in');
+      ui.$('mailView').classList.remove('motion-enter');
+      ui.sb.state.mode = 'mail';
+      ui.sb.openAdminMode();
+      assert(ui.$('adminView').classList.contains('motion-enter'), 'switching to admin fades the admin view in');
+
+      const reduced = uiHarness({ state: { email: 'me@example.com', messages: [{ id: 1 }] } });
+      reduced.sb.window.matchMedia = () => ({ matches: true });
+      loadPane(reduced);
+      reduced.$('msgDetail').classList.add('hidden');
+      reduced.sb.api = async () => ({ id: 1, subject: 'S', from: 'a', date: '', body: 'b', folder: 'INBOX', flags: [] });
+      await reduced.sb.openMessage(1);
+      assert(!reduced.$('msgDetail').classList.contains('hidden') && !reduced.$('msgDetail').classList.contains('motion-enter'),
+        'reduced motion opens the reading pane immediately without a transition');
+      reduced.sb.closeCurrentDetail();
+      assert(reduced.$('emptyRead').classList.contains('motion-enter') === false, 'reduced motion close shows the empty state directly');
+      reduced.$('mailView').classList.add('hidden');
+      reduced.sb.state.mode = 'mail';
+      reduced.sb.openAdminMode();
+      assert(!reduced.$('adminView').classList.contains('motion-enter'), 'reduced motion switches panels without animating');
+      assert(!reduced.$('adminView').classList.contains('hidden'));
+
+      const rapid = uiHarness({ state: { email: 'me@example.com', messages: [{ id: 1 }, { id: 2 }, { id: 3 }] } });
+      loadPane(rapid);
+      const timers = fakeTimers();
+      rapid.sb.setTimeout = timers.setTimeout;
+      rapid.sb.clearTimeout = timers.clearTimeout;
+      rapid.$('msgDetail').classList.add('hidden');
+      const pending = {};
+      rapid.sb.api = (path) => new Promise((resolve) => { pending[String(path)] = resolve; });
+      const msg = (id, subject) => ({ id, subject, from: 'a@example.com', date: '', body: subject, folder: 'INBOX', flags: ['\\Seen'] });
+      const p1 = rapid.sb.openMessage(1);
+      const p2 = rapid.sb.openMessage(2);
+      assert(!rapid.$('msgDetail').classList.contains('hidden') && rapid.$('msgDetail').classList.contains('motion-enter'));
+      assert.strictEqual(timers.pending(), 1, 'rapid sequential opens keep one pane animation timer');
+      pending['/api/messages/2'](msg(2, 'Second'));
+      await flushMicrotasks();
+      assert.strictEqual(rapid.$('dSubject').textContent, 'Second');
+      pending['/api/messages/1'](msg(1, 'First'));
+      await p1;
+      await flushMicrotasks();
+      assert.strictEqual(rapid.$('dSubject').textContent, 'Second', 'late first response cannot overwrite the newest open');
+      timers.advance(180);
+      assert(!rapid.$('msgDetail').classList.contains('motion-enter'), 'rapid open animation cleans up at 180ms');
+      assert.strictEqual(timers.pending(), 0);
+
+      rapid.sb.closeCurrentDetail();
+      assert(rapid.$('emptyRead').classList.contains('motion-enter') && timers.pending() === 1, 'close starts empty-state fade');
+      const p3 = rapid.sb.openMessage(3);
+      assert(!rapid.$('emptyRead').classList.contains('motion-enter'), 're-show cancels the still-running empty-state fade');
+      assert(rapid.$('msgDetail').classList.contains('motion-enter') && timers.pending() === 1, 're-show leaves only the detail animation timer');
+      rapid.sb.closeCurrentDetail();
+      assert(!rapid.$('msgDetail').classList.contains('motion-enter'), 'early close cancels the detail animation');
+      assert(rapid.$('emptyRead').classList.contains('motion-enter') && timers.pending() === 1);
+      pending['/api/messages/3'](msg(3, 'Third'));
+      await p3;
+      assert(rapid.$('msgDetail').classList.contains('hidden'), 'late response after close keeps the pane closed');
+      timers.advance(180);
+      assert(!rapid.$('emptyRead').classList.contains('motion-enter'), 'empty-state fade cleans up after its 180ms duration');
+      assert.strictEqual(timers.pending(), 0);
+    }
+
+    // T22: only delete/move loads request refill motion; refresh and search renders do not animate rows.
+    {
+      const ui = uiHarness({ state: { email: 'me@example.com', messages: [], selectedIds: new Set() } });
+      const loadCalls = [];
+      ui.sb.loadMessages = (...args) => { loadCalls.push(args); return Promise.resolve(); };
+      ui.sb.api = async () => ({ ok: true });
+      for (const name of ['deleteCurrentMessage', 'moveMessageWithPrompt', 'batchAction', 'stepMessage']) vm.runInContext(fn(name), ui.sb);
+      const lastLoad = () => loadCalls.at(-1);
+      await ui.sb.deleteCurrentMessage(false, { id: 5, folder: 'INBOX' });
+      assert.strictEqual(lastLoad()[0], true);
+      assert.strictEqual(lastLoad()[1] && lastLoad()[1].refill, true, 'deleting a message requests list refill motion');
+      ui.sb.pickFolderDialog = (title, onPick) => onPick('Trash');
+      ui.sb.moveMessageWithPrompt(6, false);
+      await flushMicrotasks();
+      assert.strictEqual(lastLoad()[1] && lastLoad()[1].refill, true, 'moving a message requests list refill motion');
+      ui.sb.state.selectedIds = new Set([7]);
+      await ui.sb.batchAction('delete');
+      assert.strictEqual(lastLoad()[1] && lastLoad()[1].refill, true, 'batch delete requests list refill motion');
+      ui.sb.state.selectedIds = new Set([8]);
+      await ui.sb.batchAction('read');
+      assert.strictEqual(lastLoad()[1], undefined, 'flag-only batch action does not request row refill motion');
+
+      const renderArgs = [];
+      ui.sb.renderMessageList = (opts) => renderArgs.push(opts || {});
+      ui.sb.api = async (path) => (path.startsWith('/api/messages?') ? { total: 1, messages: [{ id: 1, subject: 's', from: 'a', flags: [], date: '' }], stats: {} } : {});
+      await ui.loadMessages(true);
+      await ui.loadMessages(true, { refill: true });
+      assert.strictEqual(renderArgs[0].refill, undefined, 'normal refresh does not flag row refill');
+      assert.strictEqual(renderArgs[1].refill, true, 'explicit refill load passes the flag to rendering');
+      assert(fn('renderMessageList').includes('captureRowTops(') && fn('renderMessageList').includes('applyRowRefill('),
+        'message list render applies refill motion only in the flagged branch');
+    }
+
+    // T18: toast destroy timing matches the shared fade duration and skips it under reduced motion.
+    {
+      const ui = uiHarness();
+      const timers = fakeTimers();
+      ui.sb.setTimeout = timers.setTimeout;
+      ui.sb.clearTimeout = timers.clearTimeout;
+      vm.runInContext(fn('toast'), ui.sb);
+      const made = [], removed = [];
+      ui.sb.document.createElement = () => {
+        const classes = new Set();
+        const el = {
+          className: '', innerHTML: '', style: {},
+          classList: { add(c) { classes.add(c); }, remove(c) { classes.delete(c); }, contains(c) { return classes.has(c); } },
+          remove() { removed.push(el); },
+        };
+        made.push(el);
+        return el;
+      };
+      const container = ui.$('toastContainer');
+      container.appendChild = () => {};
+      ui.sb.toast('saved');
+      timers.advance(3399);
+      assert.strictEqual(made[0].classList.contains('is-leaving'), false);
+      timers.advance(1);
+      assert(made[0].classList.contains('is-leaving'), 'toast starts fading at its readable duration');
+      assert.strictEqual(removed.length, 0, 'toast stays mounted for the fade-out');
+      timers.advance(179);
+      assert.strictEqual(removed.length, 0, 'toast is not removed before the 180ms fade completes');
+      timers.advance(1);
+      assert.strictEqual(removed.length, 1, 'toast is removed after the 180ms fade');
+
+      ui.sb.window.matchMedia = () => ({ matches: true });
+      ui.sb.toast('instant');
+      timers.advance(3400);
+      assert.strictEqual(removed.length, 2, 'reduced motion removes a toast as soon as its readable duration ends');
+      assert.strictEqual(made[1].classList.contains('is-leaving'), false, 'reduced motion skips the fade class');
+
+      const copyUi = helperHarness();
+      copyUi.sb.navigator.clipboard = { writeText: async () => {} };
+      const btn = fakeButton('copy-t', '复制');
+      btn.onclick = () => copyUi.sb.copyTextWithFeedback(btn, 'value', '内容');
+      await btn.onclick();
+      copyUi.timers.advance(1499);
+      assert.strictEqual(btn.textContent, '✓ 已复制', 'copy feedback remains a readable 1500ms state');
+      copyUi.timers.advance(1);
+      assert.strictEqual(btn.textContent, '复制');
+    }
   }
 
   console.log('Webmail source regression tests passed');

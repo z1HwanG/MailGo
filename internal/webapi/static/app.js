@@ -55,6 +55,254 @@ const state = {
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// --- Motion scale & numeric transitions ---
+const MOTION_MS = { fast: 120, base: 180, slow: 240, stat: 360 };
+const numberMotionFrames = new Map();
+const motionCleanups = new WeakMap();
+let motionTokenSeq = 0;
+let overviewStatsSnapshot = null;
+let overviewStatsContext = '';
+let storageMotionContext = '';
+let storageMotionUsed = null;
+let storageMotionQuota = null;
+let storageMotionHasQuota = false;
+
+function prefersReducedMotion() {
+  try {
+    const mq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    return !!(mq && mq.matches);
+  } catch (_) { return false; }
+}
+
+function releaseMotionCleanup(el, cls, token) {
+  if (!el || !el.classList) return false;
+  const map = motionCleanups.get(el);
+  const state = map && map.get(cls);
+  if (!state) return false;
+  if (token !== undefined && state.token !== token) return false;
+  if (state.timer && typeof clearTimeout === 'function') clearTimeout(state.timer);
+  if (state.onEnd && typeof el.removeEventListener === 'function') {
+    el.removeEventListener('animationend', state.onEnd);
+    el.removeEventListener('animationcancel', state.onEnd);
+  }
+  map.delete(cls);
+  if (!map.size) motionCleanups.delete(el);
+  state.clear();
+  return true;
+}
+
+function cancelMotionClass(el, cls) {
+  if (!el || !el.classList) return;
+  if (releaseMotionCleanup(el, cls)) return;
+  el.classList.remove(cls);
+  if (el.style && typeof el.style.removeProperty === 'function') el.style.removeProperty('--refill-y');
+}
+
+function beginMotionCleanup(el, cls) {
+  const token = ++motionTokenSeq;
+  const state = { token, timer: 0, onEnd: null };
+  state.clear = () => {
+    el.classList.remove(cls);
+    if (el.style && typeof el.style.removeProperty === 'function') el.style.removeProperty('--refill-y');
+  };
+  let map = motionCleanups.get(el);
+  if (!map) { map = new Map(); motionCleanups.set(el, map); }
+  map.set(cls, state);
+  if (typeof el.addEventListener === 'function') {
+    state.onEnd = (event) => {
+      if (event && event.target && event.target !== el) return;
+      releaseMotionCleanup(el, cls, token);
+    };
+    el.addEventListener('animationend', state.onEnd);
+    el.addEventListener('animationcancel', state.onEnd);
+  }
+  if (typeof setTimeout === 'function') {
+    state.timer = setTimeout(() => releaseMotionCleanup(el, cls, token), MOTION_MS.base);
+  }
+  return token;
+}
+
+function replayMotionClass(el, cls) {
+  if (!el || !el.classList) return;
+  cancelMotionClass(el, cls);
+  if (prefersReducedMotion()) return;
+  void el.offsetWidth;
+  el.classList.add(cls);
+  beginMotionCleanup(el, cls);
+}
+
+function stopNumberMotion(key, finish) {
+  const motion = numberMotionFrames.get(key);
+  if (!motion) return;
+  motion.stopped = true;
+  if (motion.frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(motion.frame);
+  numberMotionFrames.delete(key);
+  if (finish && typeof motion.apply === 'function') {
+    motion.current = motion.end;
+    motion.apply(motion.end);
+  }
+}
+
+function animateNumberValue(key, to, apply, opts) {
+  opts = opts || {};
+  const prev = numberMotionFrames.get(key);
+  if (prev) stopNumberMotion(key);
+  const end = Number(to);
+  const startFrom = prev ? Number(prev.current) : (opts.from !== undefined ? Number(opts.from) : end);
+  if (!Number.isFinite(startFrom) || !Number.isFinite(end) || startFrom === end || prefersReducedMotion()
+      || typeof requestAnimationFrame !== 'function' || typeof cancelAnimationFrame !== 'function') {
+    apply(end);
+    return false;
+  }
+  const duration = opts.duration != null ? opts.duration : MOTION_MS.stat;
+  const motion = { current: startFrom, frame: 0, stopped: false, end, apply };
+  numberMotionFrames.set(key, motion);
+  const clock = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance : null;
+  let startedAt = clock ? clock.now() : null;
+  const finish = () => {
+    motion.stopped = true;
+    numberMotionFrames.delete(key);
+    motion.current = end;
+    apply(end);
+  };
+  apply(startFrom);
+  const step = (now) => {
+    if (motion.stopped || numberMotionFrames.get(key) !== motion) return;
+    if (prefersReducedMotion()) { finish(); return; }
+    if (startedAt === null) startedAt = now;
+    const t = Math.min(1, Math.max(0, (now - startedAt) / duration));
+    if (t >= 1) { finish(); return; }
+    motion.current = startFrom + (end - startFrom) * (1 - Math.pow(1 - t, 3));
+    apply(motion.current);
+    motion.frame = requestAnimationFrame(step);
+  };
+  motion.frame = requestAnimationFrame(step);
+  return true;
+}
+
+function resetStorageMotion() {
+  stopNumberMotion('storage');
+  storageMotionContext = '';
+  storageMotionUsed = null;
+  storageMotionQuota = null;
+  storageMotionHasQuota = false;
+}
+
+function updateStorageVisual(used, quota, context) {
+  const usedBytes = Number(used);
+  const quotaBytes = Number(quota);
+  const hasQuota = quotaBytes > 0;
+  const sameContext = storageMotionContext === context;
+  const prevUsed = sameContext ? storageMotionUsed : null;
+  const prevQuota = sameContext ? storageMotionQuota : null;
+  const prevHasQuota = sameContext ? storageMotionHasQuota : false;
+  storageMotionContext = context;
+  storageMotionUsed = usedBytes;
+  storageMotionQuota = quotaBytes;
+  storageMotionHasQuota = hasQuota;
+  const fill = $('storageBarFill');
+  const text = $('storageText');
+  const formatter = typeof formatBytes === 'function' ? formatBytes : null;
+  const apply = (value) => {
+    const pct = hasQuota ? Math.max(1, Math.min(100, (value / quotaBytes) * 100)) : 2;
+    if (fill) fill.style.width = pct + '%';
+    if (text && formatter) {
+      const usedText = formatter(Math.round(value));
+      text.textContent = hasQuota ? `${usedText} / ${formatter(quotaBytes)}` : usedText;
+    }
+  };
+  if (!fill && !text) return;
+  if (sameContext && prevHasQuota === hasQuota && prevUsed === usedBytes && prevQuota === quotaBytes) {
+    if (prefersReducedMotion()) { stopNumberMotion('storage'); apply(usedBytes); }
+    return;
+  }
+  if (!hasQuota || !prevHasQuota || prevUsed == null || prevQuota !== quotaBytes
+      || !Number.isFinite(usedBytes) || !Number.isFinite(prevUsed) || prefersReducedMotion()) {
+    stopNumberMotion('storage');
+    apply(usedBytes);
+    return;
+  }
+  if (prevUsed === usedBytes) {
+    if (prefersReducedMotion()) { stopNumberMotion('storage'); apply(usedBytes); }
+    return;
+  }
+  animateNumberValue('storage', usedBytes, apply, { from: prevUsed, duration: MOTION_MS.stat });
+}
+
+function resetOverviewStatMotion() {
+  for (const key of ['users', 'domains', 'messages', 'queue_pending']) stopNumberMotion('overview:' + key, true);
+  overviewStatsSnapshot = null;
+  overviewStatsContext = '';
+}
+
+function resetMotionState() {
+  resetOverviewStatMotion();
+  resetStorageMotion();
+}
+
+function applyOverviewStatMotion(content, stats) {
+  const context = `${state.email || ''}|${state.account || ''}`;
+  let prev = overviewStatsSnapshot;
+  if (overviewStatsContext !== context) {
+    for (const key of ['users', 'domains', 'messages', 'queue_pending']) stopNumberMotion('overview:' + key, true);
+    overviewStatsContext = context;
+    prev = null;
+  }
+  overviewStatsSnapshot = stats;
+  if (!content || typeof content.querySelector !== 'function') {
+    for (const key of ['users', 'domains', 'messages', 'queue_pending']) stopNumberMotion('overview:' + key, true);
+    return;
+  }
+  for (const key of ['users', 'domains', 'messages', 'queue_pending']) {
+    const el = content.querySelector(`[data-stat="${key}"] .stat-value`);
+    if (!el) { stopNumberMotion('overview:' + key, true); continue; }
+    const a = prev ? Number(prev[key]) : NaN;
+    const b = Number(stats[key]);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) { stopNumberMotion('overview:' + key); continue; }
+    if (a === b) {
+      stopNumberMotion('overview:' + key);
+      el.textContent = String(stats[key]);
+      continue;
+    }
+    animateNumberValue('overview:' + key, b, (value) => { el.textContent = String(Math.round(value)); }, { from: a, duration: MOTION_MS.stat });
+  }
+}
+
+function captureRowTops(list) {
+  const tops = new Map();
+  if (!list || typeof list.querySelectorAll !== 'function') return tops;
+  list.querySelectorAll('.msg-item').forEach((el) => {
+    const id = el && el.dataset ? el.dataset.id : '';
+    if (!id || typeof el.getBoundingClientRect !== 'function') return;
+    const rect = el.getBoundingClientRect();
+    if (rect) tops.set(String(id), rect.top);
+  });
+  return tops;
+}
+
+function applyRowRefill(list, oldTops) {
+  if (!list || typeof list.querySelectorAll !== 'function') return;
+  const reduced = prefersReducedMotion();
+  const entries = [];
+  list.querySelectorAll('.msg-item').forEach((el) => {
+    const id = el && el.dataset ? String(el.dataset.id) : '';
+    if (!id || typeof el.getBoundingClientRect !== 'function') return;
+    const rect = el.getBoundingClientRect();
+    if (rect) entries.push({ el, id, top: rect.top });
+  });
+  for (const { el, id, top } of entries) {
+    cancelMotionClass(el, 'motion-refill');
+    if (reduced) continue;
+    const oldTop = oldTops ? oldTops.get(id) : undefined;
+    const delta = oldTop === undefined ? 0 : oldTop - top;
+    if (oldTop !== undefined && Math.abs(delta) < 0.5) continue;
+    if (el.style && typeof el.style.setProperty === 'function') el.style.setProperty('--refill-y', delta.toFixed(1) + 'px');
+    el.classList.add('motion-refill');
+    beginMotionCleanup(el, 'motion-refill');
+  }
+}
+
 function hydrateIcons(root = document) {
   root.querySelectorAll('[data-icon]').forEach((el) => {
     el.innerHTML = ICONS[el.dataset.icon] || '';
@@ -86,9 +334,9 @@ function toast(message, type = 'success', duration = 3400) {
   el.innerHTML = `<span>${type === 'success' ? '✓' : type === 'error' ? '!' : type === 'warn' ? '⚠' : 'ℹ'}</span><div>${esc(message)}</div>`;
   $('toastContainer').appendChild(el);
   setTimeout(() => {
-    el.style.opacity = '0';
-    el.style.transition = 'opacity .25s';
-    setTimeout(() => el.remove(), 260);
+    if (prefersReducedMotion()) { el.remove(); return; }
+    el.classList.add('is-leaving');
+    setTimeout(() => el.remove(), MOTION_MS.base);
   }, duration);
 }
 
@@ -564,6 +812,11 @@ function renderBodyView() {
 // --- Auth ---
 function showLogin() {
   if (messageListRequest) { messageListRequest.abort(); messageListRequest = null; }
+  resetMotionState();
+  cancelMotionClass($('msgDetail'), 'motion-enter');
+  cancelMotionClass($('emptyRead'), 'motion-enter');
+  cancelMotionClass($('mailView'), 'motion-enter');
+  cancelMotionClass($('adminView'), 'motion-enter');
   clearTimeout(searchTimer);
   searchTimer = null;
   clearSelection(false);
@@ -637,11 +890,9 @@ async function refreshMe(knownMe) {
   state.isAdmin = me.is_admin;
   const quota = Number(me.quota_bytes || 0);
   const used = Number(me.used_bytes || 0);
-  $('storageText').textContent = quota > 0 ? `${formatBytes(used)} / ${formatBytes(quota)}` : formatBytes(used);
-  const pct = quota > 0 ? Math.max(1, Math.min(100, (used / quota) * 100)) : 2;
-  $('storageBarFill').style.width = pct + '%';
   const account = state.account || state.email;
   const viewingOther = !!account && state.email !== account;
+  updateStorageVisual(used, quota, `${state.email || ''}|${account || ''}`);
   $('storageLabel').textContent = viewingOther ? '代管邮箱空间' : '邮箱空间';
   $('storageLabel').title = viewingOther ? `${state.email} 的邮箱空间` : `${state.email || account} 的邮箱空间`;
   $('storageText').title = `${state.email}：已用 ${formatBytes(used)}${quota > 0 ? ' / 配额 ' + formatBytes(quota) : ''}`;
@@ -1200,14 +1451,18 @@ if ($('filterSelect')) {
 }
 
 function showMailMode() {
+  const wasAdmin = state.mode === 'admin';
   state.mode = 'mail';
+  cancelMotionClass($('adminView'), 'motion-enter');
   $('mailView').classList.remove('hidden');
   $('adminView').classList.add('hidden');
   $('mailNavScroll').classList.remove('hidden');
+  if (wasAdmin) resetOverviewStatMotion();
   document.querySelectorAll('.admin-tab').forEach((b) => b.classList.toggle('active', b.dataset.atab === state.adminTab));
   updateFolderHeader();
   renderFolderNav();
   syncShellLayout();
+  if (wasAdmin) replayMotionClass($('mailView'), 'motion-enter');
 }
 
 function syncShellLayout() {
@@ -1254,11 +1509,12 @@ let messageListRequest = null;
 let folderNavHTML = '';
 let messageListHTML = '';
 
-async function loadMessages(silent = false) {
+async function loadMessages(silent = false, options) {
   if (state.mode !== 'mail') return;
   if (!silent) updateFolderHeader();
   if (messageListRequest) messageListRequest.abort();
   const controller = new AbortController();
+  controller.refill = !!(options && options.refill);
   messageListRequest = controller;
   try {
     let data;
@@ -1286,7 +1542,7 @@ async function loadMessages(silent = false) {
     state.total = total;
     state.stats = data.stats || {};
     state.warnings = Array.isArray(data.warnings) ? data.warnings : [];
-    renderMessageList();
+    renderMessageList(controller.refill ? { refill: true } : undefined);
     updateFolderNavCounts();
   } catch (e) {
     if (e.name !== 'AbortError' && messageListRequest === controller && !silent) {
@@ -1356,7 +1612,7 @@ function updateListSummary() {
   $('nextPageBtn').disabled = state.offset + state.limit >= state.total;
 }
 
-function renderMessageList() {
+function renderMessageList(options) {
   const list = $('msgList');
   renderListNotice();
   updateListSummary();
@@ -1417,8 +1673,11 @@ function renderMessageList() {
     renderBatchBar();
     return;
   }
+  const refill = !!(options && options.refill);
+  const oldTops = refill ? captureRowTops(list) : null;
   messageListHTML = html;
   list.innerHTML = html;
+  if (refill) applyRowRefill(list, oldTops);
 
   list.querySelectorAll('[data-open]').forEach((el) => {
     el.onclick = () => openMessage(Number(el.dataset.open));
@@ -1477,7 +1736,8 @@ async function batchAction(action, value) {
       if (action === 'delete' || (action === 'move' && state.currentMsg.folder !== value)) closeCurrentDetail();
     }
     clearSelection(false);
-    await loadMessages(true);
+    const refill = action === 'delete' || action === 'move';
+    await loadMessages(true, refill ? { refill: true } : undefined);
     toast('批量操作已完成');
   } catch (e) { toast(e.message, 'error'); }
 }
@@ -1551,14 +1811,17 @@ $('nextPageBtn').onclick = () => {
 let openMessageSeq = 0;
 async function openMessage(id) {
   const seq = ++openMessageSeq;
+  const wasDetailOpen = !$('msgDetail').classList.contains('hidden');
   const scrollBox = document.querySelector('#msgDetail .detail-scroll');
   if (scrollBox) scrollBox.scrollTop = 0;
   state.selectedId = Number(id);
   state.remoteImages = false;
   document.querySelectorAll('.msg-item').forEach((el) => el.classList.toggle('active', Number(el.dataset.id) === state.selectedId));
   if (window.innerWidth <= 860) $('readPane').classList.add('mobile-open');
+  cancelMotionClass($('emptyRead'), 'motion-enter');
   $('emptyRead').classList.add('hidden');
   $('msgDetail').classList.remove('hidden');
+  if (!wasDetailOpen) replayMotionClass($('msgDetail'), 'motion-enter');
   $('dSubject').textContent = '加载中…';
   $('msgDetail').classList.add('detail-loading');
   $('msgDetail').setAttribute('aria-busy', 'true');
@@ -1751,6 +2014,7 @@ $('loadRemoteImagesBtn').onclick = () => { state.remoteImages = true; renderBody
 
 $('backToListBtn').onclick = () => {
   $('readPane').classList.remove('mobile-open');
+  cancelMotionClass($('msgDetail'), 'motion-enter');
   state.selectedId = null;
 };
 
@@ -1784,7 +2048,7 @@ function moveMessageWithPrompt(id, closeDetailOnSuccess = false) {
     await api('/api/messages/' + id + '/move', { method: 'POST', body: { folder: dest } });
     state.selectedIds.delete(id);
     if (closeDetailOnSuccess && state.currentMsg && state.currentMsg.id === id) closeCurrentDetail();
-    await loadMessages(true);
+    await loadMessages(true, { refill: true });
     syncSelectAllBox();
     toast('邮件已移动到「' + folderLabel(dest) + '」');
   });
@@ -1804,19 +2068,22 @@ async function deleteCurrentMessage(permanent, target = state.currentMsg) {
     const r = await api('/api/messages/' + id + (isPermanent ? '?permanent=1' : ''), { method: 'DELETE' });
     state.selectedIds.delete(id);
     if (state.currentMsg && state.currentMsg.id === id) closeCurrentDetail();
-    await loadMessages(true);
+    await loadMessages(true, { refill: true });
     syncSelectAllBox();
     toast(r.permanent ? '邮件已彻底删除' : '邮件已移入「已删除」');
   } catch (e) { toast(e.message, 'error'); }
 }
 
 function closeCurrentDetail() {
+  const hadDetail = !$('msgDetail').classList.contains('hidden');
   state.currentMsg = null;
   state.selectedId = null;
   $('msgDetail').classList.add('hidden');
+  cancelMotionClass($('msgDetail'), 'motion-enter');
   $('emptyRead').classList.remove('hidden');
   $('readPane').classList.remove('mobile-open');
   document.querySelectorAll('.msg-item.active').forEach((el) => el.classList.remove('active'));
+  if (hadDetail) replayMotionClass($('emptyRead'), 'motion-enter');
 }
 
 // --- Reply / Forward / Quick Reply ---
@@ -2333,13 +2600,17 @@ const ADMIN_META = {
 };
 
 function openAdminMode() {
+  const wasAdmin = state.mode === 'admin';
   state.mode = 'admin';
+  cancelMotionClass($('mailView'), 'motion-enter');
   $('mailView').classList.add('hidden');
   $('adminView').classList.remove('hidden');
   $('mailNavScroll').classList.add('hidden');
   closeMobileSidebar();
   renderFolderNav();
   syncShellLayout();
+  resetOverviewStatMotion();
+  if (!wasAdmin) replayMotionClass($('adminView'), 'motion-enter');
   loadAdminTab();
 }
 $('adminRefreshBtn').onclick = () => loadAdminTab();
@@ -2399,6 +2670,7 @@ async function waitForAdminPending(keys) {
 function loadAdminTab() {
   const seq = ++adminRenderSeq;
   const requestedTab = state.adminTab;
+  if (requestedTab !== 'overview') resetOverviewStatMotion();
   const ctx = { tab: requestedTab, seq };
   document.querySelectorAll('.admin-tab').forEach((b) => b.classList.toggle('active', b.dataset.atab === state.adminTab));
   const meta = ADMIN_META[state.adminTab] || ADMIN_META.overview;
@@ -2423,6 +2695,7 @@ function loadAdminTab() {
 }
 
 function adminErr(e) {
+  resetOverviewStatMotion();
   const content = $('adminContent');
   content.classList.remove('admin-content-loading');
   content.removeAttribute('aria-busy');
@@ -2440,10 +2713,10 @@ async function renderAdminOverview(ctx = currentAdminRun) {
     if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
       <div class="stat-grid">
-        <div class="stat-card"><div class="stat-label">邮箱账户</div><div class="stat-value">${s.users}</div></div>
-        <div class="stat-card"><div class="stat-label">邮件域名</div><div class="stat-value">${s.domains}</div></div>
-        <div class="stat-card"><div class="stat-label">索引邮件</div><div class="stat-value">${s.messages}</div></div>
-        <div class="stat-card"><div class="stat-label">外发队列</div><div class="stat-value">${s.queue_pending}</div>${Number(s.queue_failed || 0) > 0 ? `<div class="stat-sub danger-text">${s.queue_failed} 封投递失败</div>` : ''}</div>
+        <div class="stat-card" data-stat="users"><div class="stat-label">邮箱账户</div><div class="stat-value">${s.users}</div></div>
+        <div class="stat-card" data-stat="domains"><div class="stat-label">邮件域名</div><div class="stat-value">${s.domains}</div></div>
+        <div class="stat-card" data-stat="messages"><div class="stat-label">索引邮件</div><div class="stat-value">${s.messages}</div></div>
+        <div class="stat-card" data-stat="queue_pending"><div class="stat-label">外发队列</div><div class="stat-value">${s.queue_pending}</div>${Number(s.queue_failed || 0) > 0 ? `<div class="stat-sub danger-text">${s.queue_failed} 封投递失败</div>` : ''}</div>
       </div>
       <div class="card">
         <div class="card-head"><div><h3>运行配置</h3><p class="muted small" style="margin:4px 0 0">以下为服务器当前配置值；TLS / DKIM 标签仅表示配置是否齐备，不代表 SMTP / IMAP 连通性或实时投递探测结果。</p></div></div>
@@ -2475,6 +2748,9 @@ async function renderAdminOverview(ctx = currentAdminRun) {
         </div>
         <p class="muted small">客户端登录用户名为完整邮箱地址。若启用 TLS 证书，客户端请开启 SSL/TLS 或 STARTTLS。</p>
       </div>`;
+    applyOverviewStatMotion($('adminContent'), {
+      users: Number(s.users), domains: Number(s.domains), messages: Number(s.messages), queue_pending: Number(s.queue_pending),
+    });
     bindBackupSettingsEditor($('adminContent'), backupSettings, ctx);
   } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
@@ -3761,6 +4037,7 @@ function handleGlobalKeydown(e) {
     if (!$('dialogModal').classList.contains('hidden')) { closeDialog(false); return; }
     closeMobileSidebar();
     $('readPane').classList.remove('mobile-open');
+    cancelMotionClass($('msgDetail'), 'motion-enter');
     return;
   }
   if (dialogResolve && e.key === 'Enter' && e.target.tagName !== 'TEXTAREA') {
