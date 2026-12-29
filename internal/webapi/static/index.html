@@ -80,11 +80,6 @@
   </div>
 
   <div id="appView" class="app hidden">
-    <div class="ambient-bg" aria-hidden="true">
-      <div class="ambient-orb ambient-1"></div>
-      <div class="ambient-orb ambient-2"></div>
-      <div class="ambient-orb ambient-3"></div>
-    </div>
     <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-brand">
@@ -127,41 +122,46 @@
       </div>
 
       <div class="sidebar-bottom">
-        <div id="mailboxSwitchWrap" class="mailbox-switch hidden">
-          <div id="mailboxImpersonateBar" class="mailbox-impersonate-bar hidden">
-            <span id="accountBadge" class="account-badge">代管中</span>
-            <button type="button" id="backToMyMailboxBtn" class="link-btn small" title="">↩ 返回本人邮箱</button>
-          </div>
-          <span id="ownerAccountLabel" class="hidden"></span>
-          <div class="mailbox-picker">
-            <div id="mailboxMenu" class="mailbox-menu hidden" role="listbox" aria-label="选择查看邮箱" tabindex="-1"></div>
-            <button type="button" id="mailboxSwitchBtn" class="mailbox-switch-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="mailboxMenu" title="切换查看邮箱">
-              <span id="mailboxBtnAvatar" class="mailbox-mini-avatar">M</span>
-              <span id="mailboxBtnEmail" class="mailbox-btn-email">…</span>
-              <svg class="mailbox-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+        <div id="accountMenuWrap" class="account-menu-wrap">
+          <div id="accountMenu" class="account-menu hidden" role="menu" aria-label="账户菜单">
+            <div class="account-menu-summary">
+              <div class="account-summary-line"><span>当前查看</span><strong id="accountMenuCurrent"></strong></div>
+              <div class="account-summary-line"><span>登录账号</span><strong id="accountMenuLogin"></strong><span id="accountMenuBadge" class="account-badge hidden">代管中</span></div>
+            </div>
+            <div id="accountMailboxSection" class="account-menu-section hidden" role="group" aria-label="切换查看邮箱">
+              <div class="account-menu-label">切换查看邮箱</div>
+              <div id="accountMailboxList" class="account-mailbox-list"></div>
+              <button type="button" id="backToMyMailboxBtn" class="account-menu-item hidden" role="menuitem" title="">
+                <span aria-hidden="true">↩</span><span id="backToMyMailboxText">返回我的邮箱</span>
+              </button>
+            </div>
+            <div class="account-menu-separator" role="separator"></div>
+            <button type="button" id="changePassBtn" class="account-menu-item" role="menuitem" title="修改登录密码">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              <span class="account-menu-item-label">修改登录密码</span>
+              <span id="changePassAccount" class="account-menu-target"></span>
             </button>
+            <button type="button" id="logoutBtn" class="account-menu-item danger" role="menuitem" title="退出登录账号">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+              <span class="account-menu-item-label">退出登录</span>
+              <span id="logoutAccount" class="account-menu-target"></span>
+            </button>
+          </div>
+          <div class="account-menu-row">
+            <button type="button" id="accountMenuBtn" class="account-menu-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="accountMenu" title="账户菜单">
+              <span id="userAvatar" class="avatar">M</span>
+              <span class="account-menu-meta">
+                <span id="currentUser" class="user-email" title="">...</span>
+                <span id="accountIdentityHint" class="account-identity-hint"></span>
+              </span>
+              <svg class="account-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+            </button>
+            <button id="themeToggleBtn" class="icon-btn account-theme-btn" title="切换深浅色主题" aria-label="切换深浅色主题">🌙</button>
           </div>
         </div>
         <div class="storage-card">
           <div class="storage-head"><span id="storageLabel" title="">邮箱空间</span><span id="storageText">0 MB</span></div>
           <div class="storage-bar"><div id="storageBarFill" class="storage-bar-fill"></div></div>
-        </div>
-        <div class="user-card">
-          <div id="userAvatar" class="avatar">M</div>
-          <div class="user-meta">
-            <div id="currentUser" class="user-email" title="">...</div>
-          </div>
-          <button id="themeToggleBtn" class="icon-btn" title="切换深浅色主题">🌙</button>
-        </div>
-        <div class="user-actions">
-          <button type="button" id="changePassBtn" class="user-action-btn" title="修改登录密码">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-            <span>修改密码</span>
-          </button>
-          <button type="button" id="logoutBtn" class="user-action-btn logout" title="退出当前账户">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-            <span>退出</span>
-          </button>
         </div>
         <div id="appVersion" class="version-label muted small"></div>
       </div>
@@ -173,7 +173,6 @@
           <div class="list-title-row">
             <button id="openSidebarBtn" class="icon-btn mobile-only" title="菜单">☰</button>
             <h2 id="folderTitle">收件箱</h2>
-            <span id="folderCountBadge" class="count-badge">0</span>
             <div class="spacer"></div>
             <button id="refreshBtn" class="icon-btn" title="刷新 (R)"><span data-icon="refresh"></span></button>
           </div>
@@ -183,9 +182,12 @@
             <button id="clearSearchBtn" type="button" class="icon-btn tiny hidden" title="清除搜索" aria-label="清除搜索内容">✕</button>
           </div>
           <div class="filter-row">
-            <button class="filter-chip active" data-filter="all">全部</button>
-            <button class="filter-chip" data-filter="unread">未读</button>
-            <button class="filter-chip" data-filter="starred">星标</button>
+            <label class="filter-select-label" for="filterSelect">筛选</label>
+            <select id="filterSelect" class="filter-select" aria-label="筛选范围" title="筛选当前文件夹与搜索结果">
+              <option value="all">全部</option>
+              <option value="unread">未读</option>
+              <option value="starred">星标</option>
+            </select>
           </div>
         </div>
 
@@ -206,7 +208,6 @@
           <span class="muted small" id="listRangeText">0 封邮件</span>
           <div class="spacer"></div>
           <button id="prevPageBtn" class="icon-btn tiny" title="上一页" disabled>‹</button>
-          <span id="pageIndicator" class="muted small">1</span>
           <button id="nextPageBtn" class="icon-btn tiny" title="下一页" disabled>›</button>
         </div>
 
@@ -305,7 +306,7 @@
             <button type="button" id="mobileAdminMenuBtn" class="icon-btn mobile-only" title="打开侧栏菜单（空间、账户与设置）" aria-label="打开侧栏菜单">☰</button>
             <div>
               <h2 id="adminPageTitle">系统概览</h2>
-              <p id="adminPageDesc" class="muted small">账户、域名解析、投递队列与数据备份</p>
+              <p id="adminPageDesc" class="muted small hidden"></p>
             </div>
             <div class="admin-top-actions">
               <button id="adminRefreshBtn" class="btn subtle sm"><span data-icon="refresh"></span> 刷新</button>

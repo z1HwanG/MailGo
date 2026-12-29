@@ -17,6 +17,9 @@ GitHub Actions publishes release notes from the matching version section below a
 - **Webmail version display**: the running MailGO version is injected into the binary at build time, exposed at `GET /api/version`, and shown in the login footer and sidebar.
 - **Admin API hardening**: `ADMIN_TOKEN` now accepts multiple comma-separated tokens for zero-downtime rotation, and optional `ADMIN_ALLOW_IPS` restricts `/api/admin/*` access to configured IPs/CIDRs.
 
+### Changed
+- **Webmail interface simplification**: the sidebar account menu now consolidates mailbox switching, theme, password change, and logout actions; the message list replaces duplicate count badges and filter chips with a single range summary and native filter select; default admin page subtitles and decorative background and compose glow were removed, and overview stat cards were compacted.
+
 ### Fixed
 - **Webmail version display**: version labels now show tagged releases (for example `v0.0.10`) unchanged and display `dev` / `dev-<sha>` development builds without a misleading `v` prefix.
 - **Delivery durability**: local Maildir delivery, flag renames, moves, and staged removals now fsync the parent directory after rename so an acknowledged message survives a sudden crash; fault-injection tests cover commit failure cleanup and 451 responses.
