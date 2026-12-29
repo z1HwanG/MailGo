@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/z1HwanG/MailGo/internal/config"
 )
 
 // Exporter supplies core account/domain rows without requiring pg_dump in the container.
@@ -41,7 +43,10 @@ type MessageFlagsExporter interface {
 	WriteMessageFlagsJSONL(ctx context.Context, w io.Writer) error
 }
 
-const messageFlagsEntry = "database/message-flags.jsonl"
+const (
+	messageFlagsEntry  = "database/message-flags.jsonl"
+	RuntimeConfigEntry = "config/runtime.json"
+)
 
 // Manifest describes archive contents and integrity hashes.
 type Manifest struct {
@@ -52,9 +57,11 @@ type Manifest struct {
 
 // Info summarizes a stored backup file for the admin list.
 type Info struct {
-	Name      string    `json:"name"`
-	SizeBytes int64     `json:"size_bytes"`
-	CreatedAt time.Time `json:"created_at"`
+	Name      string       `json:"name"`
+	SizeBytes int64        `json:"size_bytes"`
+	CreatedAt time.Time    `json:"created_at"`
+	Encrypted bool         `json:"encrypted"`
+	Upload    UploadStatus `json:"upload"`
 }
 
 // RestoreStats summarizes a streaming Maildir restore.
@@ -70,6 +77,11 @@ type Service struct {
 	Dir     string
 	Maildir string
 	Export  Exporter
+
+	EncryptionKey string
+	UploadCommand string
+	UploadTimeout time.Duration
+	uploadEnv     []string
 
 	wakeMu   sync.Mutex
 	wake     chan struct{}
@@ -134,14 +146,24 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
-	defer release()
+	gateReleased := false
+	defer func() {
+		if !gateReleased {
+			release()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return Info{}, err
 	}
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return Info{}, err
 	}
-	tmp, err := os.CreateTemp(s.Dir, "backup-*.partial")
+	tmpPattern := "backup-*.partial"
+	encrypted := s.EncryptionKey != ""
+	if encrypted {
+		tmpPattern = "backup-*.enc.partial"
+	}
+	tmp, err := os.CreateTemp(s.Dir, tmpPattern)
 	if err != nil {
 		return Info{}, err
 	}
@@ -154,8 +176,18 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 		_ = os.Remove(tmpName)
 	}()
 
+	var out io.Writer = tmp
+	var enc io.WriteCloser
+	if encrypted {
+		enc, err = newEncryptedArchiveWriter(tmp, s.EncryptionKey)
+		if err != nil {
+			return Info{}, err
+		}
+		out = enc
+	}
+
 	hashes := make(map[string]string)
-	zw := zip.NewWriter(tmp)
+	zw := zip.NewWriter(out)
 	err = walkMaildirFiles(ctx, s.Maildir, func(relSlash, path string) error {
 		archiveName := "maildir/" + relSlash
 		h, ok, err := addMaildirFile(ctx, zw, archiveName, path)
@@ -205,6 +237,19 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 		}
 		hashes[messageFlagsEntry] = hex.EncodeToString(hw.Sum(nil))
 	}
+	snapshot, err := config.RuntimeSnapshotJSON(encrypted)
+	if err != nil {
+		return Info{}, err
+	}
+	hs := sha256.Sum256(snapshot)
+	hashes[RuntimeConfigEntry] = hex.EncodeToString(hs[:])
+	sw, err := zw.Create(RuntimeConfigEntry)
+	if err != nil {
+		return Info{}, err
+	}
+	if _, err := sw.Write(snapshot); err != nil {
+		return Info{}, err
+	}
 
 	m := Manifest{CreatedAt: time.Now().UTC(), Version: "1", Files: hashes}
 	mData, err := json.MarshalIndent(m, "", "  ")
@@ -221,6 +266,11 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 	if err := zw.Close(); err != nil {
 		return Info{}, err
 	}
+	if enc != nil {
+		if err := enc.Close(); err != nil {
+			return Info{}, err
+		}
+	}
 	if err := tmp.Sync(); err != nil {
 		return Info{}, err
 	}
@@ -229,7 +279,7 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 	}
 	closed = true
 
-	name, err := s.allocateBackupName(m.CreatedAt)
+	name, err := s.allocateBackupName(m.CreatedAt, encrypted)
 	if err != nil {
 		return Info{}, err
 	}
@@ -244,17 +294,24 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
-	return Info{Name: name, SizeBytes: st.Size(), CreatedAt: m.CreatedAt}, nil
+	gateReleased = true
+	release()
+	uploadStatus := s.performUpload(name)
+	return Info{Name: name, SizeBytes: st.Size(), CreatedAt: m.CreatedAt, Encrypted: encrypted, Upload: uploadStatus}, nil
 }
 
-func (s *Service) allocateBackupName(createdAt time.Time) (string, error) {
+func (s *Service) allocateBackupName(createdAt time.Time, encrypted bool) (string, error) {
 	base := "backup-" + createdAt.UTC().Format("20060102-150405")
+	ext := ".zip"
+	if encrypted {
+		ext = EncryptedArchiveSuffix
+	}
 	for attempt := 0; attempt < 16; attempt++ {
 		var token [4]byte
 		if _, err := rand.Read(token[:]); err != nil {
 			return "", err
 		}
-		name := base + "-" + hex.EncodeToString(token[:]) + ".zip"
+		name := base + "-" + hex.EncodeToString(token[:]) + ext
 		_, statErr := os.Stat(filepath.Join(s.Dir, name))
 		if errors.Is(statErr, os.ErrNotExist) {
 			return name, nil
@@ -380,14 +437,20 @@ func (s *Service) List() ([]Info, error) {
 	}
 	var out []Info
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".zip") {
+		if e.IsDir() || !validArchiveName(e.Name()) {
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		out = append(out, Info{Name: e.Name(), SizeBytes: info.Size(), CreatedAt: info.ModTime().UTC()})
+		out = append(out, Info{
+			Name:      e.Name(),
+			SizeBytes: info.Size(),
+			CreatedAt: info.ModTime().UTC(),
+			Encrypted: IsEncryptedArchiveName(e.Name()),
+			Upload:    s.readUploadStatus(e.Name()),
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out, nil
@@ -425,7 +488,7 @@ func (s *Service) pruneLocked(keep int) ([]string, error) {
 	}
 	var backups []candidate
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasPrefix(e.Name(), "backup-") || !strings.HasSuffix(e.Name(), ".zip") {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "backup-") || !validArchiveName(e.Name()) {
 			continue
 		}
 		info, err := e.Info()
@@ -447,6 +510,7 @@ func (s *Service) pruneLocked(keep int) ([]string, error) {
 			}
 			continue
 		}
+		s.removeUploadStatus(b.name)
 		removed = append(removed, b.name)
 	}
 	return removed, firstErr
@@ -561,39 +625,40 @@ func (s *Service) nextDelay(now time.Time, interval time.Duration) time.Duration
 	return interval - elapsed
 }
 
-// Open verifies the filename is inside the backup directory and returns the archive for download.
+// Open returns the stored archive file (ciphertext when encrypted) for download.
 func (s *Service) Open(name string) (*os.File, error) {
-	if strings.Contains(name, "/") || strings.Contains(name, `\`) || strings.Contains(name, "..") {
-		return nil, fmt.Errorf("invalid backup name")
+	if !validArchiveName(name) {
+		return nil, errInvalidBackupName
 	}
 	return os.Open(filepath.Join(s.Dir, name))
 }
 
-// Remove deletes a completed backup archive by name.
+// Remove deletes a completed backup archive and its upload status sidecar by name.
 func (s *Service) Remove(name string) error {
-	if strings.Contains(name, "/") || strings.Contains(name, `\`) || strings.Contains(name, "..") || !strings.HasSuffix(name, ".zip") {
-		return fmt.Errorf("invalid backup name")
+	if !validArchiveName(name) {
+		return errInvalidBackupName
 	}
-	return os.Remove(filepath.Join(s.Dir, name))
+	release, err := s.acquireGate(context.Background())
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := os.Remove(filepath.Join(s.Dir, name)); err != nil {
+		return err
+	}
+	s.removeUploadStatus(name)
+	return syncDir(s.Dir)
 }
 
 // ReadCoreRows extracts database/core.json from a verified archive for restore.
 func (s *Service) ReadCoreRows(name string) (map[string][]map[string]any, error) {
-	f, err := s.Open(name)
+	opened, err := s.openZip(name)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	zr, err := zip.NewReader(f, st.Size())
-	if err != nil {
-		return nil, err
-	}
+	defer opened.Close()
 	var rows map[string][]map[string]any
-	for _, zf := range zr.File {
+	for _, zf := range opened.zr.File {
 		if zf.Name != "database/core.json" {
 			continue
 		}
@@ -615,20 +680,12 @@ func (s *Service) ReadCoreRows(name string) (map[string][]map[string]any, error)
 
 // ReadMessageFlags reads optional message flag rows. Old backups without the entry return nil.
 func (s *Service) ReadMessageFlags(name string) ([]MessageFlagRow, error) {
-	f, err := s.Open(name)
+	opened, err := s.openZip(name)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	zr, err := zip.NewReader(f, st.Size())
-	if err != nil {
-		return nil, err
-	}
-	for _, zf := range zr.File {
+	defer opened.Close()
+	for _, zf := range opened.zr.File {
 		if zf.Name != messageFlagsEntry {
 			continue
 		}
@@ -653,6 +710,32 @@ func (s *Service) ReadMessageFlags(name string) ([]MessageFlagRow, error) {
 	return nil, nil
 }
 
+// ReadRuntimeConfig extracts the whitelisted runtime configuration snapshot from an archive.
+func (s *Service) ReadRuntimeConfig(name string) (config.RuntimeConfigSnapshot, error) {
+	opened, err := s.openZip(name)
+	if err != nil {
+		return config.RuntimeConfigSnapshot{}, err
+	}
+	defer opened.Close()
+	for _, zf := range opened.zr.File {
+		if zf.Name != RuntimeConfigEntry {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return config.RuntimeConfigSnapshot{}, err
+		}
+		var snapshot config.RuntimeConfigSnapshot
+		err = json.NewDecoder(rc).Decode(&snapshot)
+		_ = rc.Close()
+		if err != nil {
+			return config.RuntimeConfigSnapshot{}, err
+		}
+		return snapshot, nil
+	}
+	return config.RuntimeConfigSnapshot{}, fmt.Errorf("runtime configuration snapshot missing")
+}
+
 type stagedRestoreFile struct {
 	relSlash string
 	size     int64
@@ -671,19 +754,11 @@ type RestoreStage struct {
 // Invalid paths, corrupt entries, duplicates, and cancellations abort before any live file
 // is touched, so a failed restore can be retried without leaving a half-restored mailbox.
 func (s *Service) StageRestore(ctx context.Context, name, dest string) (*RestoreStage, error) {
-	f, err := s.Open(name)
+	opened, err := s.openZip(name)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	zr, err := zip.NewReader(f, st.Size())
-	if err != nil {
-		return nil, err
-	}
+	defer opened.Close()
 	if err := os.MkdirAll(dest, 0o700); err != nil {
 		return nil, err
 	}
@@ -700,7 +775,7 @@ func (s *Service) StageRestore(ctx context.Context, name, dest string) (*Restore
 	}()
 
 	seen := make(map[string]bool)
-	for _, zf := range zr.File {
+	for _, zf := range opened.zr.File {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -865,23 +940,24 @@ func writeRestoreFile(ctx context.Context, dest string, src io.Reader) (int64, e
 
 // Verify checks manifest and archive entries in both directions, then validates SHA256 hashes.
 func (s *Service) Verify(name string) (Manifest, error) {
-	f, err := s.Open(name)
+	opened, err := s.openZip(name)
 	if err != nil {
 		return Manifest{}, err
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return Manifest{}, err
-	}
-	zr, err := zip.NewReader(f, st.Size())
-	if err != nil {
-		return Manifest{}, err
-	}
+	defer opened.Close()
+	return verifyOpened(opened)
+}
+
+func verifyOpened(opened *openedArchive) (Manifest, error) {
 	var m Manifest
+	if opened.encrypted != nil {
+		if err := opened.encrypted.verifyAll(); err != nil {
+			return m, err
+		}
+	}
 	manifestFound := false
-	archiveFiles := make(map[string]*zip.File, len(zr.File))
-	for _, zf := range zr.File {
+	archiveFiles := make(map[string]*zip.File, len(opened.zr.File))
+	for _, zf := range opened.zr.File {
 		if _, exists := archiveFiles[zf.Name]; exists {
 			return m, fmt.Errorf("duplicate archive entry %s", zf.Name)
 		}

@@ -2242,7 +2242,11 @@ func (s *Server) adminDownloadBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	w.Header().Set("Content-Type", "application/zip")
+	if backup.IsEncryptedArchiveName(name) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	} else {
+		w.Header().Set("Content-Type", "application/zip")
+	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, strings.ReplaceAll(name, `"`, "")))
 	http.ServeContent(w, r, name, time.Time{}, f)
 }

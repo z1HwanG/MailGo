@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -12,33 +13,36 @@ import (
 
 // Config holds all settings for the mail server process.
 type Config struct {
-	Hostname         string
-	DataDir          string
-	MaildirRoot      string
-	BackupDir        string
-	DatabaseURL      string
-	RedisURL         string
-	HTTPAddr         string
-	SMTPAddr         string
-	SubmissionAddr   string
-	IMAPAddr         string
-	IMAPSAddr        string
-	TLSCertPath      string
-	TLSKeyPath       string
-	DKIMKeyPath      string
-	DKIMSelector     string
-	DKIMDomain       string
-	AdminToken       string
-	AdminTokens      []string
-	AdminAllowIPs    []netip.Prefix
-	TrustedProxies   []netip.Prefix
-	RelayHost        string
-	RelayPort        int
-	RelayUsername    string
-	RelayPassword    string
-	BackupInterval   time.Duration
-	BackupKeep       int
-	SendLimitPerHour int
+	Hostname            string
+	DataDir             string
+	MaildirRoot         string
+	BackupDir           string
+	DatabaseURL         string
+	RedisURL            string
+	HTTPAddr            string
+	SMTPAddr            string
+	SubmissionAddr      string
+	IMAPAddr            string
+	IMAPSAddr           string
+	TLSCertPath         string
+	TLSKeyPath          string
+	DKIMKeyPath         string
+	DKIMSelector        string
+	DKIMDomain          string
+	AdminToken          string
+	AdminTokens         []string
+	AdminAllowIPs       []netip.Prefix
+	TrustedProxies      []netip.Prefix
+	RelayHost           string
+	RelayPort           int
+	RelayUsername       string
+	RelayPassword       string
+	BackupInterval      time.Duration
+	BackupKeep          int
+	BackupEncryptionKey string
+	BackupUploadCommand string
+	BackupUploadTimeout time.Duration
+	SendLimitPerHour    int
 }
 
 func env(key, fallback string) string {
@@ -62,6 +66,18 @@ func Load() (Config, error) {
 	if err != nil || backupKeep < 0 {
 		return Config{}, fmt.Errorf("invalid BACKUP_KEEP")
 	}
+	backupEncryptionKey := env("BACKUP_ENCRYPTION_KEY", "")
+	if backupEncryptionKey != "" && len(backupEncryptionKey) < 16 {
+		return Config{}, fmt.Errorf("BACKUP_ENCRYPTION_KEY must be at least 16 bytes when set")
+	}
+	backupUploadCommand := env("BACKUP_UPLOAD_COMMAND", "")
+	if backupUploadCommand != "" && !filepath.IsAbs(backupUploadCommand) {
+		return Config{}, fmt.Errorf("BACKUP_UPLOAD_COMMAND must be an absolute executable path")
+	}
+	backupUploadTimeout, err := time.ParseDuration(env("BACKUP_UPLOAD_TIMEOUT", "5m"))
+	if err != nil || backupUploadTimeout <= 0 {
+		return Config{}, fmt.Errorf("invalid BACKUP_UPLOAD_TIMEOUT")
+	}
 	sendLimit, err := strconv.Atoi(env("SEND_LIMIT_PER_HOUR", "100"))
 	if err != nil || sendLimit < 0 {
 		return Config{}, fmt.Errorf("invalid SEND_LIMIT_PER_HOUR")
@@ -76,33 +92,36 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("invalid TRUSTED_PROXY_CIDRS: %w", err)
 	}
 	cfg := Config{
-		Hostname:         env("MAIL_HOSTNAME", "mail.localhost"),
-		DataDir:          env("DATA_DIR", "/data"),
-		MaildirRoot:      env("MAILDIR_ROOT", "/data/maildir"),
-		BackupDir:        env("BACKUP_DIR", "/data/backups"),
-		DatabaseURL:      env("DATABASE_URL", ""),
-		RedisURL:         env("REDIS_URL", ""),
-		HTTPAddr:         env("HTTP_ADDR", ":8080"),
-		SMTPAddr:         env("SMTP_ADDR", ":25"),
-		SubmissionAddr:   env("SUBMISSION_ADDR", ":587"),
-		IMAPAddr:         env("IMAP_ADDR", ":143"),
-		IMAPSAddr:        env("IMAPS_ADDR", ":993"),
-		TLSCertPath:      env("TLS_CERT_PATH", ""),
-		TLSKeyPath:       env("TLS_KEY_PATH", ""),
-		DKIMKeyPath:      env("DKIM_PRIVATE_KEY_PATH", ""),
-		DKIMSelector:     env("DKIM_SELECTOR", "default"),
-		DKIMDomain:       env("DKIM_DOMAIN", ""),
-		AdminToken:       env("ADMIN_TOKEN", ""),
-		AdminTokens:      adminTokens,
-		AdminAllowIPs:    adminAllowIPs,
-		TrustedProxies:   trustedProxies,
-		RelayHost:        env("RELAY_HOST", ""),
-		RelayPort:        relayPort,
-		RelayUsername:    env("RELAY_USERNAME", ""),
-		RelayPassword:    env("RELAY_PASSWORD", ""),
-		BackupInterval:   backupInterval,
-		BackupKeep:       backupKeep,
-		SendLimitPerHour: sendLimit,
+		Hostname:            env("MAIL_HOSTNAME", "mail.localhost"),
+		DataDir:             env("DATA_DIR", "/data"),
+		MaildirRoot:         env("MAILDIR_ROOT", "/data/maildir"),
+		BackupDir:           env("BACKUP_DIR", "/data/backups"),
+		DatabaseURL:         env("DATABASE_URL", ""),
+		RedisURL:            env("REDIS_URL", ""),
+		HTTPAddr:            env("HTTP_ADDR", ":8080"),
+		SMTPAddr:            env("SMTP_ADDR", ":25"),
+		SubmissionAddr:      env("SUBMISSION_ADDR", ":587"),
+		IMAPAddr:            env("IMAP_ADDR", ":143"),
+		IMAPSAddr:           env("IMAPS_ADDR", ":993"),
+		TLSCertPath:         env("TLS_CERT_PATH", ""),
+		TLSKeyPath:          env("TLS_KEY_PATH", ""),
+		DKIMKeyPath:         env("DKIM_PRIVATE_KEY_PATH", ""),
+		DKIMSelector:        env("DKIM_SELECTOR", "default"),
+		DKIMDomain:          env("DKIM_DOMAIN", ""),
+		AdminToken:          env("ADMIN_TOKEN", ""),
+		AdminTokens:         adminTokens,
+		AdminAllowIPs:       adminAllowIPs,
+		TrustedProxies:      trustedProxies,
+		RelayHost:           env("RELAY_HOST", ""),
+		RelayPort:           relayPort,
+		RelayUsername:       env("RELAY_USERNAME", ""),
+		RelayPassword:       env("RELAY_PASSWORD", ""),
+		BackupInterval:      backupInterval,
+		BackupKeep:          backupKeep,
+		BackupEncryptionKey: backupEncryptionKey,
+		BackupUploadCommand: backupUploadCommand,
+		BackupUploadTimeout: backupUploadTimeout,
+		SendLimitPerHour:    sendLimit,
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")

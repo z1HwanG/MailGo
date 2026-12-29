@@ -55,8 +55,11 @@ func TestCreateListVerify(t *testing.T) {
 		t.Fatalf("list mismatch: %v %v", list, err)
 	}
 	m, err := svc.Verify(info.Name)
-	if err != nil || len(m.Files) != 2 {
+	if err != nil || len(m.Files) != 3 {
 		t.Fatalf("verify: %v files=%d", err, len(m.Files))
+	}
+	if _, ok := m.Files[RuntimeConfigEntry]; !ok {
+		t.Fatalf("manifest missing %s: %v", RuntimeConfigEntry, m.Files)
 	}
 }
 
@@ -363,8 +366,8 @@ func TestCreateSkipsMaildirTmpAndTransientFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
-	if len(m.Files) != 2 {
-		t.Fatalf("manifest files = %v, want only cur message and core.json", m.Files)
+	if len(m.Files) != 3 {
+		t.Fatalf("manifest files = %v, want cur message, core.json, and config/runtime.json", m.Files)
 	}
 	if _, ok := m.Files["maildir/alice@example.com/INBOX/cur/msg.eml"]; !ok {
 		t.Fatalf("missing live message in manifest: %v", m.Files)
@@ -417,6 +420,19 @@ func TestCreateCancellationCleansPartialArchive(t *testing.T) {
 	stop()
 	if _, err := svc.Create(alreadyCanceled); err == nil || !strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("pre-canceled create error = %v", err)
+	}
+
+	encryptedDir := t.TempDir()
+	encCtx, encCancel := context.WithCancel(context.Background())
+	encSvc := &Service{
+		Dir: encryptedDir, Maildir: mailDir, Export: cancelingExporter{cancel: encCancel},
+		EncryptionKey: "correct horse battery staple backup key",
+	}
+	if _, err := encSvc.Create(encCtx); err == nil || !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("canceled encrypted create error = %v", err)
+	}
+	if entries, err := os.ReadDir(encryptedDir); err != nil || len(entries) != 0 {
+		t.Fatalf("canceled encrypted backup left files behind: %v, %v", entries, err)
 	}
 }
 

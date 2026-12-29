@@ -92,7 +92,11 @@ func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	w.Header().Set("Content-Type", "application/zip")
+	if backup.IsEncryptedArchiveName(r.PathValue("name")) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	} else {
+		w.Header().Set("Content-Type", "application/zip")
+	}
 	http.ServeContent(w, r, r.PathValue("name"), time.Time{}, f)
 }
 
