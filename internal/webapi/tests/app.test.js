@@ -74,7 +74,7 @@ function harness(fetchImpl) {
   vm.runInContext('let openMessageSeq = 0;', sb);
   for (const name of [
     'addressEmailOf', 'splitAddressInput', 'replyAllFields',
-    'quoteBlock', 'replyToMessage', 'loadMessageAttachmentFiles', 'renderComposeAttachments', 'buildComposeForm', 'openDraft', 'openMessage',
+    'quoteBlock', 'replyToMessage', 'loadMessageAttachmentFiles', 'renderComposeAttachments', 'buildComposeForm', 'openDraft', 'openMessage', 'loadVersion',
   ]) vm.runInContext(fn(name), sb);
   return { sb, $, rmBtns, calls };
 }
@@ -144,11 +144,19 @@ function harness(fetchImpl) {
   await new Promise((r) => setTimeout(r, 10));
   assert.strictEqual(fwd.calls.compose.length, 1, 'stale forward attachments must not overwrite new compose');
 
-  const vh = harness();
-  vh.sb.api = async (path) => (path === '/api/version' ? { version: '0.0.10' } : {});
-  await vh.sb.loadVersion();
-  assert.strictEqual(vh.$('appVersion').textContent, 'v0.0.10');
-  assert.strictEqual(vh.$('loginVersion').textContent, 'v0.0.10');
+  for (const [version, want] of [
+    ['v0.0.10', 'v0.0.10'],
+    ['0.0.10', 'v0.0.10'],
+    ['dev', 'dev'],
+    ['dev-f1aeff5', 'dev-f1aeff5'],
+    ['', ''],
+  ]) {
+    const vh = harness();
+    vh.sb.api = async (path) => (path === '/api/version' ? { version } : {});
+    await vh.sb.loadVersion();
+    assert.strictEqual(vh.$('appVersion').textContent, want, `sidebar version for ${JSON.stringify(version)}`);
+    assert.strictEqual(vh.$('loginVersion').textContent, want, `login version for ${JSON.stringify(version)}`);
+  }
 
   console.log('Webmail source regression tests passed');
 })().catch((err) => { console.error(err); process.exit(1); });

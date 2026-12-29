@@ -10,6 +10,7 @@ GitHub Actions publishes release notes from the matching version section below a
 - **Admin API hardening**: `ADMIN_TOKEN` now accepts multiple comma-separated tokens for zero-downtime rotation, and optional `ADMIN_ALLOW_IPS` restricts `/api/admin/*` access to configured IPs/CIDRs.
 
 ### Fixed
+- **Webmail version display**: version labels now show tagged releases (for example `v0.0.10`) unchanged and display `dev` / `dev-<sha>` development builds without a misleading `v` prefix.
 - **Delivery durability**: local Maildir delivery, flag renames, moves, and staged removals now fsync the parent directory after rename so an acknowledged message survives a sudden crash; fault-injection tests cover commit failure cleanup and 451 responses.
 
 ## [0.0.10] - 2026-12-28

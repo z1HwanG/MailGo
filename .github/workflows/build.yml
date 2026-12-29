@@ -52,6 +52,8 @@ jobs:
           assert not missing, f"Missing static assets referenced by index.html: {missing}"
           print(f"Verified {len(refs)} static asset references.")
           PY
+      - name: Run Webmail source regression tests
+        run: node internal/webapi/tests/app.test.js
 
   build:
     needs: test
