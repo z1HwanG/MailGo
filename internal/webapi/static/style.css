@@ -100,6 +100,31 @@ button, input, textarea, select { font-family: inherit; }
 .btn:hover:not(:disabled) { background: var(--surface); border-color: var(--border-strong); transform: translateY(-1px); box-shadow: var(--shadow-md); }
 .btn:active:not(:disabled) { transform: scale(0.975); box-shadow: var(--specular); }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
+.btn.is-busy:disabled { cursor: progress; }
+.btn.is-complete { color: var(--success); border-color: rgba(22, 163, 74, 0.32); }
+.copy-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: var(--space-1);
+  padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-badge);
+  background: var(--surface-2); color: var(--text-2); font-size: 12px; font-weight: 600; line-height: 1.2;
+  white-space: nowrap; cursor: pointer; transition: background .15s, color .15s, border-color .15s;
+}
+.copy-btn:hover { border-color: var(--border-strong); color: var(--text); background: var(--surface); }
+.copy-btn:disabled { opacity: .5; cursor: not-allowed; }
+.copy-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.copy-btn.copied { color: var(--success); border-color: rgba(22, 163, 74, 0.32); background: rgba(22, 163, 74, 0.1); }
+.secret-toggle {
+  position: absolute; right: var(--space-1); top: 50%; transform: translateY(-50%);
+  display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px;
+  border: 0; border-radius: var(--radius-badge); background: transparent; color: var(--muted); cursor: pointer;
+  padding: 0;
+}
+.secret-toggle:hover { color: var(--text); background: var(--surface-3); }
+.secret-toggle:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.secret-toggle svg { display: block; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .btn.primary {
   background: linear-gradient(145deg, #3392ff 0%, #0a6cff 52%, #0858e8 100%); color: #fff;
   border-color: rgba(255, 255, 255, 0.36);
@@ -500,6 +525,8 @@ html[data-theme="dark"] .admin-subnav { background: rgba(15,22,38,.2); }
 .form-grid .field { margin-bottom: 0; }
 .form-grid input, .form-grid select { width: 100%; }
 .dns-record { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-3) var(--space-4); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-card); margin-bottom: var(--space-2); box-shadow: var(--specular); }
+.dns-record-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
+.dns-record-meta { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; min-width: 0; }
 .dns-code { font-family: var(--font-mono); font-size: 12px; background: var(--surface); border: 1px solid var(--border); padding: var(--space-2); border-radius: var(--radius-badge); word-break: break-all; user-select: all; }
 .dns-record code { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
 .progress-mini { width: 100px; height: 6px; background: var(--surface-3); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-left: var(--space-2); }
@@ -746,6 +773,11 @@ html[data-theme="dark"] .toast { background: var(--glass-strong); }
 .notify-provider-fields.active { visibility: visible; }
 .notify-fields .field { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-1); margin-bottom: 0; }
 .notify-fields .field > input { margin-top: 0; width: 100%; }
+.notify-field-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.notify-field-head label { font-size: 13px; font-weight: 600; color: var(--text-2); }
+.notify-input-wrap { position: relative; display: flex; align-items: center; }
+.notify-provider-fields .notify-input-wrap input { width: 100%; margin-top: 0; padding-right: var(--space-7); }
+.notify-input-wrap.has-copy input { padding-right: var(--space-7); }
 .notify-switch-row { display: inline-flex; align-items: center; gap: var(--space-2); cursor: pointer; }
 .notify-switch-row input[type=checkbox] { position: absolute; opacity: 0; width: 1px; height: 1px; padding: 0; pointer-events: none; }
 .notify-switch { width: 42px; height: 24px; border-radius: 999px; background: var(--surface-3); border: 1px solid var(--border); position: relative; transition: background .16s ease; flex: none; }
@@ -839,6 +871,9 @@ html[data-theme="dark"] .context-menu {
 .reg-field { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; margin: 0; }
 .reg-field-label { font-size: 11px; font-weight: 600; color: var(--muted); line-height: 1.2; white-space: nowrap; }
 .reg-field input { margin: 0; width: 100%; box-sizing: border-box; padding-top: var(--space-2); padding-bottom: var(--space-2); font-size: 12.5px; }
+.reg-invite-input-row { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
+.reg-invite-input-row input { flex: 1; min-width: 0; }
+.reg-invite-input-row .copy-btn { flex: none; height: 32px; padding: 0 var(--space-2); }
 .reg-invite-code-field { flex: 1 1 130px; min-width: 0; }
 .reg-invite-uses-field { flex: 0 1 118px; width: 118px; }
 .reg-invite-gen-btn { flex: none; height: 32px; white-space: nowrap; padding: 0 var(--space-2); }
