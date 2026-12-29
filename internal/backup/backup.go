@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/maildir"
 )
 
 // Exporter supplies core account/domain rows without requiring pg_dump in the container.
@@ -41,6 +42,12 @@ type MessageFlagRow struct {
 // MessageFlagsExporter is optionally implemented by Exporter to stream flags separately.
 type MessageFlagsExporter interface {
 	WriteMessageFlagsJSONL(ctx context.Context, w io.Writer) error
+}
+
+// MessageIndexChecker is implemented by Exporter to check whether a Maildir file has a
+// committed message index row. Backup uses it only for dedicated DSN filenames.
+type MessageIndexChecker interface {
+	HasMessageIndex(ctx context.Context, owner, relpath string) (bool, error)
 }
 
 const (
@@ -188,7 +195,15 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 
 	hashes := make(map[string]string)
 	zw := zip.NewWriter(out)
+	indexChecker, hasIndexChecker := s.Export.(MessageIndexChecker)
 	err = walkMaildirFiles(ctx, s.Maildir, func(relSlash, path string) error {
+		include, includeErr := shouldArchiveMaildirFile(ctx, relSlash, indexChecker, hasIndexChecker)
+		if includeErr != nil {
+			return includeErr
+		}
+		if !include {
+			return nil
+		}
 		archiveName := "maildir/" + relSlash
 		h, ok, err := addMaildirFile(ctx, zw, archiveName, path)
 		if err != nil {
@@ -354,6 +369,32 @@ func walkMaildirFiles(ctx context.Context, root string, fn func(relSlash, path s
 		}
 		return fn(filepath.ToSlash(rel), path)
 	})
+}
+
+// shouldArchiveMaildirFile keeps ordinary Maildir behavior unchanged and filters only exact
+// dedicated bounce DSN filenames (including moved/flags suffixes) that do not have a committed
+// message index row for their actual owner and full relative path. Queue/bounce status tables
+// are intentionally not consulted, so delivered DSNs survive queue deletion or old restores
+// while unfinished/cancelled/orphaned files stay out of archives.
+func shouldArchiveMaildirFile(ctx context.Context, relSlash string, checker MessageIndexChecker, hasChecker bool) (bool, error) {
+	base := path.Base(relSlash)
+	if _, ok := maildir.ParseBounceFileName(base); !ok {
+		return true, nil
+	}
+	idx := strings.IndexByte(relSlash, '/')
+	if idx <= 0 || idx == len(relSlash)-1 {
+		return false, nil
+	}
+	owner := relSlash[:idx]
+	ownerRel := relSlash[idx+1:]
+	if !hasChecker {
+		return false, fmt.Errorf("backup cannot check message index for DSN file %s", relSlash)
+	}
+	indexed, err := checker.HasMessageIndex(ctx, owner, ownerRel)
+	if err != nil {
+		return false, fmt.Errorf("check message index for DSN file %s: %w", relSlash, err)
+	}
+	return indexed, nil
 }
 
 func skipMaildirDir(name string) bool {

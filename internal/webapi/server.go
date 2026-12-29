@@ -581,6 +581,23 @@ func (s *Server) syncMaildir(ctx context.Context, email string) (maildirSyncStat
 			stats.Skipped++
 			return nil
 		}
+		if bounceStem, ok := maildir.ParseBounceFileName(info.Name()); ok {
+			if _, knownFile := known[relSlash]; !knownFile {
+				delivered, checkErr := s.db.HasDeliveredBounceFile(ctx, email, bounceStem)
+				if checkErr != nil {
+					fail(fmt.Errorf("%s: bounce index check failed: %w", relSlash, checkErr))
+					return nil
+				}
+				if !delivered {
+					// Dedicated DSN filename ownership: only a committed worker delivery may
+					// publish a bounce. Pending, cancelled, or orphaned unfinished files stay
+					// invisible to normal Maildir sync. Explicit restore reindexing bypasses
+					// this path so backups remain restorable without queue tables.
+					stats.Skipped++
+					return nil
+				}
+			}
+		}
 		seen[relSlash] = true
 		folder := inferFolderFromRel(relSlash)
 		if existing, ok := known[relSlash]; ok {
