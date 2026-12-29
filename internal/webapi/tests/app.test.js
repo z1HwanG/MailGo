@@ -127,6 +127,7 @@ function uiHarness(extra = {}) {
       setAttribute(name, value) { attrs[name] = String(value); },
       getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
       removeAttribute(name) { delete attrs[name]; },
+      toggleAttribute(name, force) { if (force === undefined ? !Object.prototype.hasOwnProperty.call(attrs, name) : !!force) attrs[name] = ''; else delete attrs[name]; },
       addEventListener() {},
       removeEventListener() {},
       appendChild(child) { child.parentElement = el; return child; },
@@ -228,8 +229,9 @@ function uiHarness(extra = {}) {
     documentElement: { dataset: { theme: '' } },
     body: createElement('body'),
     getElementById: (id) => getEl(id),
-    querySelector: () => null,
+    querySelector: (sel) => (typeof extra.querySelector === 'function' ? extra.querySelector(sel) : null),
     querySelectorAll: (sel) => {
+      if (typeof extra.querySelectorAll === 'function') return extra.querySelectorAll(sel);
       if (sel === '[data-quickview]') return extra.quickviewButtons || [];
       if (sel === '#folderNav [data-folder]') return parseFolderButtons();
       return [];
@@ -255,6 +257,7 @@ function uiHarness(extra = {}) {
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
     localStorage,
     window: { innerWidth: extra.innerWidth || 1200, innerHeight: extra.innerHeight || 800, matchMedia: () => ({ matches: false }), addEventListener() {}, getSelection: () => null },
+    navigator: extra.navigator || {},
     location: { origin: 'https://mail.example' },
     document, $: getEl, state,
     esc: (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
@@ -355,6 +358,149 @@ function deferredSwitchHarness(extra) {
   };
   return { ui, getSettle: () => settle };
 }
+
+function fakeTimers() {
+  let now = 0;
+  let seq = 0;
+  const timers = new Map();
+  return {
+    setTimeout(fn, ms) {
+      const id = ++seq;
+      timers.set(id, { fn, at: now + Number(ms || 0) });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    advance(ms) {
+      now += ms;
+      let ran = true;
+      while (ran) {
+        ran = false;
+        for (const [id, timer] of [...timers]) {
+          if (timer.at <= now) {
+            timers.delete(id);
+            ran = true;
+            timer.fn();
+          }
+        }
+      }
+    },
+    pending() { return timers.size; },
+  };
+}
+
+function fakeButton(id, text) {
+  const classes = new Set();
+  const attrs = {};
+  return {
+    id, textContent: text || '', value: '', type: '', disabled: false, isConnected: true,
+    classList: {
+      add(...cs) { cs.forEach((c) => classes.add(c)); },
+      remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(name, value) { attrs[name] = String(value); },
+    getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
+    removeAttribute(name) { delete attrs[name]; },
+  };
+}
+
+function helperHarness() {
+  const timers = fakeTimers();
+  const calls = { toast: [] };
+  const live = { textContent: '' };
+  const sb = {
+    console, Number, String, Map, Set, Promise, navigator: {},
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    $: (id) => (id === 'srAnnouncer' ? live : {}),
+    toast: (...args) => calls.toast.push(args),
+  };
+  vm.createContext(sb);
+  for (const name of ['announce', 'copyTextWithFeedback', 'bindCopyButton', 'runAsyncAction']) {
+    vm.runInContext(fn(name), sb);
+  }
+  return { sb, calls, live, timers };
+}
+
+function notifyHarness(loaded, extra = {}) {
+  const ids = ['bark', 'wecom', 'dingtalk', 'feishu', 'telegram', 'webhook'];
+  const cardEls = {}, channelEls = {}, toggleEls = {}, helpEls = {}, fieldEls = {}, titleEls = {};
+  const timers = fakeTimers();
+  const copyWrites = [];
+  const ui = uiHarness({
+    state: { mode: 'admin', adminTab: 'notify' },
+    navigator: { clipboard: { writeText: async (value) => { copyWrites.push(value); } } },
+    querySelectorAll(sel) {
+      if (sel === '#notifyChannelGrid [data-card]') return ids.map((id) => cardEls[id]);
+      if (sel === '#notifyChannelGrid [data-channel]') return ids.map((id) => channelEls[id]);
+      if (sel === '#notifyChannelGrid [data-toggle]') return ids.map((id) => toggleEls[id]);
+      if (sel === '#notifyHelpStack .notify-help') return ids.map((id) => helpEls[id]);
+      if (sel === '#notifyProviderStack .notify-provider-fields') return ids.map((id) => fieldEls[id]);
+      return [];
+    },
+    querySelector(sel) {
+      const channel = sel.match(/data-channel="([^"]+)"/);
+      if (channel && channelEls[channel[1]]) return channelEls[channel[1]];
+      const card = sel.match(/data-card="([^"]+)"\] \.notify-channel-text strong/);
+      if (card && titleEls[card[1]]) return titleEls[card[1]];
+      return null;
+    },
+  });
+  for (const id of ids) {
+    cardEls[id] = ui.$('card-' + id); cardEls[id].dataset.card = id;
+    channelEls[id] = ui.$('channel-' + id); channelEls[id].dataset.channel = id;
+    toggleEls[id] = ui.$('toggle-' + id); toggleEls[id].dataset.toggle = id;
+    helpEls[id] = ui.$('help-' + id); helpEls[id].dataset.provider = id;
+    fieldEls[id] = ui.$('fields-' + id); fieldEls[id].dataset.provider = id;
+    titleEls[id] = ui.$('title-' + id);
+  }
+  ui.sb.setTimeout = timers.setTimeout;
+  ui.sb.clearTimeout = timers.clearTimeout;
+  ui.sb.adminRunIsCurrent = () => (extra.isCurrent ? extra.isCurrent() : true);
+  ui.sb.adminErr = (e) => { throw e; };
+  ui.sb.confirmBox = extra.confirmBox || (async () => true);
+  ui.sb.api = async (path, opts = {}) => {
+    ui.calls.api.push({ path, opts });
+    if (path === '/api/admin/notify' && !opts.method) return loaded;
+    if (extra.api) return extra.api(path, opts);
+    return {};
+  };
+  vm.runInContext('const adminPending = new Map();', ui.sb);
+  for (const name of [
+    'trackAdminPending', 'hasAdminPending', 'waitForAdminPending',
+    'announce', 'copyTextWithFeedback', 'bindCopyButton', 'runAsyncAction', 'renderAdminNotify',
+  ]) {
+    vm.runInContext(fn(name), ui.sb);
+  }
+  return { ui, timers, copyWrites, cardEls, channelEls, toggleEls, helpEls, fieldEls, titleEls, apiCalls: ui.calls.api };
+}
+
+function adminPageHarness(extra = {}) {
+  const timers = fakeTimers();
+  const ui = uiHarness(Object.assign({ state: { mode: 'admin', adminTab: extra.tab || 'users' } }, extra));
+  ui.sb.setTimeout = timers.setTimeout;
+  ui.sb.clearTimeout = timers.clearTimeout;
+  ui.timers = timers;
+  ui.sb.formatBytes = String;
+  ui.sb.formatDateFull = String;
+  ui.sb.formatDateYMD = String;
+  ui.sb.adminErr = (e) => { throw e; };
+  ui.sb.confirmBox = extra.confirmBox || (async () => true);
+  ui.sb.reloadAdminTab = extra.reloadAdminTab || (() => Promise.resolve());
+  ui.sb.navigator = extra.navigator || {};
+  return ui;
+}
+
+function loadAdminPending(ui) {
+  vm.runInContext('const adminPending = new Map();', ui.sb);
+  for (const name of [
+    'trackAdminPending', 'hasAdminPending', 'waitForAdminPending',
+    'announce', 'copyTextWithFeedback', 'bindCopyButton', 'runAsyncAction', 'regInviteUsageText',
+  ]) {
+    vm.runInContext(fn(name), ui.sb);
+  }
+}
+
+const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
 
 (async () => {
   const h = harness();
@@ -1134,6 +1280,870 @@ function deferredSwitchHarness(extra) {
     .filter(([, value]) => /(?<![\w-])([4-9]|\d{2,})px/.test(value));
   assert.strictEqual(rawSpacing.length, 0, `spacing declarations should reference the scale: ${rawSpacing.map((m) => m[0]).join(' | ')}`);
   assert.strictEqual((styleCss.match(/\{/g) || []).length, (styleCss.match(/\}/g) || []).length, 'CSS braces stay balanced');
+
+  // Batch 3 T19/T20: copy feedback, async action states, sensitive notification fields, and immediate switch rollback.
+  {
+    const h = helperHarness();
+    const writes = [];
+    const resolvers = [];
+    h.sb.navigator.clipboard = {
+      writeText(value) {
+        writes.push(value);
+        return new Promise((resolve, reject) => resolvers.push({ resolve, reject }));
+      },
+    };
+    const btn = fakeButton('copy', '复制');
+    h.sb.bindCopyButton(btn, () => 'https://secret.example/PRIVATE_TOKEN', '推送地址');
+    const first = btn.onclick();
+    const second = btn.onclick();
+    assert.strictEqual(writes.length, 2, 'each explicit click invokes clipboard once');
+    resolvers[0].resolve();
+    await first;
+    assert.strictEqual(btn.textContent, '复制中…', 'stale copy response cannot show success');
+    resolvers[1].resolve();
+    await second;
+    assert.strictEqual(btn.textContent, '✓ 已复制');
+    assert(h.live.textContent.includes('已复制推送地址'));
+    assert(!h.live.textContent.includes('PRIVATE_TOKEN'));
+    assert(!h.calls.toast.some((t) => String(t[0]).includes('PRIVATE_TOKEN')));
+    h.timers.advance(1499);
+    assert.strictEqual(btn.textContent, '✓ 已复制');
+    h.timers.advance(1);
+    assert.strictEqual(btn.textContent, '复制', 'copy feedback restores after about 1500ms');
+
+    const fail = helperHarness();
+    fail.sb.navigator.clipboard = { writeText: async () => { throw new Error('denied PRIVATE_TOKEN'); } };
+    const failedBtn = fakeButton('copy-fail', '复制');
+    failedBtn.onclick = () => fail.sb.copyTextWithFeedback(failedBtn, 'https://secret.example/PRIVATE_TOKEN', '推送地址');
+    await failedBtn.onclick();
+    const failTexts = fail.calls.toast.map((t) => String(t[0])).concat(fail.live.textContent);
+    assert(failTexts.some((text) => text.includes('复制失败')));
+    assert(!failTexts.some((text) => text.includes('PRIVATE_TOKEN')));
+    assert.strictEqual(failedBtn.textContent, '复制', 'failed copy does not show success state');
+
+    const unavailable = helperHarness();
+    const unavailableBtn = fakeButton('copy-na', '复制');
+    unavailableBtn.onclick = () => unavailable.sb.copyTextWithFeedback(unavailableBtn, 'https://secret.example/PRIVATE_TOKEN', '推送地址');
+    await unavailableBtn.onclick();
+    assert(unavailable.live.textContent.includes('不支持剪贴板'));
+    assert(!unavailable.live.textContent.includes('PRIVATE_TOKEN'));
+  }
+  {
+    const h = helperHarness();
+    let actionCount = 0;
+    let resolveAction = null;
+    let successCount = 0;
+    const saveBtn = fakeButton('save', '保存');
+    saveBtn.onclick = () => h.sb.runAsyncAction(saveBtn, {
+      idleText: '保存', pendingText: '保存中…', successText: '✓ 已保存',
+      action: () => { actionCount++; return new Promise((resolve) => { resolveAction = resolve; }); },
+      onSuccess: () => { successCount++; },
+      successMessage: '保存成功',
+    });
+    const first = saveBtn.onclick();
+    const second = saveBtn.onclick();
+    assert.strictEqual(actionCount, 1, 'duplicate clicks during pending submit only once');
+    assert(saveBtn.disabled && saveBtn.textContent === '保存中…');
+    resolveAction('ok');
+    await first;
+    await second;
+    assert.strictEqual(saveBtn.textContent, '✓ 已保存');
+    assert.strictEqual(successCount, 1);
+    assert(h.live.textContent === '保存成功');
+    h.timers.advance(1499);
+    assert(saveBtn.disabled);
+    h.timers.advance(1);
+    assert(!saveBtn.disabled);
+    assert.strictEqual(saveBtn.textContent, '保存');
+
+    const retry = helperHarness();
+    let attempts = 0;
+    const retryBtn = fakeButton('retry', '保存');
+    retryBtn.onclick = () => retry.sb.runAsyncAction(retryBtn, {
+      idleText: '保存', pendingText: '保存中…', successText: '✓ 已保存',
+      action: () => { attempts++; return attempts === 1 ? Promise.reject(new Error('网络错误')) : Promise.resolve('ok'); },
+      successMessage: '保存成功',
+    });
+    await retryBtn.onclick();
+    assert.strictEqual(retryBtn.textContent, '保存');
+    assert(!retryBtn.disabled);
+    assert(retry.calls.toast.some((t) => t[0] === '网络错误' && t[1] === 'error'));
+    await retryBtn.onclick();
+    assert.strictEqual(attempts, 2, 'failed action can be retried');
+    assert.strictEqual(retryBtn.textContent, '✓ 已保存');
+
+    const stale = helperHarness();
+    let current = true;
+    let resolveStale = null;
+    let staleApplied = 0;
+    const staleBtn = fakeButton('stale', '保存');
+    staleBtn.onclick = () => stale.sb.runAsyncAction(staleBtn, {
+      idleText: '保存', pendingText: '保存中…', successText: '✓ 已保存',
+      isCurrent: () => current,
+      action: () => new Promise((resolve) => { resolveStale = resolve; }),
+      onSuccess: () => { staleApplied++; },
+    });
+    const stalePending = staleBtn.onclick();
+    current = false;
+    resolveStale('late');
+    await stalePending;
+    assert.strictEqual(staleApplied, 0, 'stale success cannot update a new view');
+    assert.strictEqual(staleBtn.textContent, '保存');
+  }
+  {
+    const secretUrl = 'https://api.day.app/SECRET_KEY';
+    const dingUrl = 'https://oapi.dingtalk.com/robot/send?access_token=DING_SECRET';
+    const dingSecret = 'DING_KEY';
+    const loaded = {
+      provider: 'bark',
+      channels: [
+        { provider: 'bark', name: 'Bark', enabled: false, bark_url: secretUrl },
+        { provider: 'dingtalk', name: '钉钉', enabled: true, dingtalk_url: dingUrl, dingtalk_secret: dingSecret },
+        { provider: 'webhook', name: 'Webhook', enabled: false, webhook_url: 'https://hooks.example/PRIVATE_PATH' },
+      ],
+    };
+    let saveMode = 'defer';
+    let resolveSave = null;
+    const nh = notifyHarness(loaded, {
+      api: async (path, opts = {}) => {
+        if (path === '/api/admin/notify' && opts.method === 'PUT') {
+          if (saveMode === 'reject') throw new Error('保存失败');
+          return new Promise((resolve) => { resolveSave = () => resolve({ channels: opts.body.channels }); });
+        }
+        return {};
+      },
+    });
+    const ui = nh.ui;
+    await ui.sb.renderAdminNotify({ tab: 'notify', seq: 1 });
+    const markup = ui.$('adminContent').innerHTML;
+    for (const token of [
+      'id="notifyBarkUrl" type="password"',
+      'id="notifyDingtalkSecret" type="password"',
+      'id="notifyEyeBarkUrl"', 'aria-label="显示Webhook 地址"',
+      'id="notifyCopyBarkUrl"', 'aria-label="复制Webhook 地址"',
+    ]) assert(markup.includes(token), `notification markup missing ${token}`);
+    assert(!markup.includes('SECRET_KEY') && !markup.includes('DING_SECRET') && !markup.includes('DING_KEY'),
+      'sensitive values are not rendered into admin HTML or attributes');
+    assert.strictEqual(ui.$('notifyBarkUrl').value, secretUrl);
+    assert.strictEqual(ui.$('notifyBarkUrl').type, 'password');
+    ui.$('notifyEyeBarkUrl').onclick();
+    assert.strictEqual(ui.$('notifyBarkUrl').type, 'text');
+    assert.strictEqual(ui.$('notifyBarkUrl').value, secretUrl, 'revealing keeps input value intact');
+    assert.strictEqual(ui.$('notifyEyeBarkUrl').getAttribute('aria-label'), '隐藏Webhook 地址');
+    nh.channelEls.dingtalk.onclick();
+    assert.strictEqual(ui.$('notifyBarkUrl').type, 'password', 'switching channel restores mask');
+    assert.strictEqual(ui.$('notifyDingtalkUrl').type, 'password');
+    assert.strictEqual(ui.$('notifyDingtalkUrl').value, dingUrl);
+    assert.strictEqual(ui.$('notifyDingtalkSecret').value, dingSecret);
+    assert.strictEqual(ui.$('notifyDingtalkUrl').value.includes('DING_SECRET'), true);
+    assert.strictEqual(nh.copyWrites.length, 0, 'copying requires an explicit user action');
+    await ui.$('notifyCopyDingtalkUrl').onclick();
+    assert.deepStrictEqual(nh.copyWrites, [dingUrl]);
+    assert.strictEqual(ui.$('notifyCopyDingtalkUrl').textContent, '✓ 已复制');
+    assert(ui.$('srAnnouncer').textContent.includes('已复制推送地址'));
+    assert(!ui.$('srAnnouncer').textContent.includes('DING_SECRET'));
+    nh.timers.advance(1500);
+    assert.strictEqual(ui.$('notifyCopyDingtalkUrl').textContent, '复制');
+
+    const beforeToggle = ui.calls.api.length;
+    nh.toggleEls.dingtalk.checked = false;
+    nh.toggleEls.dingtalk.onchange();
+    assert.strictEqual(ui.calls.api.length, beforeToggle, 'notification channel switch stays a local draft change');
+    assert.strictEqual(ui.$('notifySummary').textContent, '已启用 0 / 6 个渠道');
+    nh.toggleEls.dingtalk.checked = true;
+    nh.toggleEls.dingtalk.onchange();
+    assert.strictEqual(ui.$('notifySummary').textContent, '已启用 1 / 6 个渠道');
+
+    const saveBtn = ui.$('notifySaveBtn');
+    const countSaves = () => ui.calls.api.filter((c) => c.path === '/api/admin/notify' && c.opts.method === 'PUT').length;
+    saveBtn.onclick();
+    saveBtn.onclick();
+    await flushMicrotasks();
+    assert.strictEqual(countSaves(), 1, 'notification save prevents duplicate submission');
+    assert(saveBtn.disabled);
+    assert.strictEqual(saveBtn.textContent, '保存中…');
+    const dingInput = ui.$('notifyDingtalkUrl');
+    dingInput.value = 'https://new.example/NEW_SECRET';
+    dingInput.oninput();
+    resolveSave();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.strictEqual(saveBtn.textContent, '✓ 已保存');
+    assert.strictEqual(dingInput.value, 'https://new.example/NEW_SECRET', 'save response must not overwrite new input');
+    assert(ui.calls.toast.some((t) => String(t[0]).includes('新输入尚未保存')));
+    const saveCall = ui.calls.api.find((c) => c.path === '/api/admin/notify' && c.opts.method === 'PUT');
+    const savedDing = saveCall.opts.body.channels.find((c) => c.provider === 'dingtalk');
+    assert.strictEqual(savedDing.dingtalk_url, dingUrl, 'save submits the real draft value');
+    assert.strictEqual(savedDing.dingtalk_secret, dingSecret, 'mask never replaces the real secret');
+    nh.timers.advance(1500);
+    assert(!saveBtn.disabled && saveBtn.textContent === '保存全部渠道');
+
+    ui.$('notifyCancelBtn').onclick();
+    assert.strictEqual(ui.$('notifyDingtalkUrl').type, 'password');
+    assert.strictEqual(ui.$('notifyDingtalkUrl').value, dingUrl);
+    ui.$('notifyEyeDingtalkUrl').onclick();
+    assert.strictEqual(ui.$('notifyDingtalkUrl').type, 'text');
+    saveBtn.onclick();
+    await flushMicrotasks();
+    resolveSave();
+    await flushMicrotasks();
+    assert.strictEqual(ui.$('notifyDingtalkUrl').type, 'password', 'successful save restores hidden state');
+    assert.strictEqual(saveBtn.textContent, '✓ 已保存');
+    nh.timers.advance(1500);
+
+    saveMode = 'reject';
+    saveBtn.onclick();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert(!saveBtn.disabled);
+    assert.strictEqual(saveBtn.textContent, '保存全部渠道');
+    assert(ui.calls.toast.some((t) => t[0] === '保存失败' && t[1] === 'error'));
+    saveMode = 'defer';
+    const savesBeforeRetry = countSaves();
+    saveBtn.onclick();
+    await flushMicrotasks();
+    assert.strictEqual(countSaves(), savesBeforeRetry + 1, 'failed save remains retryable');
+    resolveSave();
+    await flushMicrotasks();
+  }
+  {
+    let regEl = null;
+    const patchCalls = [];
+    let patches = [];
+    const ui = uiHarness({
+      state: { mode: 'admin', adminTab: 'domains' },
+      querySelectorAll(sel) {
+        if (sel === '[data-reg-domain]') return [regEl];
+        return [];
+      },
+    });
+    regEl = ui.$('reg-domain-check');
+    regEl.dataset.regDomain = 'example.com';
+    regEl.checked = false;
+    ui.sb.formatDateYMD = String;
+    ui.sb.adminRunIsCurrent = () => true;
+    ui.sb.adminErr = (e) => { throw e; };
+    ui.sb.api = async (path, opts = {}) => {
+      if (path === '/api/admin/domains' && !opts.method) {
+        return [{ name: 'example.com', user_count: 1, dkim_enabled: false, registration_enabled: false, created_at: '2026-01-01' }];
+      }
+      if (path === '/api/admin/dns?domain=example.com') return { records: [{ type: 'TXT', host: '@', value: 'v=spf1', note: '' }] };
+      if (path === '/api/admin/domains/example.com' && opts.method === 'PATCH') {
+        patchCalls.push(opts);
+        return new Promise((resolve, reject) => patches.push({ resolve, reject }));
+      }
+      return {};
+    };
+    for (const name of ['announce', 'copyTextWithFeedback', 'bindCopyButton', 'showDNSGuide', 'renderAdminDomains']) {
+      vm.runInContext(fn(name), ui.sb);
+    }
+    vm.runInContext('const adminPending = new Map();', ui.sb);
+    for (const name of ['trackAdminPending', 'hasAdminPending', 'waitForAdminPending']) vm.runInContext(fn(name), ui.sb);
+    await ui.sb.renderAdminDomains({ tab: 'domains', seq: 1 });
+    assert(ui.$('dnsGuideBox').innerHTML.includes('id="dnsCopy0"'), 'DNS guide provides an explicit copy button');
+    regEl.checked = true;
+    const pending = regEl.onchange();
+    assert.strictEqual(patchCalls.length, 1);
+    assert(regEl.disabled, 'immediate switch waits for server confirmation');
+    assert.strictEqual(regEl.getAttribute('aria-busy'), 'true');
+    regEl.onchange();
+    assert.strictEqual(patchCalls.length, 1, 'pending immediate switch ignores repeat changes');
+    assert.strictEqual(regEl.checked, false, 'repeat change while pending keeps submitted state');
+    patches[0].reject(new Error('域名设置失败'));
+    await pending;
+    assert.strictEqual(regEl.checked, false, 'failed immediate switch rolls back');
+    assert(!regEl.disabled);
+    assert(ui.calls.toast.some((t) => t[0] === '域名设置失败' && t[1] === 'error'));
+    assert(ui.$('srAnnouncer').textContent.includes('example.com') && ui.$('srAnnouncer').textContent.includes('失败'),
+      'domain switch failure is announced with the affected domain');
+    regEl.checked = true;
+    const retry = regEl.onchange();
+    assert.strictEqual(patchCalls.length, 2, 'failed immediate switch can be retried');
+    assert(regEl.disabled);
+    patches[1].resolve({ ok: true });
+    await retry;
+    assert.strictEqual(regEl.checked, true);
+    assert(!regEl.disabled);
+    assert(ui.$('srAnnouncer').textContent.includes('example.com') && ui.$('srAnnouncer').textContent.includes('已允许'),
+      'domain switch success is announced with the affected domain');
+
+    const dnsDeferred = [];
+    ui.sb.api = async (path) => {
+      if (path.startsWith('/api/admin/dns?')) return new Promise((resolve, reject) => dnsDeferred.push({ resolve, reject }));
+      return {};
+    };
+    const staleGuide = ui.sb.showDNSGuide('example.com', { tab: 'domains', seq: 1 });
+    const freshGuide = ui.sb.showDNSGuide('example.com', { tab: 'domains', seq: 1 });
+    dnsDeferred[1].resolve({ records: [] });
+    await freshGuide;
+    dnsDeferred[0].reject(new Error('stale dns failure'));
+    await staleGuide;
+    assert(!ui.calls.toast.some((t) => String(t[0]).includes('stale dns failure')),
+      'stale DNS guide failure is ignored like a stale success');
+
+    const usersSource = fn('renderAdminUsers');
+    assert(usersSource.includes('id="regCopyInviteBtn"'));
+    assert(usersSource.includes("bindCopyButton($('regCopyInviteBtn')"));
+    const dnsSource = fn('showDNSGuide');
+    assert(dnsSource.includes('id="dnsCopy${i}"'));
+    assert(dnsSource.includes('bindCopyButton(copyBtn, () => r.value'));
+  }
+
+  // T20 follow-up real-handler regressions (fake API/timers only; no real requests).
+  {
+    const regData = { invite_code: 'OLDCODE', invite_limit: 5, invite_used: 2, invite_remaining: 3, approval_required: false, max_users: 10 };
+    const domains = [{ name: 'a.test', registration_enabled: false }];
+    let activeSeq = 1;
+    let inviteCalls = 0;
+    let putCalls = 0;
+    let releaseInvite = null;
+    let releasePut = null;
+    let confirmCalls = 0;
+    let confirmResult = true;
+    const writes = [];
+    const ui = adminPageHarness({
+      tab: 'users',
+      querySelectorAll: () => [],
+      navigator: { clipboard: { writeText: async (v) => writes.push(v) } },
+      confirmBox: async () => { confirmCalls++; return confirmResult; },
+    });
+    loadAdminPending(ui);
+    vm.runInContext(fn('renderAdminUsers'), ui.sb);
+    ui.sb.adminRunIsCurrent = (ctx) => ctx && ctx.tab === 'users' && ctx.seq === activeSeq;
+    ui.sb.api = async (path, opts = {}) => {
+      if (path === '/api/admin/users') return [];
+      if (path === '/api/admin/domains') return domains.map((d) => ({ ...d }));
+      if (path === '/api/admin/registration' && !opts.method) return { ...regData };
+      if (path === '/api/admin/registration' && opts.method === 'PUT') {
+        putCalls++;
+        return new Promise((resolve) => {
+          releasePut = () => {
+            regData.invite_code = opts.body.invite_code;
+            regData.invite_limit = opts.body.invite_limit;
+            regData.invite_used = 3;
+            regData.invite_remaining = 2;
+            resolve({ ok: true });
+          };
+        });
+      }
+      if (path === '/api/admin/registration/invite') {
+        inviteCalls++;
+        return new Promise((resolve) => {
+          releaseInvite = () => {
+            regData.invite_code = 'NEWCODE';
+            regData.invite_limit = opts.body.uses;
+            regData.invite_used = 0;
+            regData.invite_remaining = opts.body.uses;
+            resolve({ invite_code: 'NEWCODE', invite_limit: opts.body.uses, invite_used: 0, invite_remaining: opts.body.uses });
+          };
+        });
+      }
+      return {};
+    };
+    await ui.sb.renderAdminUsers({ tab: 'users', seq: 1 });
+    ui.$('regInviteLimit').value = '4';
+    ui.$('regGenInviteBtn').onclick();
+    await flushMicrotasks();
+    assert(inviteCalls === 1, 'generate starts after confirmation');
+    assert(ui.$('regInvite').disabled && ui.$('regInviteLimit').disabled && ui.$('admSaveRegBtn').disabled && ui.$('regCopyInviteBtn').disabled,
+      'generate locks conflicting invite fields, save, and copy');
+    ui.$('regMaxUsers').value = '77';
+    ui.$('regMaxUsers').oninput();
+    ui.$('regApproval').checked = true;
+    ui.$('regApproval').onchange();
+    ui.$('admSaveRegBtn').onclick();
+    assert.strictEqual(putCalls, 0, 'save cannot overlap pending generate');
+    releaseInvite();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.strictEqual(ui.$('regInvite').value, 'NEWCODE', 'generated code always replaces old code');
+    assert.strictEqual(String(ui.$('regInviteLimit').value), '4');
+    assert(ui.$('regInviteUsage').textContent.includes('已用 0 / 4') && ui.$('regInviteUsage').textContent.includes('剩余 4'));
+    assert.strictEqual(ui.$('regMaxUsers').value, '77', 'unrelated edits survive generate');
+    assert.strictEqual(ui.$('regApproval').checked, true, 'approval draft survives generate');
+    await ui.$('regCopyInviteBtn').onclick();
+    assert.deepStrictEqual(writes, ['NEWCODE'], 'copy target follows effective generated code');
+    ui.timers.advance(1500);
+
+    confirmCalls = 0;
+    confirmResult = false;
+    ui.$('admSaveRegBtn').onclick();
+    await flushMicrotasks();
+    assert.strictEqual(putCalls, 1);
+    assert(ui.$('regGenInviteBtn').disabled, 'generate is locked during save');
+    ui.$('regMaxUsers').value = '88';
+    ui.$('regMaxUsers').oninput();
+    ui.$('regGenInviteBtn').onclick();
+    await flushMicrotasks();
+    assert.strictEqual(confirmCalls, 0, 'generate cannot start confirmation while save is pending');
+    releasePut();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.strictEqual(ui.$('regInvite').value, 'NEWCODE');
+    assert(ui.$('regInviteUsage').textContent.includes('已用 3 / 4') && ui.$('regInviteUsage').textContent.includes('剩余 2'),
+      'save applies real preserved invite_used/remaining instead of assuming zero');
+    assert.strictEqual(ui.$('regMaxUsers').value, '88', 'unrelated save-time edits are preserved');
+    assert(ui.calls.toast.every((t) => !String(t[0]).includes('新输入尚未保存') || String(t[0]).includes('保存期间的新输入尚未保存')),
+      'blocked generate does not cause a false new-input warning');
+
+    confirmCalls = 0;
+    confirmResult = false;
+    ui.$('regGenInviteBtn').onclick();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.strictEqual(confirmCalls, 1, 'synced reg.invite_code drives subsequent replace confirmation');
+    assert.strictEqual(inviteCalls, 1, 'cancelled confirmation sends no request');
+  }
+  {
+    const regData = { invite_code: 'KEEP', invite_limit: 5, invite_used: 2, invite_remaining: 3, approval_required: false, max_users: 10 };
+    let activeSeq = 1;
+    let getRegCalls = 0;
+    let postCalls = 0;
+    let releaseInvite = null;
+    const ui = adminPageHarness({ tab: 'users', querySelectorAll: () => [] });
+    loadAdminPending(ui);
+    vm.runInContext(fn('renderAdminUsers'), ui.sb);
+    ui.sb.adminRunIsCurrent = (ctx) => ctx && ctx.tab === 'users' && ctx.seq === activeSeq;
+    ui.sb.api = async (path, opts = {}) => {
+      if (path === '/api/admin/users') return [];
+      if (path === '/api/admin/domains') return [{ name: 'a.test', registration_enabled: true }];
+      if (path === '/api/admin/registration' && !opts.method) { getRegCalls++; return { ...regData }; }
+      if (path === '/api/admin/registration/invite') {
+        postCalls++;
+        return new Promise((resolve) => {
+          releaseInvite = () => {
+            regData.invite_code = 'FRESH';
+            regData.invite_limit = 3;
+            regData.invite_used = 0;
+            regData.invite_remaining = 3;
+            resolve({ invite_code: 'FRESH', invite_limit: 3, invite_used: 0, invite_remaining: 3 });
+          };
+        });
+      }
+      return {};
+    };
+    await ui.sb.renderAdminUsers({ tab: 'users', seq: 1 });
+    ui.$('regInviteLimit').value = '3';
+    ui.$('regGenInviteBtn').onclick();
+    await flushMicrotasks();
+    assert.strictEqual(postCalls, 1);
+    activeSeq = 2;
+    const before = getRegCalls;
+    const reenter = ui.sb.renderAdminUsers({ tab: 'users', seq: 2 });
+    await flushMicrotasks();
+    assert.strictEqual(getRegCalls, before, 're-entering users page waits for pending invite generation before fetching');
+    releaseInvite();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    await reenter;
+    assert(getRegCalls > before);
+    assert(ui.$('adminContent').innerHTML.includes('value="FRESH"'), 're-entered page shows the effective invite code');
+    assert(ui.$('adminContent').innerHTML.includes('已用 0 / 3'));
+    assert.strictEqual(postCalls, 1, 'pending invite action cannot be duplicated');
+  }
+  {
+    const domains = [
+      { name: 'a.test', registration_enabled: false },
+      { name: 'b.test', registration_enabled: false },
+    ];
+    const patchCalls = [];
+    const patches = [];
+    const ui = adminPageHarness({ tab: 'users', querySelectorAll: () => [] });
+    loadAdminPending(ui);
+    vm.runInContext(fn('renderAdminUsers'), ui.sb);
+    ui.sb.adminRunIsCurrent = () => true;
+    ui.sb.api = async (path, opts = {}) => {
+      if (path === '/api/admin/users') return [];
+      if (path === '/api/admin/domains' && !opts.method) return domains.map((d) => ({ ...d }));
+      if (path.startsWith('/api/admin/domains/') && opts.method === 'PATCH') {
+        patchCalls.push({ name: decodeURIComponent(path.split('/').pop()), opts });
+        return new Promise((resolve, reject) => patches.push({ resolve, reject }));
+      }
+      if (path === '/api/admin/registration') return { invite_code: '', invite_limit: 0, invite_used: 0, approval_required: false, max_users: 10 };
+      return {};
+    };
+    await ui.sb.renderAdminUsers({ tab: 'users', seq: 1 });
+    ui.$('regMaxUsers').value = '88';
+    ui.$('regMaxUsers').oninput();
+    ui.$('regOpenAllBtn').onclick();
+    ui.$('regOpenAllBtn').onclick();
+    await flushMicrotasks();
+    assert.strictEqual(patchCalls.length, 1, 'batch open prevents duplicate submission');
+    assert(ui.$('regOpenAllBtn').disabled && ui.$('regCloseAllBtn').disabled, 'batch conflict buttons are locked');
+    ui.$('regCloseAllBtn').onclick();
+    assert.strictEqual(patchCalls.length, 1, 'batch close cannot overlap pending batch open');
+    patches[0].resolve({ ok: true });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.strictEqual(patchCalls.length, 2);
+    assert(ui.$('regOpenDomainsSummary').textContent.includes('a.test'));
+    assert(!ui.$('regOpenDomainsSummary').textContent.includes('b.test'), 'domain summary reflects partial batch progress in place');
+    assert.strictEqual(ui.$('regMaxUsers').value, '88', 'unrelated registration draft survives batch updates');
+    patches[1].reject(new Error('b failed'));
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert(ui.$('regOpenDomainsSummary').textContent.includes('a.test') && !ui.$('regOpenDomainsSummary').textContent.includes('b.test'),
+      'partial batch failure reflects only successful domains');
+    assert(ui.calls.toast.some((t) => String(t[0]).includes('已更新 1 / 2') && t[1] === 'error'));
+    assert.strictEqual(ui.$('regMaxUsers').value, '88');
+  }
+  {
+    const backups = [{ name: 'old.zip', size_bytes: 5, created_at: '2026-01-01' }];
+    let activeSeq = 1;
+    let getBackupsCalls = 0;
+    let postCalls = 0;
+    let releasePost = null;
+    const ui = adminPageHarness({ tab: 'backups', querySelectorAll: () => [] });
+    loadAdminPending(ui);
+    vm.runInContext(
+      "let backupSettingsSavePromise = null; const BACKUP_INTERVAL_UNITS = [{ value: 1, label: '秒' }, { value: 60, label: '分钟' }, { value: 3600, label: '小时' }, { value: 86400, label: '天' }]; const MAX_BACKUP_INTERVAL_SECONDS = 315360000;",
+      ui.sb
+    );
+    for (const name of ['backupRowsHTML', 'backupIntervalParts', 'backupSettingsEditorHTML', 'bindBackupSettingsEditor', 'waitForPendingBackupSettingsSave', 'renderAdminBackups']) {
+      vm.runInContext(fn(name), ui.sb);
+    }
+    const intervalInput = ui.$('admBackupIntervalValue');
+    const unitSelect = ui.$('admBackupIntervalUnit');
+    const keepInput = ui.$('admBackupKeep');
+    const saveBtn = ui.$('admSaveBackupSettingsBtn');
+    const editor = {
+      querySelector(sel) {
+        if (sel === '[data-backup-interval]') return intervalInput;
+        if (sel === '[data-backup-unit]') return unitSelect;
+        if (sel === '[data-backup-keep]') return keepInput;
+        if (sel === '[data-backup-save]') return saveBtn;
+        return null;
+      },
+    };
+    ui.$('adminContent').querySelector = (sel) => (sel === '[data-backup-settings]' ? editor : null);
+    ui.sb.adminRunIsCurrent = (ctx) => ctx && ctx.tab === 'backups' && ctx.seq === activeSeq;
+    ui.sb.api = async (path, opts = {}) => {
+      if (path === '/api/admin/backups' && !opts.method) { getBackupsCalls++; return backups.map((b) => ({ ...b })); }
+      if (path === '/api/admin/backups' && opts.method === 'POST') {
+        postCalls++;
+        const name = 'new' + postCalls + '.zip';
+        return new Promise((resolve) => {
+          releasePost = () => {
+            backups.unshift({ name, size_bytes: 9, created_at: '2026-01-02' });
+            resolve({ name });
+          };
+        });
+      }
+      if (path === '/api/admin/backup-settings') return { interval_seconds: 3600, keep: 5 };
+      return {};
+    };
+    await ui.sb.renderAdminBackups({ tab: 'backups', seq: 1 });
+    const nowBtn = ui.$('admBackupNowBtn');
+    nowBtn.onclick({ currentTarget: nowBtn });
+    nowBtn.onclick({ currentTarget: nowBtn });
+    await flushMicrotasks();
+    assert.strictEqual(postCalls, 1, 'backup creation prevents duplicate submission');
+    activeSeq = 2;
+    const before = getBackupsCalls;
+    const reenter = ui.sb.renderAdminBackups({ tab: 'backups', seq: 2 });
+    await flushMicrotasks();
+    assert.strictEqual(getBackupsCalls, before, 're-entering backups page waits for pending creation before fetching');
+    releasePost();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    await reenter;
+    assert(getBackupsCalls > before);
+    assert(ui.$('adminContent').innerHTML.includes('new1.zip') && ui.$('adminContent').innerHTML.includes('old.zip'),
+      're-entered backups page shows the new backup after pending creation');
+    assert.strictEqual(intervalInput.value, '1');
+    assert.strictEqual(keepInput.value, '5', 're-render fetches the saved policy snapshot');
+    // Same-page creation while editing policy keeps unsaved policy values and refreshes list in place.
+    activeSeq = 3;
+    await ui.sb.renderAdminBackups({ tab: 'backups', seq: 3 });
+    intervalInput.value = '11';
+    unitSelect.value = '3600';
+    keepInput.value = '13';
+    nowBtn.onclick({ currentTarget: nowBtn });
+    await flushMicrotasks();
+    releasePost();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert(ui.$('backupListBody').innerHTML.includes('new2.zip') && ui.$('backupListBody').innerHTML.includes('new1.zip'),
+      'same-page backup refresh shows the new backup in place');
+    assert.strictEqual(intervalInput.value, '11');
+    assert.strictEqual(unitSelect.value, '3600');
+    assert.strictEqual(keepInput.value, '13', 'backup list refresh preserves unsaved policy inputs');
+  }
+  {
+    const loaded = {
+      provider: 'dingtalk',
+      channels: [
+        { provider: 'bark', name: 'Bark', enabled: false, bark_url: 'https://api.day.app/BARK_SECRET' },
+        { provider: 'dingtalk', name: '钉钉', enabled: true, dingtalk_url: 'https://oapi.dingtalk.com/robot/send?access_token=DING_SECRET', dingtalk_secret: 'DING_KEY' },
+        { provider: 'webhook', name: 'Webhook', enabled: false, webhook_url: 'https://hooks.example/OLD_HOOK' },
+      ],
+    };
+    let putCalls = 0;
+    let deleteCalls = 0;
+    let releasePut = null;
+    let releaseDelete = null;
+    const nh = notifyHarness(loaded, {
+      api: async (path, opts = {}) => {
+        if (path === '/api/admin/notify' && opts.method === 'PUT') {
+          putCalls++;
+          return new Promise((resolve) => { releasePut = () => resolve({ channels: opts.body.channels }); });
+        }
+        if (path === '/api/admin/notify' && opts.method === 'DELETE') {
+          deleteCalls++;
+          return new Promise((resolve) => {
+            releaseDelete = () => resolve({
+              channels: [
+                { provider: 'bark', name: 'Bark', enabled: false, bark_url: 'https://api.day.app/BARK_SECRET' },
+                { provider: 'dingtalk', name: '钉钉', enabled: false, dingtalk_url: '', dingtalk_secret: '' },
+                { provider: 'webhook', name: 'Webhook', enabled: false, webhook_url: 'https://hooks.example/SERVER_HOOK' },
+              ],
+            });
+          });
+        }
+        return {};
+      },
+    });
+    const ui = nh.ui;
+    await ui.sb.renderAdminNotify({ tab: 'notify', seq: 1 });
+    nh.channelEls.dingtalk.onclick();
+    ui.$('notifyEyeDingtalkUrl').onclick();
+    assert.strictEqual(ui.$('notifyDingtalkUrl').type, 'text');
+    ui.$('notifySaveBtn').onclick();
+    ui.$('notifySaveBtn').onclick();
+    await flushMicrotasks();
+    assert.strictEqual(putCalls, 1);
+    assert(ui.$('notifyCancelBtn').disabled && ui.$('notifyDeleteBtn').disabled && nh.channelEls.webhook.disabled,
+      'save locks conflicting cancel/channel/clear actions');
+    nh.channelEls.webhook.onclick();
+    assert.strictEqual(ui.$('notifyDingtalkUrl').value.includes('DING_SECRET'), true, 'channel switch is ignored while save is pending');
+    ui.$('notifyDingtalkUrl').value = 'https://new.example/NEW_SECRET';
+    ui.$('notifyDingtalkUrl').oninput();
+    releasePut();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.strictEqual(ui.$('notifyDingtalkUrl').value, 'https://new.example/NEW_SECRET', 'unsaved notice edit is preserved');
+    assert.strictEqual(ui.$('notifyDingtalkUrl').type, 'password', 'save success always re-masks even with new input');
+    assert.strictEqual(ui.$('notifyDingtalkUrl').disabled, false);
+    assert.strictEqual(ui.$('notifyCancelBtn').disabled, false);
+
+    // Prepare unrelated unsaved webhook draft, then delete active dingtalk while editing it.
+    nh.channelEls.webhook.onclick();
+    ui.$('notifyWebhookUrl').value = 'https://hooks.example/UNSAVED_HOOK';
+    ui.$('notifyWebhookUrl').oninput();
+    nh.channelEls.dingtalk.onclick();
+    const deleteBtn = ui.$('notifyDeleteBtn');
+    deleteBtn.onclick();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.strictEqual(deleteCalls, 1);
+    assert(ui.$('notifyCancelBtn').disabled && ui.$('notifySaveBtn').disabled && nh.channelEls.webhook.disabled);
+    ui.$('notifyDingtalkSecret').value = 'TEMP_DELETE_EDIT';
+    ui.$('notifyDingtalkSecret').oninput();
+    releaseDelete();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.strictEqual(ui.$('notifyDingtalkUrl').value, '');
+    assert.strictEqual(ui.$('notifyDingtalkSecret').value, '', 'delete success clears old values even after pending edit');
+    assert.strictEqual(ui.$('notifyDingtalkUrl').type, 'password');
+    const beforeCopy = nh.copyWrites.length;
+    await ui.$('notifyCopyDingtalkUrl').onclick();
+    assert.strictEqual(nh.copyWrites.length, beforeCopy, 'cleared channel cannot copy old push address');
+    nh.channelEls.webhook.onclick();
+    assert.strictEqual(ui.$('notifyWebhookUrl').value, 'https://hooks.example/UNSAVED_HOOK', 'other unsaved channel draft is preserved');
+  }
+  {
+    let testCalls = [];
+    let releaseTest = null;
+    const loaded = {
+      provider: 'dingtalk',
+      channels: [
+        { provider: 'dingtalk', name: '钉钉', enabled: true, dingtalk_url: 'https://oapi.dingtalk.com/robot/send?access_token=DING_SECRET', dingtalk_secret: 'DING_KEY' },
+        { provider: 'webhook', name: 'Webhook', enabled: true, webhook_url: 'https://hooks.example/HOOK' },
+      ],
+    };
+    const nh = notifyHarness(loaded, {
+      api: async (path, opts = {}) => {
+        if (path !== '/api/admin/notify/test') return {};
+        testCalls.push(opts.body.channel);
+        if (opts.body.channel.provider === 'dingtalk') {
+          return new Promise((resolve, reject) => { releaseTest = { resolve, reject }; });
+        }
+        if (opts.body.channel.provider === 'webhook') {
+          return Promise.reject(new Error('webhook down'));
+        }
+        return Promise.resolve({ ok: true });
+      },
+    });
+    const ui = nh.ui;
+    await ui.sb.renderAdminNotify({ tab: 'notify', seq: 1 });
+    const normalApi = ui.sb.api;
+    ui.$('notifyTestBtn').onclick();
+    await flushMicrotasks();
+    assert.strictEqual(testCalls.length, 1);
+    nh.channelEls.webhook.onclick();
+    releaseTest.resolve({ ok: true });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    releaseTest = null;
+    ui.sb.api = async (path, opts = {}) => {
+      if (path === '/api/admin/notify/test') {
+        testCalls.push(opts.body.channel);
+        return Promise.reject(new Error((opts.body.channel.provider || 'channel') + ' down'));
+      }
+      return normalApi(path, opts);
+    };
+    assert(ui.calls.toast.some((t) => String(t[0]).includes('钉钉') && String(t[0]).includes('测试通知已发送')),
+      'current-channel test success is attributed to the captured channel');
+    const beforeAll = testCalls.length;
+    ui.$('notifyTestAllBtn').onclick();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert(testCalls.length > beforeAll, 'test-all dispatches enabled channels');
+    assert.strictEqual(testCalls[beforeAll].provider, 'dingtalk', 'test-all includes the active dingtalk channel');
+    assert(testCalls.slice(beforeAll).some((c) => c.provider === 'webhook'), 'test-all includes the enabled webhook channel');
+    const allErrorToast = ui.calls.toast.find((t) => t[1] === 'error');
+    assert(allErrorToast && String(allErrorToast[0]).includes('2 个渠道') && String(allErrorToast[0]).includes('钉钉') && String(allErrorToast[0]).includes('Webhook'),
+      `all-channel test failure reports failed channel identities, got toasts=${JSON.stringify(ui.calls.toast)} calls=${testCalls.length} before=${beforeAll} text=${ui.$('notifyTestAllBtn').textContent}`);
+    assert(!ui.$('notifyTestAllBtn').disabled, 'failed test-all remains retryable');
+    nh.toggleEls.dingtalk.checked = false;
+    nh.toggleEls.dingtalk.onchange();
+    nh.toggleEls.webhook.checked = false;
+    nh.toggleEls.webhook.onchange();
+    const beforeNone = testCalls.length;
+    ui.$('notifyTestAllBtn').onclick();
+    await flushMicrotasks();
+    assert.strictEqual(testCalls.length, beforeNone, 'no-enabled test-all sends nothing');
+    assert(ui.calls.toast.some((t) => String(t[0]).includes('没有已启用的通知渠道') && t[1] === 'warn'));
+  }
+
+  // Backup row actions survive in-place tbody refresh (real production handlers, mock DOM).
+  {
+    const backups = [{ name: 'row1.zip', size_bytes: 5, created_at: '2026-01-01' }];
+    let verifyCalls = 0;
+    let restoreCalls = 0;
+    let deleteCalls = 0;
+    let confirmCalls = 0;
+    let confirmResult = false;
+    let releasePost = null;
+    let postCalls = 0;
+    const ui = adminPageHarness({
+      tab: 'backups',
+      querySelectorAll: () => [],
+      confirmBox: async () => { confirmCalls++; return confirmResult; },
+    });
+    loadAdminPending(ui);
+    vm.runInContext(
+      "let backupSettingsSavePromise = null; const BACKUP_INTERVAL_UNITS = [{ value: 1, label: '秒' }, { value: 60, label: '分钟' }, { value: 3600, label: '小时' }, { value: 86400, label: '天' }]; const MAX_BACKUP_INTERVAL_SECONDS = 315360000;",
+      ui.sb
+    );
+    for (const name of ['backupRowsHTML', 'backupIntervalParts', 'backupSettingsEditorHTML', 'bindBackupSettingsEditor', 'waitForPendingBackupSettingsSave', 'renderAdminBackups']) {
+      vm.runInContext(fn(name), ui.sb);
+    }
+    const intervalInput = ui.$('admBackupIntervalValue');
+    const unitSelect = ui.$('admBackupIntervalUnit');
+    const keepInput = ui.$('admBackupKeep');
+    const saveBtn = ui.$('admSaveBackupSettingsBtn');
+    const editor = {
+      querySelector(sel) {
+        if (sel === '[data-backup-interval]') return intervalInput;
+        if (sel === '[data-backup-unit]') return unitSelect;
+        if (sel === '[data-backup-keep]') return keepInput;
+        if (sel === '[data-backup-save]') return saveBtn;
+        return null;
+      },
+    };
+    ui.$('adminContent').querySelector = (sel) => (sel === '[data-backup-settings]' ? editor : null);
+    const tbody = ui.$('backupListBody');
+    let cachedHtml = null;
+    const rowCache = {};
+    tbody.querySelectorAll = (sel) => {
+      const html = String(tbody.innerHTML || '');
+      if (html !== cachedHtml) {
+        cachedHtml = html;
+        rowCache['[data-verify-bk]'] = [];
+        rowCache['[data-restore-bk]'] = [];
+        rowCache['[data-del-bk]'] = [];
+        for (const [name, attr, kind] of [
+          ['row1.zip', 'data-verify-bk', 'verifyBk'],
+          ['row1.zip', 'data-restore-bk', 'restoreBk'],
+          ['row1.zip', 'data-del-bk', 'delBk'],
+          ['row2.zip', 'data-verify-bk', 'verifyBk'],
+          ['row2.zip', 'data-restore-bk', 'restoreBk'],
+          ['row2.zip', 'data-del-bk', 'delBk'],
+          ['row3.zip', 'data-verify-bk', 'verifyBk'],
+          ['row3.zip', 'data-restore-bk', 'restoreBk'],
+          ['row3.zip', 'data-del-bk', 'delBk'],
+        ]) {
+          if (html.includes(`${attr}="${name}"`)) {
+            rowCache[`[${attr}]`].push({
+              dataset: { [kind]: name },
+              disabled: false,
+              onclick: null,
+              click() { return this.onclick ? this.onclick() : undefined; },
+            });
+          }
+        }
+      }
+      return rowCache[sel] || [];
+    };
+    ui.sb.adminRunIsCurrent = () => true;
+    ui.sb.api = async (path, opts = {}) => {
+      if (path === '/api/admin/backups' && !opts.method) {
+        return backups.map((b) => ({ ...b }));
+      }
+      if (path === '/api/admin/backups' && opts.method === 'POST') {
+        postCalls++;
+        const name = 'row' + (postCalls + 1) + '.zip';
+        return new Promise((resolve) => {
+          releasePost = () => {
+            backups.unshift({ name, size_bytes: 5, created_at: '2026-01-02' });
+            resolve({ name });
+          };
+        });
+      }
+      if (path === '/api/admin/backup-settings') return { interval_seconds: 3600, keep: 5 };
+      if (path.endsWith('/verify')) { verifyCalls++; return { files: 1 }; }
+      if (path.endsWith('/restore')) { restoreCalls++; return {}; }
+      if (opts.method === 'DELETE' && path.startsWith('/api/admin/backups/')) { deleteCalls++; return { ok: true }; }
+      return {};
+    };
+    await ui.sb.renderAdminBackups({ tab: 'backups', seq: 1 });
+    intervalInput.value = '11';
+    const refreshRows = async () => {
+      const nowBtn = ui.$('admBackupNowBtn');
+      nowBtn.onclick({ currentTarget: nowBtn });
+      await flushMicrotasks();
+      releasePost();
+      await flushMicrotasks();
+      await flushMicrotasks();
+      ui.timers.advance(1500);
+    };
+    await refreshRows();
+    await refreshRows();
+    assert.strictEqual(postCalls, 2);
+    assert.strictEqual(intervalInput.value, '11', 'repeated list refresh keeps policy draft');
+    assert(tbody.innerHTML.includes('data-verify-bk="row3.zip"') && tbody.innerHTML.includes('data-del-bk="row3.zip"'));
+    const verifyBtn = tbody.querySelectorAll('[data-verify-bk]').find((b) => b.dataset.verifyBk === 'row3.zip');
+    assert(verifyBtn && typeof verifyBtn.onclick === 'function', 'refreshed row has a verify handler');
+    verifyBtn.click();
+    await flushMicrotasks();
+    assert.strictEqual(verifyCalls, 1, 'verify on a refreshed row calls the API exactly once');
+    const restoreBtn = tbody.querySelectorAll('[data-restore-bk]').find((b) => b.dataset.restoreBk === 'row3.zip');
+    assert(restoreBtn && typeof restoreBtn.onclick === 'function', 'refreshed row has a restore handler');
+    confirmResult = false;
+    await restoreBtn.click();
+    await flushMicrotasks();
+    assert.strictEqual(confirmCalls, 1, 'restore still confirms before acting');
+    assert.strictEqual(restoreCalls, 0, 'cancelled restore does nothing');
+    const deleteBtn = tbody.querySelectorAll('[data-del-bk]').find((b) => b.dataset.delBk === 'row3.zip');
+    assert(deleteBtn && typeof deleteBtn.onclick === 'function', 'refreshed row has a delete handler');
+    await deleteBtn.click();
+    await flushMicrotasks();
+    assert.strictEqual(confirmCalls, 2, 'delete still confirms before acting');
+    assert.strictEqual(deleteCalls, 0, 'cancelled delete does nothing');
+    assert.strictEqual(intervalInput.value, '11', 'row actions keep unsaved policy draft');
+  }
 
   console.log('Webmail source regression tests passed');
 })().catch((err) => { console.error(err); process.exit(1); });
