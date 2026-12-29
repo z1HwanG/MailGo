@@ -249,12 +249,14 @@ class Runner:
     def choose_ports(self):
         socks = []
         try:
-            for _ in range(5):
+            for _ in range(100):
+                if len(socks) == 5:
+                    break
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]
-                if port < 20000 or port > 60000:
+                if port < 20000 or port > 65535:
                     s.close()
                     continue
                 socks.append(s)
