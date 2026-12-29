@@ -84,7 +84,13 @@ func (s *Store) MovePath(ownerEmail, srcRel, dstRel string) error {
 	if err := os.MkdirAll(filepath.Dir(dstFull), 0o700); err != nil {
 		return err
 	}
-	return os.Rename(srcFull, dstFull)
+	if err := os.Rename(srcFull, dstFull); err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Dir(dstFull)); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(srcFull))
 }
 
 // StageRemove atomically moves a message out of Maildir cur/new into tmp so it can
@@ -114,6 +120,14 @@ func (s *Store) StageRemove(ownerEmail, relpath string) (string, error) {
 	name := fmt.Sprintf(".mailgo-delete-%d.P%dV%d", time.Now().UnixNano(), os.Getpid(), counter.Add(1))
 	staged := filepath.Join(tmpDir, name)
 	if err := os.Rename(full, staged); err != nil {
+		return "", err
+	}
+	if err := syncDir(tmpDir); err != nil {
+		_ = os.Rename(staged, full)
+		return "", err
+	}
+	if err := syncDir(messageDir); err != nil {
+		_ = os.Rename(staged, full)
 		return "", err
 	}
 	rel, err := filepath.Rel(s.UserDir(ownerEmail), staged)

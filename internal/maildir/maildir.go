@@ -36,6 +36,23 @@ func (s *Store) UserDir(email string) string {
 	return filepath.Join(s.Root, filepath.FromSlash(email))
 }
 
+// syncDir fsyncs a directory so a preceding rename survives a crash. Windows
+// does not support directory fsync and returns early.
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
+}
+
 func cleanRelativePath(relpath string) (string, error) {
 	clean := filepath.Clean(filepath.FromSlash(relpath))
 	if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
@@ -83,6 +100,14 @@ func (s *Store) Deliver(email, folder string, r io.Reader) (relpath string, size
 	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		_ = os.Remove(tmpPath)
+		return "", 0, err
+	}
+	if err := syncDir(newDir); err != nil {
+		_ = os.Remove(finalPath)
+		return "", 0, err
+	}
+	if err := syncDir(tmpDir); err != nil {
+		_ = os.Remove(finalPath)
 		return "", 0, err
 	}
 	rel, err := filepath.Rel(s.UserDir(email), finalPath)
@@ -180,6 +205,10 @@ func (s *Store) SyncFlags(email, relpath string, flags []string, syncSeen bool) 
 		return "", err
 	}
 	if err := os.Rename(full, dst); err != nil {
+		return "", err
+	}
+	if err := syncDir(dir); err != nil {
+		_ = os.Rename(dst, full)
 		return "", err
 	}
 	newRel, err := filepath.Rel(s.UserDir(email), dst)

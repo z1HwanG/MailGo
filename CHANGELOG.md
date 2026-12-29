@@ -8,6 +8,9 @@ GitHub Actions publishes release notes from the matching version section below a
 ### Added
 - **Webmail version display**: the running MailGO version is injected into the binary at build time, exposed at `GET /api/version`, and shown in the login footer and sidebar.
 
+### Fixed
+- **Delivery durability**: local Maildir delivery, flag renames, moves, and staged removals now fsync the parent directory after rename so an acknowledged message survives a sudden crash; fault-injection tests cover commit failure cleanup and 451 responses.
+
 ## [0.0.10] - 2026-12-28
 
 ### Changed
