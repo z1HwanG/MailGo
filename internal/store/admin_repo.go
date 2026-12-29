@@ -333,7 +333,12 @@ func (d *DB) ListQueue(ctx context.Context, offset, limit int) ([]QueueEntry, ma
 
 // RetryQueueItem re-queues a delivery job immediately.
 func (d *DB) RetryQueueItem(ctx context.Context, id int64) error {
-	tag, err := d.Pool.Exec(ctx, `UPDATE outbound_queue
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE outbound_queue
 		SET done=false, next_attempt_at=now(), attempts=0, last_error='', outcome='retrying',
 			claim_token='', claimed_until=NULL
 		WHERE id=$1 AND `+queueRetryableSQL, id)
@@ -341,8 +346,8 @@ func (d *DB) RetryQueueItem(ctx context.Context, id int64) error {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		exists, existsErr := d.queueItemExists(ctx, id)
-		if existsErr != nil {
+		var exists bool
+		if existsErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM outbound_queue WHERE id=$1)`, id).Scan(&exists); existsErr != nil {
 			return existsErr
 		}
 		if !exists {
@@ -350,7 +355,31 @@ func (d *DB) RetryQueueItem(ctx context.Context, id int64) error {
 		}
 		return ErrQueueItemNotRetryable
 	}
-	return nil
+	// Admin retry converges with bounce delivery: reject while a pending bounce is actively
+	// claimed, otherwise cancel it as a suppressed tombstone (never delete a delivered trace
+	// and never allow a later retry to create a second visible copy). Delivered/suppressed
+	// tombstones remain so manual retry after delivery stays allowed without duplicate DSNs.
+	var bounceStatus string
+	var bounceActive bool
+	err = tx.QueryRow(ctx, `SELECT status,
+		(claim_token <> '' AND claimed_until IS NOT NULL AND claimed_until > now())
+		FROM outbound_bounces WHERE queue_id=$1 FOR UPDATE`, id).Scan(&bounceStatus, &bounceActive)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		if bounceStatus == "pending" {
+			if bounceActive {
+				return ErrQueueItemActive
+			}
+			if _, err := tx.Exec(ctx, `UPDATE outbound_bounces
+				SET status='suppressed', claim_token='', claimed_until=NULL, updated_at=now()
+				WHERE queue_id=$1`, id); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // QueueRetrySpool returns the source file path for a task that is eligible for retry.
@@ -381,24 +410,44 @@ func (d *DB) queueItemExists(ctx context.Context, id int64) (bool, error) {
 
 // DeleteQueueItem removes a queue row and returns its spool path for cleanup.
 func (d *DB) DeleteQueueItem(ctx context.Context, id int64) (string, error) {
-	var spool string
-	err := d.Pool.QueryRow(ctx, `DELETE FROM outbound_queue
-		WHERE id=$1 AND NOT (NOT done AND claimed_until IS NOT NULL AND claimed_until > now())
-		RETURNING spool_path`, id).Scan(&spool)
-	if err == nil {
-		return spool, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
 		return "", err
 	}
-	exists, existsErr := d.queueItemExists(ctx, id)
-	if existsErr != nil {
-		return "", existsErr
+	defer tx.Rollback(ctx)
+	var spool string
+	err = tx.QueryRow(ctx, `SELECT spool_path FROM outbound_queue
+		WHERE id=$1 AND NOT (NOT done AND claimed_until IS NOT NULL AND claimed_until > now())
+		FOR UPDATE`, id).Scan(&spool)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+		var exists bool
+		if existsErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM outbound_queue WHERE id=$1)`, id).Scan(&exists); existsErr != nil {
+			return "", existsErr
+		}
+		if !exists {
+			return "", ErrQueueItemNotFound
+		}
+		return "", ErrQueueItemActive
 	}
-	if !exists {
-		return "", ErrQueueItemNotFound
+	var bounceActive bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM outbound_bounces
+		WHERE queue_id=$1 AND status='pending' AND claim_token <> ''
+			AND claimed_until IS NOT NULL AND claimed_until > now())`, id).Scan(&bounceActive); err != nil {
+		return "", err
 	}
-	return "", ErrQueueItemActive
+	if bounceActive {
+		return "", ErrQueueItemActive
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM outbound_queue WHERE id=$1`, id); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return spool, nil
 }
 
 // ServerStats returns aggregate counters for the admin dashboard.
