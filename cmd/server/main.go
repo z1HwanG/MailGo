@@ -84,7 +84,14 @@ func main() {
 	smtpsrv.New(cfg, db, mail, tlsCfg, signer).Start()
 	imapsrv.New(cfg, db, mail, tlsCfg).Start()
 
-	backups := &backup.Service{Dir: cfg.BackupDir, Maildir: cfg.MaildirRoot, Export: db}
+	backups := &backup.Service{
+		Dir:           cfg.BackupDir,
+		Maildir:       cfg.MaildirRoot,
+		Export:        db,
+		EncryptionKey: cfg.BackupEncryptionKey,
+		UploadCommand: cfg.BackupUploadCommand,
+		UploadTimeout: cfg.BackupUploadTimeout,
+	}
 	backupProvider := func(ctx context.Context) (backup.Schedule, error) {
 		values, err := db.GetSettings(ctx)
 		if err != nil {

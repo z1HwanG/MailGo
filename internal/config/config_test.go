@@ -1,6 +1,50 @@
 package config
 
-import "testing"
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadBackupSecuritySettings(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
+	t.Setenv("ADMIN_TOKEN", "tok")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if cfg.BackupEncryptionKey != "" || cfg.BackupUploadCommand != "" || cfg.BackupUploadTimeout != 5*60_000_000_000 {
+		t.Fatalf("backup defaults = key:%q cmd:%q timeout:%v", cfg.BackupEncryptionKey, cfg.BackupUploadCommand, cfg.BackupUploadTimeout)
+	}
+	const key = "correct horse battery staple key"
+	hook := filepath.Join(t.TempDir(), "upload-hook")
+	t.Setenv("BACKUP_ENCRYPTION_KEY", key)
+	t.Setenv("BACKUP_UPLOAD_COMMAND", hook)
+	t.Setenv("BACKUP_UPLOAD_TIMEOUT", "2m")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load valid backup settings: %v", err)
+	}
+	if cfg.BackupEncryptionKey != key || cfg.BackupUploadCommand != hook || cfg.BackupUploadTimeout != 2*60*1_000_000_000 {
+		t.Fatalf("backup settings = key:%q cmd:%q timeout:%v", cfg.BackupEncryptionKey, cfg.BackupUploadCommand, cfg.BackupUploadTimeout)
+	}
+	t.Setenv("BACKUP_ENCRYPTION_KEY", "short-key")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BACKUP_ENCRYPTION_KEY") {
+		t.Fatal("Load should reject short BACKUP_ENCRYPTION_KEY")
+	}
+	t.Setenv("BACKUP_ENCRYPTION_KEY", key)
+	t.Setenv("BACKUP_UPLOAD_COMMAND", "relative/hook")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BACKUP_UPLOAD_COMMAND") {
+		t.Fatal("Load should reject relative BACKUP_UPLOAD_COMMAND")
+	}
+	t.Setenv("BACKUP_UPLOAD_COMMAND", hook)
+	for _, bad := range []string{"0s", "-1m", "not-a-duration"} {
+		t.Setenv("BACKUP_UPLOAD_TIMEOUT", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BACKUP_UPLOAD_TIMEOUT") {
+			t.Fatalf("Load should reject BACKUP_UPLOAD_TIMEOUT=%q", bad)
+		}
+	}
+}
 
 func TestLoadAdminTokensAndAllowIPs(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
