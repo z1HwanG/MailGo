@@ -945,12 +945,16 @@ func (s *Service) Verify(name string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	defer opened.Close()
+	return verifyOpened(opened)
+}
+
+func verifyOpened(opened *openedArchive) (Manifest, error) {
+	var m Manifest
 	if opened.encrypted != nil {
 		if err := opened.encrypted.verifyAll(); err != nil {
-			return Manifest{}, err
+			return m, err
 		}
 	}
-	var m Manifest
 	manifestFound := false
 	archiveFiles := make(map[string]*zip.File, len(opened.zr.File))
 	for _, zf := range opened.zr.File {

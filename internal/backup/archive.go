@@ -34,22 +34,28 @@ func (s *Service) openZip(name string) (*openedArchive, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	if strings.HasSuffix(name, EncryptedArchiveSuffix) {
-		dra, err := newDecryptReaderAt(f, st.Size(), s.EncryptionKey)
+	opened, err := openArchiveFile(f, st.Size(), IsEncryptedArchiveName(name), s.EncryptionKey)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return opened, nil
+}
+
+func openArchiveFile(f *os.File, size int64, encrypted bool, encryptionKey string) (*openedArchive, error) {
+	if encrypted {
+		dra, err := newDecryptReaderAt(f, size, encryptionKey)
 		if err != nil {
-			_ = f.Close()
 			return nil, err
 		}
 		zr, err := zip.NewReader(dra, dra.Size())
 		if err != nil {
-			_ = f.Close()
 			return nil, fmt.Errorf("open encrypted backup: %w", err)
 		}
 		return &openedArchive{file: f, zr: zr, encrypted: dra}, nil
 	}
-	zr, err := zip.NewReader(f, st.Size())
+	zr, err := zip.NewReader(f, size)
 	if err != nil {
-		_ = f.Close()
 		return nil, err
 	}
 	return &openedArchive{file: f, zr: zr}, nil
