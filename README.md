@@ -76,7 +76,8 @@ Runtime configuration is read from environment variables (`internal/config/confi
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | — (required) | PostgreSQL connection string |
-| `ADMIN_TOKEN` | — (required) | Bearer token for non-browser admin API clients |
+| `ADMIN_TOKEN` | — (required) | Bearer token for non-browser admin API clients; comma-separated values allow zero-downtime token rotation |
+| `ADMIN_ALLOW_IPS` | empty | Optional comma-separated IPs/CIDRs allowed to call `/api/admin/*`; empty allows any client that passes authentication |
 | `MAIL_HOSTNAME` | `mail.localhost` | SMTP greeting hostname |
 | `DATA_DIR` | `/data` | Data root; the spool directory is `$DATA_DIR/spool` |
 | `MAILDIR_ROOT` | `/data/maildir` | Maildir root |

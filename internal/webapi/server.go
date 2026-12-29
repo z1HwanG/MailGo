@@ -16,6 +16,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/textproto"
 	"os"
 	"path/filepath"
@@ -205,7 +206,37 @@ func (s *Server) csrfProtect(next http.Handler) http.Handler {
 
 func (s *Server) hasAdminToken(r *http.Request) bool {
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminToken)) == 1
+	if token == "" {
+		return false
+	}
+	tokens := s.cfg.AdminTokens
+	if len(tokens) == 0 && s.cfg.AdminToken != "" {
+		tokens = []string{s.cfg.AdminToken}
+	}
+	for _, candidate := range tokens {
+		if candidate != "" && subtle.ConstantTimeCompare([]byte(token), []byte(candidate)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// adminClientAllowed restricts admin API access to ADMIN_ALLOW_IPS when configured.
+func (s *Server) adminClientAllowed(r *http.Request) bool {
+	if len(s.cfg.AdminAllowIPs) == 0 {
+		return true
+	}
+	addr, err := netip.ParseAddr(clientIP(r))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range s.cfg.AdminAllowIPs {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -263,6 +294,10 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (sessionEnt
 
 func (s *Server) admin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.adminClientAllowed(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin API is not allowed from this address"})
+			return
+		}
 		if s.hasAdminToken(r) {
 			next(w, r)
 			return
