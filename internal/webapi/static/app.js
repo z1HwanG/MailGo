@@ -149,13 +149,19 @@ $('dialogModal').addEventListener('click', (e) => { if (e.target === $('dialogMo
 // --- Theme & helpers ---
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
-  $('themeToggleBtn').textContent = theme === 'dark' ? '☀️' : '🌙';
+  const toggle = $('themeToggleBtn');
+  toggle.textContent = theme === 'dark' ? '☀️' : '🌙';
+  toggle.setAttribute('aria-label', theme === 'dark' ? '切换到浅色主题' : '切换到深色主题');
 }
-applyTheme(localStorage.getItem('mailgo_theme') || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-$('themeToggleBtn').onclick = () => {
+function toggleTheme() {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   localStorage.setItem('mailgo_theme', next);
   applyTheme(next);
+}
+applyTheme(localStorage.getItem('mailgo_theme') || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+$('themeToggleBtn').onclick = () => {
+  if (isAccountMenuOpen()) closeAccountMenu(false);
+  toggleTheme();
 };
 
 const AVATAR_COLORS = ['#4f46e5', '#0891b2', '#059669', '#d97706', '#dc2626', '#7c3aed', '#db2777', '#2563eb'];
@@ -335,17 +341,20 @@ function showLogin() {
   folderNavHTML = '';
   messageListHTML = '';
   mailboxList = [];
-  closeMailboxMenu();
+  mailboxSwitching = false;
+  mailboxSwitchSeq++;
+  state.listStale = false;
+  closeAccountMenu();
   closeContextMenu(false);
   closeCurrentDetail();
   closeMobileSidebar();
   clearSelection(false);
   renderBatchBar();
   resetSearchInput();
+  syncFilterControl();
   if ($('msgList')) $('msgList').innerHTML = '';
-  if ($('folderCountBadge')) $('folderCountBadge').textContent = '0';
+  if ($('listRangeText')) $('listRangeText').textContent = '0 封邮件';
   if ($('listNotice')) $('listNotice').classList.add('hidden');
-  document.querySelectorAll('.filter-chip').forEach((b) => b.classList.toggle('active', b.dataset.filter === 'all'));
   if ($('folderNav')) $('folderNav').innerHTML = '';
   $('appView').classList.add('hidden');
   $('loginView').classList.remove('hidden');
@@ -356,12 +365,8 @@ function showLogin() {
 function showApp() {
   $('loginView').classList.add('hidden');
   $('appView').classList.remove('hidden');
-  $('currentUser').textContent = state.account || state.email;
-  $('currentUser').title = '登录账户：' + (state.account || state.email);
-  $('userAvatar').textContent = initialsFromEmail(state.account || state.email);
-  $('userAvatar').style.background = avatarColor(state.account || state.email);
   $('adminNavWrap').classList.toggle('hidden', !state.isAdmin);
-  setupMailboxSwitcher();
+  setupAccountMenu();
   showMailMode();
   loadFolders().catch((err) => {
     if (state.email) toast('加载邮箱文件夹失败：' + err.message, 'error');
@@ -486,128 +491,209 @@ $('registerForm').addEventListener('submit', async (e) => {
 });
 
 let mailboxList = [];
-let mailboxMenuOpen = false;
+let accountMenuOpen = false;
 let mailboxSwitching = false;
+let mailboxSwitchSeq = 0;
 
-function isMailboxMenuOpen() {
-  return mailboxMenuOpen && !$('mailboxMenu').classList.contains('hidden');
+function canSwitchMailboxes() {
+  return !!(state.canSwitch && state.isAdmin);
 }
 
-function closeMailboxMenu(returnFocus = false) {
-  mailboxMenuOpen = false;
-  $('mailboxMenu').classList.add('hidden');
-  $('mailboxSwitchBtn').setAttribute('aria-expanded', 'false');
-  if (returnFocus) $('mailboxSwitchBtn').focus();
+function loginAccount() {
+  return state.account || state.email || '';
 }
 
-function updateMailboxTrigger() {
-  const account = state.account || state.email;
-  $('mailboxBtnEmail').textContent = state.email || '';
-  $('mailboxBtnEmail').title = state.email || '';
-  $('mailboxSwitchBtn').title = `当前查看：${state.email}（点击切换邮箱）`;
-  $('mailboxBtnAvatar').textContent = initialsFromEmail(state.email);
-  $('mailboxBtnAvatar').style.background = avatarColor(state.email);
-  const viewingOther = state.email && account && state.email !== account;
-  $('mailboxImpersonateBar').classList.toggle('hidden', !viewingOther);
-  $('ownerAccountLabel').textContent = account;
-  $('backToMyMailboxBtn').title = `返回我的邮箱（${account}）`;
+function isViewingOtherMailbox() {
+  const account = loginAccount();
+  return !!(state.email && account && state.email !== account);
 }
 
-function renderMailboxMenu() {
-  const account = state.account || state.email;
-  $('mailboxMenu').innerHTML = mailboxList.map((em, i) => {
+function isAccountMenuOpen() {
+  return accountMenuOpen && !$('accountMenu').classList.contains('hidden');
+}
+
+function closeAccountMenu(returnFocus = false) {
+  const focusInside = $('accountMenu').contains(document.activeElement);
+  accountMenuOpen = false;
+  $('accountMenu').classList.add('hidden');
+  $('accountMenuBtn').setAttribute('aria-expanded', 'false');
+  if (returnFocus || focusInside) focusAccountEntry();
+}
+
+function focusAccountEntry() {
+  const sidebarOpen = $('sidebar').classList.contains('open');
+  const visibleSidebar = window.innerWidth > 860 || sidebarOpen;
+  let target = visibleSidebar ? $('accountMenuBtn') : (state.mode === 'admin' ? $('mobileAdminMenuBtn') : $('openSidebarBtn'));
+  if (!target || target.disabled || target.classList.contains('hidden')) target = $('accountMenuBtn');
+  if (target) target.focus();
+}
+
+function fitAccountMenu() {
+  const menu = $('accountMenu');
+  if (!menu || menu.classList.contains('hidden')) return;
+  const btn = $('accountMenuBtn');
+  const sidebar = $('sidebar');
+  if (!btn || !sidebar || typeof btn.getBoundingClientRect !== 'function' || typeof sidebar.getBoundingClientRect !== 'function') return;
+  const topLimit = Math.max(8, sidebar.getBoundingClientRect().top + 8);
+  const bottom = btn.getBoundingClientRect().top - 6;
+  const available = Math.max(0, Math.floor(bottom - topLimit));
+  const vh = window.innerHeight || 0;
+  const cap = vh <= 540 ? 250 : vh <= 700 ? Math.min(300, Math.floor(vh * 0.52)) : Math.min(360, Math.floor(vh * 0.6));
+  menu.style.maxHeight = Math.max(0, Math.min(cap, available)) + 'px';
+}
+
+function updateAccountTrigger() {
+  const account = loginAccount();
+  const viewingOther = isViewingOtherMailbox();
+  const viewed = state.email || account;
+  $('currentUser').textContent = viewed;
+  $('currentUser').title = viewingOther ? `当前查看：${viewed}（代管中）` : `登录账号：${account}`;
+  $('userAvatar').textContent = initialsFromEmail(viewed);
+  $('userAvatar').style.background = avatarColor(viewed);
+  $('accountIdentityHint').textContent = viewingOther ? `代管中 · 登录账号 ${account}` : '';
+  $('accountMenuBtn').title = viewingOther ? `账户菜单（当前代管 ${viewed}）` : '账户菜单';
+  $('accountMenuCurrent').textContent = viewed;
+  $('accountMenuLogin').textContent = account;
+  $('accountMenuBadge').classList.toggle('hidden', !viewingOther);
+  $('changePassAccount').textContent = account;
+  $('logoutAccount').textContent = account;
+  $('changePassBtn').title = `修改登录账号 ${account} 的密码`;
+  $('logoutBtn').title = `退出登录账号 ${account}`;
+  const back = $('backToMyMailboxBtn');
+  const canReturn = viewingOther && canSwitchMailboxes();
+  back.classList.toggle('hidden', !canReturn);
+  if (canReturn) {
+    back.title = `返回我的邮箱（${account}）`;
+    $('backToMyMailboxText').textContent = `返回我的邮箱（${account}）`;
+  }
+}
+
+function renderAccountMenu() {
+  const allowSwitch = canSwitchMailboxes();
+  const viewingOther = isViewingOtherMailbox();
+  const switching = mailboxSwitching;
+  const list = allowSwitch ? mailboxList : [];
+  const showSwitch = allowSwitch && (list.length > 1 || (viewingOther && list.length > 0));
+  $('backToMyMailboxBtn').disabled = switching;
+  $('accountMailboxSection').classList.toggle('hidden', !showSwitch);
+  const listEl = $('accountMailboxList');
+  if (!showSwitch) {
+    listEl.innerHTML = '';
+    return;
+  }
+  listEl.innerHTML = list.map((em, i) => {
     const current = em === state.email;
-    const own = em === account;
-    return `<button type="button" role="option" aria-selected="${current}" class="mailbox-option ${current ? 'selected' : ''}" data-mailbox-idx="${i}" title="${esc(em)}">
+    const own = em === loginAccount();
+    return `<button type="button" role="menuitemradio" aria-checked="${current}" class="account-menu-item account-mailbox-option ${current ? 'selected' : ''}" data-mailbox-idx="${i}" title="${esc(em)}"${switching ? ' disabled' : ''}>
       <span class="mailbox-opt-avatar" style="background:${avatarColor(em)}">${esc(initialsFromEmail(em))}</span>
       <span class="mailbox-opt-text"><span class="mailbox-opt-email">${esc(em)}</span>${own ? '<span class="mailbox-own-tag">我的</span>' : ''}</span>
       <span class="mailbox-check ${current ? '' : 'placeholder'}" aria-hidden="true">✓</span>
     </button>`;
   }).join('');
-  $('mailboxMenu').querySelectorAll('[data-mailbox-idx]').forEach((btn) => {
+  listEl.querySelectorAll('[data-mailbox-idx]').forEach((btn) => {
     btn.onclick = () => {
       const target = mailboxList[Number(btn.dataset.mailboxIdx)];
-      closeMailboxMenu(true);
+      closeAccountMenu(false);
       switchToMailbox(target);
+      focusAccountEntry();
     };
   });
 }
 
-function openMailboxMenu(focusSelected = true) {
-  if (!mailboxList.length || mailboxSwitching) return;
-  renderMailboxMenu();
-  mailboxMenuOpen = true;
-  $('mailboxMenu').classList.remove('hidden');
-  $('mailboxSwitchBtn').setAttribute('aria-expanded', 'true');
+function openAccountMenu(focusSelected = true) {
+  updateAccountTrigger();
+  renderAccountMenu();
+  accountMenuOpen = true;
+  $('accountMenu').classList.remove('hidden');
+  $('accountMenuBtn').setAttribute('aria-expanded', 'true');
+  fitAccountMenu();
   if (focusSelected) {
-    const selected = $('mailboxMenu').querySelector('.mailbox-option.selected') || $('mailboxMenu').querySelector('.mailbox-option');
+    const selected = $('accountMailboxList').querySelector('.account-mailbox-option[aria-checked="true"]:not(:disabled)')
+      || $('accountMenu').querySelector('.account-menu-item:not(.hidden):not(:disabled)');
     if (selected) selected.focus();
   }
 }
 
-$('mailboxSwitchBtn').onclick = () => {
-  if (isMailboxMenuOpen()) closeMailboxMenu(false);
-  else openMailboxMenu(true);
-};
-$('mailboxSwitchBtn').onkeydown = (e) => {
+function handleAccountMenuTriggerKeydown(e) {
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
-    openMailboxMenu(true);
-  }
-};
-$('mailboxMenu').onkeydown = (e) => {
-  const opts = [...$('mailboxMenu').querySelectorAll('.mailbox-option')];
-  if (!opts.length) return;
-  const idx = opts.indexOf(document.activeElement);
-  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    openAccountMenu(true);
+  } else if (e.key === 'Escape' && isAccountMenuOpen()) {
     e.preventDefault();
-    const next = e.key === 'ArrowDown' ? (idx + 1) % opts.length : (idx - 1 + opts.length) % opts.length;
-    opts[next].focus();
-  } else if (e.key === 'Home' || e.key === 'End') {
-    e.preventDefault();
-    opts[e.key === 'Home' ? 0 : opts.length - 1].focus();
-  } else if (e.key === 'Enter' || e.key === ' ') {
-    e.preventDefault();
-    if (document.activeElement) document.activeElement.click();
-  } else if (e.key === 'Escape') {
-    e.preventDefault();
-    e.stopPropagation();
-    closeMailboxMenu(true);
-  } else if (e.key === 'Tab') {
-    closeMailboxMenu(false);
-  }
-};
-document.addEventListener('pointerdown', (e) => {
-  if (isMailboxMenuOpen() && !$('mailboxSwitchWrap').contains(e.target)) closeMailboxMenu(false);
-});
-
-async function setupMailboxSwitcher() {
-  const wrap = $('mailboxSwitchWrap');
-  closeMailboxMenu(false);
-  if (!state.canSwitch || !state.isAdmin) { wrap.dataset.hasAccess = ''; wrap.classList.add('hidden'); return; }
-  try {
-    const data = await api('/api/mailboxes');
-    const list = [...(data.mailboxes || [])];
-    if (state.email && !list.includes(state.email)) list.unshift(state.email);
-    mailboxList = list;
-    updateMailboxTrigger();
-    wrap.dataset.hasAccess = '1';
-    syncShellLayout();
-  } catch (_) {
-    wrap.dataset.hasAccess = '';
-    syncShellLayout();
+    closeAccountMenu(true);
   }
 }
 
+function handleAccountMenuKeydown(e) {
+  const items = [...$('accountMenu').querySelectorAll('.account-menu-item:not(.hidden):not(:disabled)')];
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    closeAccountMenu(true);
+    return;
+  }
+  if (!items.length) return;
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const next = e.key === 'ArrowDown'
+      ? (idx < 0 ? 0 : (idx + 1) % items.length)
+      : (idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length);
+    items[next].focus();
+  } else if (e.key === 'Home' || e.key === 'End') {
+    e.preventDefault();
+    items[e.key === 'Home' ? 0 : items.length - 1].focus();
+  } else if (e.key === 'Tab') {
+    closeAccountMenu(false);
+  }
+}
+
+function handleAccountDocumentPointerDown(e) {
+  if (isAccountMenuOpen() && !$('accountMenuWrap').contains(e.target)) closeAccountMenu(false);
+}
+
+function setupAccountMenu() {
+  closeAccountMenu(false);
+  updateAccountTrigger();
+  renderAccountMenu();
+  if (!canSwitchMailboxes()) {
+    mailboxList = [];
+    renderAccountMenu();
+    return;
+  }
+  return api('/api/mailboxes').then((data) => {
+    const list = [...(data.mailboxes || [])];
+    if (state.email && !list.includes(state.email)) list.unshift(state.email);
+    mailboxList = list;
+    updateAccountTrigger();
+    renderAccountMenu();
+  }).catch(() => {
+    mailboxList = state.email ? [state.email] : [];
+    updateAccountTrigger();
+    renderAccountMenu();
+  });
+}
+
+$('accountMenuBtn').onclick = () => {
+  if (isAccountMenuOpen()) closeAccountMenu(false);
+  else openAccountMenu(true);
+};
+$('accountMenuBtn').onkeydown = handleAccountMenuTriggerKeydown;
+$('accountMenu').onkeydown = handleAccountMenuKeydown;
+document.addEventListener('pointerdown', handleAccountDocumentPointerDown);
+
 async function switchToMailbox(target) {
-  if (!target || target === state.email || mailboxSwitching) return;
-  closeMailboxMenu(false);
+  if (!canSwitchMailboxes() || !target || target === state.email || mailboxSwitching) return;
+  closeAccountMenu(false);
   closeMobileSidebar();
   mailboxSwitching = true;
-  $('mailboxSwitchBtn').disabled = true;
+  const switchSeq = ++mailboxSwitchSeq;
+  const session = loginAccount();
+  const isCurrent = () => switchSeq === mailboxSwitchSeq && mailboxSwitching && loginAccount() === session;
   clearTimeout(searchTimer);
   try {
     await api('/api/switch-mailbox', { method: 'POST', body: { email: target } });
+    if (!isCurrent() || !state.email) return;
     if (messageListRequest) { messageListRequest.abort(); messageListRequest = null; }
     clearSelection(false);
     state.selectedIds.clear();
@@ -617,23 +703,35 @@ async function switchToMailbox(target) {
     renderMessageList();
     Object.assign(state, { folder: 'INBOX', quickView: '', filter: 'all', query: '', offset: 0, selectedId: null, currentMsg: null });
     resetSearchInput();
+    syncFilterControl();
     await refreshMe();
+    if (!isCurrent()) return;
     showApp();
     await loadFolders();
+    if (!isCurrent()) return;
     await loadMessages(true);
+    if (!isCurrent()) return;
     toast('已切换到 ' + target);
   } catch (err) {
+    if (!isCurrent()) return;
     toast(err.message, 'error');
-    updateMailboxTrigger();
     renderFolderNav();
     loadMessages(true).catch(() => {});
   } finally {
-    mailboxSwitching = false;
-    $('mailboxSwitchBtn').disabled = false;
+    if (switchSeq === mailboxSwitchSeq) {
+      mailboxSwitching = false;
+      updateAccountTrigger();
+      renderAccountMenu();
+    }
   }
 }
 
-$('backToMyMailboxBtn').onclick = () => switchToMailbox(state.account || state.email);
+$('backToMyMailboxBtn').onclick = () => {
+  if (!canSwitchMailboxes() || mailboxSwitching) return;
+  closeAccountMenu(false);
+  switchToMailbox(loginAccount());
+  focusAccountEntry();
+};
 $('mailWorkspaceBtn').onclick = () => { showMailMode(); closeMobileSidebar(); };
 $('adminBackToMailBtn').onclick = () => showMailMode();
 
@@ -673,15 +771,20 @@ $('toggleLoginPass').onclick = () => {
   $('loginPass').type = $('loginPass').type === 'password' ? 'text' : 'password';
 };
 
-$('logoutBtn').onclick = async () => {
+async function handleLogout() {
+  mailboxSwitchSeq++;
+  mailboxSwitching = false;
+  closeAccountMenu(false);
   try { await api('/api/logout', { method: 'POST' }); } catch (_) {}
   showLogin();
-};
+}
 
-$('changePassBtn').onclick = async () => {
+async function handleChangePassword() {
+  closeAccountMenu(false);
+  const account = loginAccount();
   const vals = await formDialog({
     title: '修改登录密码',
-    text: '修改后请使用新密码重新登录其他邮件客户端（IMAP / SMTP）。新密码至少 8 位。',
+    text: `修改登录账号 ${account} 的密码。修改后请使用新密码重新登录其他邮件客户端（IMAP / SMTP）。新密码至少 8 位。`,
     okText: '保存密码',
     fields: [
       { label: '当前密码', type: 'password', placeholder: '输入当前密码' },
@@ -696,7 +799,10 @@ $('changePassBtn').onclick = async () => {
     await api('/api/password', { method: 'POST', body: { old_password: vals[0], new_password: vals[1] } });
     toast('密码已更新');
   } catch (e) { toast(e.message, 'error'); }
-};
+}
+
+$('logoutBtn').onclick = handleLogout;
+$('changePassBtn').onclick = handleChangePassword;
 
 // --- Folders & views ---
 let folderLoadPromise = null;
@@ -803,29 +909,40 @@ $('newFolderBtn').onclick = async () => {
   } catch (e) { toast(e.message, 'error'); }
 };
 
+function syncFilterControl() {
+  const select = $('filterSelect');
+  if (select && select.value !== state.filter) select.value = state.filter;
+}
+
+function applyFilterSelection(value) {
+  state.filter = ['all', 'unread', 'starred'].includes(value) ? value : 'all';
+  state.quickView = '';
+  state.offset = 0;
+  syncFilterControl();
+  updateFolderHeader();
+  loadMessages();
+}
+
+function openQuickView(view) {
+  state.quickView = view;
+  state.folder = 'INBOX';
+  state.filter = view === 'unread' ? 'unread' : 'starred';
+  state.query = '';
+  resetSearchInput();
+  state.offset = 0;
+  clearSelection(false);
+  closeMobileSidebar();
+  showMailMode();
+  loadMessages();
+}
+
 document.querySelectorAll('[data-quickview]').forEach((btn) => {
-  btn.onclick = () => {
-    state.quickView = btn.dataset.quickview;
-    state.folder = 'INBOX';
-    state.filter = state.quickView === 'unread' ? 'unread' : 'starred';
-    state.query = '';
-    resetSearchInput();
-    state.offset = 0;
-    clearSelection(false);
-    closeMobileSidebar();
-    showMailMode();
-    loadMessages();
-  };
+  btn.onclick = () => openQuickView(btn.dataset.quickview);
 });
 
-document.querySelectorAll('.filter-chip').forEach((btn) => {
-  btn.onclick = () => {
-    state.filter = btn.dataset.filter;
-    state.offset = 0;
-    document.querySelectorAll('.filter-chip').forEach((b) => b.classList.toggle('active', b === btn));
-    loadMessages();
-  };
-});
+if ($('filterSelect')) {
+  $('filterSelect').onchange = () => applyFilterSelection($('filterSelect').value);
+}
 
 function showMailMode() {
   state.mode = 'mail';
@@ -844,14 +961,12 @@ function syncShellLayout() {
   const mobileAdmin = isAdmin && window.innerWidth <= 860;
   $('composeBtn').classList.toggle('hidden', isAdmin);
   $('mailNavScroll').classList.toggle('hidden', isAdmin);
-  $('mailboxSwitchWrap').classList.toggle('hidden', isAdmin || $('mailboxSwitchWrap').dataset.hasAccess !== '1');
   $('workspaceSwitch').classList.toggle('hidden', !state.isAdmin);
   $('adminNavWrap').classList.toggle('hidden', !state.isAdmin);
   $('mailWorkspaceBtn').classList.toggle('active', !isAdmin);
   $('mailWorkspaceBtn').setAttribute('aria-pressed', String(!isAdmin));
   $('adminTabBtn').classList.toggle('active', isAdmin);
   $('adminTabBtn').setAttribute('aria-pressed', String(isAdmin));
-  if (isAdmin) closeMailboxMenu(false);
   $('sidebarAdminNav').classList.toggle('hidden', !desktopAdmin);
   const navList = $('adminNavList');
   if (desktopAdmin) {
@@ -860,16 +975,24 @@ function syncShellLayout() {
     $('adminSubnavHome').appendChild(navList);
   }
   document.body.classList.toggle('mode-admin', isAdmin);
-  if ($('mobileAdminMenuBtn')) $('mobileAdminMenuBtn').classList.toggle('hidden', !mobileAdmin);
+  const mobileAdminBtn = $('mobileAdminMenuBtn');
+  if (mobileAdminBtn) {
+    const hide = !mobileAdmin;
+    const focused = document.activeElement === mobileAdminBtn;
+    mobileAdminBtn.classList.toggle('hidden', hide);
+    if (hide && focused) focusAccountEntry();
+  }
 }
-window.addEventListener('resize', () => {
+function handleViewportResize() {
   if (!$('appView').classList.contains('hidden')) syncShellLayout();
-});
+  fitAccountMenu();
+}
+window.addEventListener('resize', handleViewportResize);
 
 function updateFolderHeader() {
   const title = state.quickView === 'unread' ? '未读邮件' : state.quickView === 'starred' ? '星标邮件' : folderLabel(state.folder);
   $('folderTitle').textContent = state.query ? `搜索：${state.query}` : title;
-  document.querySelectorAll('.filter-chip').forEach((b) => b.classList.toggle('active', b.dataset.filter === state.filter));
+  syncFilterControl();
 }
 
 let messageListRequest = null;
@@ -883,17 +1006,31 @@ async function loadMessages(silent = false) {
   const controller = new AbortController();
   messageListRequest = controller;
   try {
-    const params = new URLSearchParams({ folder: state.folder, limit: String(state.limit), offset: String(state.offset) });
-    if (state.filter === 'unread') params.set('unread', '1');
-    if (state.filter === 'starred') params.set('starred', '1');
-    if (state.query) params.set('q', state.query);
-    const data = await api('/api/messages?' + params.toString(), { signal: controller.signal });
-    if (messageListRequest !== controller) return;
+    let data;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const params = new URLSearchParams({ folder: state.folder, limit: String(state.limit), offset: String(state.offset) });
+      if (state.filter === 'unread') params.set('unread', '1');
+      if (state.filter === 'starred') params.set('starred', '1');
+      if (state.query) params.set('q', state.query);
+      data = await api('/api/messages?' + params.toString(), { signal: controller.signal });
+      if (messageListRequest !== controller) return;
+      const total = data.total || 0;
+      if (total > 0 && state.offset >= total && attempt === 0) {
+        const lastOffset = Math.max(0, (Math.ceil(total / state.limit) - 1) * state.limit);
+        if (lastOffset !== state.offset) {
+          state.offset = lastOffset;
+          continue;
+        }
+      }
+      break;
+    }
+    const total = data.total || 0;
+    state.listStale = total > 0 && state.offset >= total;
+    if (state.listStale) state.offset = Math.max(0, (Math.ceil(total / state.limit) - 1) * state.limit);
     state.messages = data.messages || [];
-    state.total = data.total || 0;
+    state.total = total;
     state.stats = data.stats || {};
     state.warnings = Array.isArray(data.warnings) ? data.warnings : [];
-    $('folderCountBadge').textContent = state.total;
     renderMessageList();
     updateFolderNavCounts();
   } catch (e) {
@@ -929,19 +1066,50 @@ function renderListNotice() {
   notice.textContent = warnings.join('；');
 }
 
+function listScopeLabel() {
+  const parts = [];
+  if (state.quickView === 'unread') parts.push('未读邮件');
+  else if (state.quickView === 'starred') parts.push('星标邮件');
+  else if (state.filter === 'unread') parts.push('未读');
+  else if (state.filter === 'starred') parts.push('星标');
+  if (state.query) parts.push(`搜索“${state.query}”`);
+  return parts.join(' · ');
+}
+
+function formatListRange() {
+  const scope = listScopeLabel();
+  const stale = '结果已变化，请刷新或翻页';
+  if (state.listStale) return scope ? `${scope} · ${stale}` : stale;
+  if (!state.total) return scope ? `${scope} · 0 封邮件` : '0 封邮件';
+  const start = state.offset + 1;
+  const end = Math.min(state.offset + state.limit, state.total);
+  const range = `${start}-${end} / 共 ${state.total} 封`;
+  return scope ? `${scope} · ${range}` : range;
+}
+
+function updateListSummary() {
+  if (state.listStale) {
+    $('listRangeText').textContent = formatListRange();
+    $('prevPageBtn').disabled = state.offset <= 0;
+    $('nextPageBtn').disabled = state.offset + state.limit >= state.total;
+    return;
+  }
+  if (state.total <= 0) state.offset = 0;
+  else if (state.offset >= state.total) state.offset = Math.max(0, (Math.ceil(state.total / state.limit) - 1) * state.limit);
+  $('listRangeText').textContent = formatListRange();
+  $('prevPageBtn').disabled = state.offset <= 0;
+  $('nextPageBtn').disabled = state.offset + state.limit >= state.total;
+}
+
 function renderMessageList() {
   const list = $('msgList');
   renderListNotice();
-  $('listRangeText').textContent = state.total ? `${state.offset + 1}-${Math.min(state.offset + state.limit, state.total)} / 共 ${state.total} 封` : '0 封邮件';
-  const page = Math.floor(state.offset / state.limit) + 1;
-  const pages = Math.max(1, Math.ceil(state.total / state.limit));
-  $('pageIndicator').textContent = `${page}/${pages}`;
-  $('prevPageBtn').disabled = state.offset <= 0;
-  $('nextPageBtn').disabled = state.offset + state.limit >= state.total;
-  $('folderCountBadge').textContent = state.total;
+  updateListSummary();
 
   if (!state.messages.length) {
-    const html = `<div class="list-empty"><strong>${state.query ? '没有找到匹配的邮件' : '这里空空如也'}</strong>${state.query ? '试试其他关键词' : '新邮件到达后会自动显示在这里'}</div>`;
+    const html = state.listStale
+      ? '<div class="list-empty"><strong>结果已变化</strong>当前页已超出范围，请刷新或翻页查看最新列表。</div>'
+      : `<div class="list-empty"><strong>${state.query ? '没有找到匹配的邮件' : '这里空空如也'}</strong>${state.query ? '试试其他关键词' : '新邮件到达后会自动显示在这里'}</div>`;
     if (html !== messageListHTML) { list.innerHTML = html; messageListHTML = html; }
     renderBatchBar();
     return;
@@ -1230,14 +1398,16 @@ function syncListItemFlags(id, flags, removeRow) {
     messageListHTML = '';
     state.total = Math.max(0, state.total - 1);
     state.offset = Math.min(state.offset, Math.max(0, (Math.ceil(state.total / state.limit) - 1) * state.limit));
-    $('listRangeText').textContent = state.total ? `${state.offset + 1}-${Math.min(state.offset + state.limit, state.total)} / 共 ${state.total} 封` : '0 封邮件';
-    $('folderCountBadge').textContent = state.total;
-    $('pageIndicator').textContent = `${Math.floor(state.offset / state.limit) + 1}/${Math.max(1, Math.ceil(state.total / state.limit))}`;
-    $('prevPageBtn').disabled = state.offset <= 0;
-    $('nextPageBtn').disabled = state.offset + state.limit >= state.total;
+    const expected = Math.min(state.limit, state.total - state.offset);
+    if (state.total > 0 && state.messages.length < expected) {
+      renderBatchBar();
+      syncSelectAllBox();
+      return loadMessages(true);
+    }
+    updateListSummary();
     renderBatchBar();
     syncSelectAllBox();
-    if (!state.messages.length && !state.query) renderMessageList();
+    if (!state.messages.length) renderMessageList();
     return;
   }
   if (!node) return;
@@ -1283,7 +1453,8 @@ async function toggleMessageStar(id) {
       syncSelectAllBox();
     }
     if (state.filter === 'starred' && !on) {
-      syncListItemFlags(id, nextFlags, true);
+      const reload = syncListItemFlags(id, nextFlags, true);
+      if (reload) await reload;
       loadFolders().catch(() => {});
     }
   } catch (e) {
@@ -1878,8 +2049,8 @@ $('adminTabBtn').onclick = () => {
 };
 
 const ADMIN_META = {
-  overview: ['系统概览', '查看服务运行状态、收发配置与客户端接入信息'],
-  users: ['用户与注册', '管理本地邮箱账户、配额、审核与自助注册策略'],
+  overview: ['系统概览', ''],
+  users: ['用户与注册', ''],
   domains: ['域名与 DNS', '配置邮件域名、DKIM 签名与 MX/SPF/DMARC 解析检测'],
   queue: ['投递队列', '查看外发邮件投递状态、失败原因与重投任务'],
   notify: ['消息通知', '配置 Bark、企业微信、钉钉、飞书、Telegram 或 Webhook 新邮件推送'],
@@ -1926,7 +2097,9 @@ function loadAdminTab() {
   document.querySelectorAll('.admin-tab').forEach((b) => b.classList.toggle('active', b.dataset.atab === state.adminTab));
   const meta = ADMIN_META[state.adminTab] || ADMIN_META.overview;
   $('adminPageTitle').textContent = meta[0];
-  $('adminPageDesc').textContent = meta[1];
+  const desc = meta[1] || '';
+  $('adminPageDesc').textContent = desc;
+  $('adminPageDesc').classList.toggle('hidden', !desc);
   const content = $('adminContent');
   content.classList.add('admin-content-loading');
   content.setAttribute('aria-busy', 'true');
@@ -1961,10 +2134,10 @@ async function renderAdminOverview(ctx = currentAdminRun) {
     if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
       <div class="stat-grid">
-        <div class="stat-card"><div class="stat-label">邮箱账户</div><div class="stat-value">${s.users}</div><div class="stat-sub">本地用户总数</div></div>
-        <div class="stat-card"><div class="stat-label">邮件域名</div><div class="stat-value">${s.domains}</div><div class="stat-sub">已配置的本地域</div></div>
-        <div class="stat-card"><div class="stat-label">索引邮件</div><div class="stat-value">${s.messages}</div><div class="stat-sub">数据库记录总数</div></div>
-        <div class="stat-card"><div class="stat-label">外发队列</div><div class="stat-value">${s.queue_pending}</div><div class="stat-sub">${s.queue_failed ? s.queue_failed + ' 封投递失败' : '暂无失败任务'}</div></div>
+        <div class="stat-card"><div class="stat-label">邮箱账户</div><div class="stat-value">${s.users}</div></div>
+        <div class="stat-card"><div class="stat-label">邮件域名</div><div class="stat-value">${s.domains}</div></div>
+        <div class="stat-card"><div class="stat-label">索引邮件</div><div class="stat-value">${s.messages}</div></div>
+        <div class="stat-card"><div class="stat-label">外发队列</div><div class="stat-value">${s.queue_pending}</div>${Number(s.queue_failed || 0) > 0 ? `<div class="stat-sub danger-text">${s.queue_failed} 封投递失败</div>` : ''}</div>
       </div>
       <div class="card">
         <h3>运行配置状态</h3>
@@ -2919,9 +3092,9 @@ if ($('mobileAdminMenuBtn')) $('mobileAdminMenuBtn').onclick = () => { $('sideba
 $('closeMobileSidebar').onclick = closeMobileSidebar;
 $('sidebarBackdrop').onclick = closeMobileSidebar;
 
-document.addEventListener('keydown', (e) => {
+function handleGlobalKeydown(e) {
   if (e.key === 'Escape') {
-    if (isMailboxMenuOpen()) { e.preventDefault(); closeMailboxMenu(true); return; }
+    if (isAccountMenuOpen()) { e.preventDefault(); closeAccountMenu(true); return; }
     if (dialogResolve) { closeDialog(false); return; }
     if (!$('composeModal').classList.contains('hidden')) { $('closeCompose').click(); return; }
     if (!$('dialogModal').classList.contains('hidden')) { closeDialog(false); return; }
@@ -2934,7 +3107,7 @@ document.addEventListener('keydown', (e) => {
   }
   const tag = (e.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target.isContentEditable || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (isMailboxMenuOpen() || $('sidebar').classList.contains('open') || !$('composeModal').classList.contains('hidden') || !$('adminView').classList.contains('hidden')) return;
+  if (isAccountMenuOpen() || $('sidebar').classList.contains('open') || !$('composeModal').classList.contains('hidden') || !$('adminView').classList.contains('hidden')) return;
   if (state.mode !== 'mail') return;
   if (e.key === '/') { e.preventDefault(); $('searchInput').focus(); }
   else if (e.key === 'c' || e.key === 'C') { e.preventDefault(); openCompose({}); }
@@ -2943,7 +3116,8 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     stepMessage(e.key === 'j' ? 1 : -1);
   }
-});
+}
+document.addEventListener('keydown', handleGlobalKeydown);
 
 // Auto refresh folder counts quietly every 45s while in mail view.
 setInterval(() => {
