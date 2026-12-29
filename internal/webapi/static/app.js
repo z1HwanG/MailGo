@@ -2247,8 +2247,8 @@ async function renderAdminUsers(ctx = currentAdminRun) {
             <td><strong>${esc(u.email)}</strong></td>
             <td><span class="tag ${u.is_admin ? 'blue' : ''}">${u.is_admin ? '管理员' : '普通用户'}</span>
               ${u.status === 'pending' ? '<span class="tag amber">待审核</span>' : u.status === 'disabled' ? '<span class="tag red">已禁用</span>' : '<span class="tag green">正常</span>'}</td>
-            <td>${formatBytes(u.used_bytes)} / ${formatBytes(u.quota_bytes)}<span class="progress-mini"><div style="width:${Math.min(100, (u.used_bytes / u.quota_bytes) * 100)}%"></div></span></td>
-            <td>${u.message_count || 0}</td>
+            <td class="usage-cell"><span class="usage-quota mono tabular">${formatBytes(u.used_bytes)} / ${formatBytes(u.quota_bytes)}</span><span class="progress-mini"><div style="width:${Math.min(100, (u.used_bytes / u.quota_bytes) * 100)}%"></div></span></td>
+            <td class="tabular">${u.message_count || 0}</td>
             <td style="text-align:right;white-space:nowrap">
               ${u.status === 'pending' ? `<button class="btn primary sm" data-approve-user="${esc(u.email)}">通过</button>` : ''}
               ${u.email !== state.account && u.status !== 'pending' ? `<button class="btn ghost sm" data-toggle-user="${esc(u.email)}" data-status="${u.status || 'active'}">${u.status === 'disabled' ? '启用' : '禁用'}</button>` : ''}
@@ -2418,7 +2418,7 @@ async function renderAdminDomains(ctx = currentAdminRun) {
           <tbody>${domains.map((d) => `<tr>
             <td><strong>${esc(d.name)}</strong></td>
             <td>${d.user_count}</td>
-            <td>${d.dkim_enabled ? `<span class="tag green">已生成</span><div class="muted small">${esc(d.dkim_selector || 'mailgo')}._domainkey</div>` : '<span class="tag amber">未生成</span>'}</td>
+            <td>${d.dkim_enabled ? `<span class="tag green">已生成</span><div class="muted small mono">${esc(d.dkim_selector || 'mailgo')}._domainkey</div>` : '<span class="tag amber">未生成</span>'}</td>
             <td><label class="check-label"><input type="checkbox" data-reg-domain="${esc(d.name)}" ${d.registration_enabled ? 'checked' : ''}> 允许</label></td>
             <td style="white-space:nowrap">${formatDateYMD(d.created_at)}</td>
             <td style="text-align:right;white-space:nowrap">
@@ -2504,7 +2504,7 @@ async function showDNSCheck(domain) {
     box.innerHTML = `<div class="card">
       <div class="card-head">
         <h3>${esc(domain)} 的 DNS 解析检测</h3>
-        <span class="muted small">通过 ${s.ok || 0} · 警告 ${s.warn || 0} · 未通过 ${s.fail || 0} · ${esc(data.checked_at || '')}</span>
+        <span class="muted small tabular">通过 ${s.ok || 0} · 警告 ${s.warn || 0} · 未通过 ${s.fail || 0} · ${esc(data.checked_at || '')}</span>
       </div>
       <div class="dns-check-list">${(data.items || []).map((it) => `<div class="dns-check-item">
         <div class="head">${statusTag[it.status] || ''}<strong>${esc(it.label)}</strong><span class="muted small">${esc(it.detail || '')}</span></div>
@@ -2536,8 +2536,8 @@ async function renderAdminQueue(ctx = currentAdminRun) {
       <div class="card">
         <div class="card-head"><h3>外发队列详情</h3><span class="muted small">后台每 15 秒自动轮询，新提交邮件会立即唤醒投递</span></div>
         <p class="muted small" style="margin:0 0 10px">若反复出现 <code>i/o timeout</code> 或连接失败，通常是服务器/云厂商封禁了 25 端口出站，请在部署环境配置 <code>RELAY_HOST</code>（587 中继）后重试。</p>
-        <div class="table-wrap"><table class="data-table">
-          <thead><tr><th>ID</th><th>发件人 → 收件人</th><th>状态</th><th>重试次数 / 最后错误</th><th style="text-align:right">操作</th></tr></thead>
+        <div class="table-wrap"><table class="data-table queue-table">
+          <thead><tr><th>ID</th><th>发件人 → 收件人</th><th class="queue-status-col">状态</th><th>重试次数 / 最后错误</th><th class="queue-actions-col" style="text-align:right">操作</th></tr></thead>
           <tbody>${items.map((q) => {
             const outcome = q.in_progress ? 'processing' : (q.outcome || 'unknown');
             const statusTags = {
@@ -2553,11 +2553,11 @@ async function renderAdminQueue(ctx = currentAdminRun) {
             const nextHint = (outcome === 'pending' || outcome === 'retrying') && q.last_error && q.next_attempt_at ? `<div class="muted small">下次重试：${esc(formatDateFull(q.next_attempt_at))}</div>` : '';
             const recipients = (q.original_recipients && q.original_recipients.length) ? q.original_recipients : (q.recipients || []);
             return `<tr>
-            <td>#${q.id}</td>
-            <td><div>${esc(q.sender)}</div><div class="muted small">→ ${esc(recipients.join(', '))}</div></td>
-            <td>${statusTag}${nextHint}</td>
-            <td><div>${q.attempts} 次</div><div class="muted small" style="max-width:300px;word-break:break-all">${esc(q.last_error || '—')}</div></td>
-            <td style="text-align:right;white-space:nowrap">
+            <td class="queue-id mono tabular" data-label="ID">#${q.id}</td>
+            <td class="queue-route mono" data-label="发件人 → 收件人"><div class="queue-route-values"><div>${esc(q.sender)}</div><div class="muted small">→ ${esc(recipients.join(', '))}</div></div></td>
+            <td class="queue-status" data-label="状态"><div class="queue-status-values">${statusTag}${nextHint}</div></td>
+            <td class="queue-error" data-label="重试次数 / 最后错误"><div class="queue-error-values"><div class="queue-attempts mono tabular">${q.attempts} 次</div><div class="muted small queue-error-detail">${esc(q.last_error || '—')}</div></div></td>
+            <td class="queue-actions" data-label="操作">
               ${q.can_retry ? `<button class="btn ghost sm" data-retry-q="${q.id}">重投</button>` : ''}
               ${q.in_progress ? '' : `<button class="btn danger sm" data-del-q="${q.id}">删除</button>`}
             </td>
@@ -2698,27 +2698,28 @@ async function renderAdminNotify(ctx = currentAdminRun) {
     }).join('');
     if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
-      <div class="card">
+      <div class="card notify-card">
         <div class="card-head">
           <div><h3>新邮件消息通知</h3><p class="muted small" style="margin:4px 0 0">每个渠道独立配置和启停，新邮件可同时推送到多个已启用渠道。</p></div>
           <span id="notifySummary" class="muted small"></span>
         </div>
-        <h4 class="notify-section-title">通知渠道</h4>
-        <div id="notifyChannelGrid" class="notify-channel-grid">${cardsHtml()}</div>
-        <h4 class="notify-section-title">连接信息</h4>
-        <div id="notifyHelpStack" class="notify-help-stack">${helpHtml}</div>
-        <div class="notify-fields">
-          <label class="field">渠道名称<input id="notifyName" maxlength="80" placeholder="通知渠道名称"></label>
-          <label class="check-label notify-switch-row"><input type="checkbox" id="notifyEnabled"><span class="notify-switch"></span><span>启用此渠道</span></label>
-          <div id="notifyProviderStack" class="notify-provider-stack">${providerFieldsHtml}</div>
-        </div>
-        <div class="form-row notify-actions">
-          <button id="notifyTestBtn" class="btn ghost">测试当前渠道</button>
-          <button id="notifyTestAllBtn" class="btn subtle">测试全部已启用</button>
-          <span class="spacer"></span>
-          <button id="notifyDeleteBtn" class="btn danger">清除此渠道</button>
-          <button id="notifyCancelBtn" class="btn subtle">撤销修改</button>
-          <button id="notifySaveBtn" class="btn primary">保存全部渠道</button>
+        <div class="notify-layout">
+          <h4 class="notify-section-title">通知渠道</h4>
+          <div id="notifyChannelGrid" class="notify-channel-grid">${cardsHtml()}</div>
+          <h4 class="notify-section-title">连接信息</h4>
+          <div id="notifyHelpStack" class="notify-help-stack">${helpHtml}</div>
+          <div class="notify-fields">
+            <label class="field">渠道名称<input id="notifyName" maxlength="80" placeholder="通知渠道名称"></label>
+            <label class="check-label notify-switch-row"><input type="checkbox" id="notifyEnabled"><span class="notify-switch"></span><span>启用此渠道</span></label>
+            <div id="notifyProviderStack" class="notify-provider-stack">${providerFieldsHtml}</div>
+          </div>
+          <div class="form-row notify-actions">
+            <button id="notifyTestBtn" class="btn ghost">测试当前渠道</button>
+            <button id="notifyTestAllBtn" class="btn subtle">测试全部已启用</button>
+            <button id="notifyDeleteBtn" class="btn danger">清除此渠道</button>
+            <button id="notifyCancelBtn" class="btn subtle">撤销修改</button>
+            <button id="notifySaveBtn" class="btn primary">保存全部渠道</button>
+          </div>
         </div>
       </div>`;
 

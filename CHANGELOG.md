@@ -19,6 +19,7 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ### Changed
 - **Webmail interface simplification**: the sidebar account menu now consolidates mailbox switching, theme, password change, and logout actions; the message list replaces duplicate count badges and filter chips with a single range summary and native filter select; default admin page subtitles and decorative background and compose glow were removed, and overview stat cards were compacted.
+- **Admin layout and table readability**: all six admin pages share one left baseline for titles, navigation tabs, and cards, with card text indented one level; the queue table keeps status and action columns readable, badges and IDs unwrapped, actions in one row, and long addresses/errors on their own lines; the notification form is limited to a left-aligned 640px single column with equal channel cards and backup-style field spacing; the reading empty state sits higher with a smaller icon while keeping all shortcuts; spacing and corner radii now use shared scale tokens, and IDs, DNS records, queue fields, usage values, and statistic numbers use monospace/tabular alignment.
 
 ### Fixed
 - **Webmail version display**: version labels now show tagged releases (for example `v0.0.10`) unchanged and display `dev` / `dev-<sha>` development builds without a misleading `v` prefix.
