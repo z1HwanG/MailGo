@@ -448,12 +448,81 @@ func parseMessageSummary(r io.Reader) (messageSummary, error) {
 }
 
 func summarizePreview(body string) string {
+	body = stripPreviewHeaderBlock(body)
 	body = strings.Join(strings.Fields(body), " ")
 	runes := []rune(body)
 	if len(runes) > 110 {
 		return string(runes[:110]) + "…"
 	}
 	return body
+}
+
+var previewHeaderFields = map[string]bool{
+	"from": true, "to": true, "cc": true, "bcc": true, "subject": true, "date": true,
+	"sender": true, "reply-to": true, "message-id": true, "in-reply-to": true, "references": true,
+	"mime-version": true, "content-type": true, "content-transfer-encoding": true,
+	"content-disposition": true, "content-id": true, "content-description": true,
+	"received": true, "return-path": true, "delivered-to": true, "received-spf": true,
+	"authentication-results": true, "dkim-signature": true, "arc-seal": true,
+	"arc-message-signature": true, "arc-authentication-results": true,
+	"list-id": true, "list-unsubscribe": true, "list-subscribe": true, "list-post": true,
+	"list-help": true, "list-archive": true, "precedence": true, "priority": true,
+	"importance": true, "user-agent": true, "comments": true, "keywords": true,
+}
+
+// stripPreviewHeaderBlock removes a leading raw-message header block only when it is
+// clearly separated from a non-empty body by a blank line and contains at least two
+// standard header fields. Ambiguous or header-only text is preserved unchanged.
+func stripPreviewHeaderBlock(body string) string {
+	if body == "" {
+		return body
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	start := 0
+	for start < len(lines) && strings.TrimSpace(lines[start]) == "" {
+		start++
+	}
+	if start >= len(lines) {
+		return body
+	}
+	headerCount := 0
+	inHeader := false
+	for i := start; i < len(lines); i++ {
+		line := lines[i]
+		if strings.TrimSpace(line) == "" {
+			if headerCount < 2 || !hasPreviewBody(lines[i+1:]) {
+				return body
+			}
+			return strings.Join(lines[i+1:], "\n")
+		}
+		if line[0] == ' ' || line[0] == '\t' {
+			if !inHeader {
+				return body
+			}
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			return body
+		}
+		name := strings.ToLower(strings.TrimSpace(line[:colon]))
+		if strings.ContainsAny(name, " \t") || !previewHeaderFields[name] {
+			return body
+		}
+		headerCount++
+		inHeader = true
+	}
+	return body
+}
+
+func hasPreviewBody(lines []string) bool {
+	for _, line := range lines {
+		if strings.TrimSpace(line) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func streamAttachmentBody(w io.Writer, body io.Reader) error {
