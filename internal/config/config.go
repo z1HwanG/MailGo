@@ -3,8 +3,10 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -27,6 +29,8 @@ type Config struct {
 	DKIMSelector   string
 	DKIMDomain     string
 	AdminToken     string
+	AdminTokens    []string
+	AdminAllowIPs  []netip.Prefix
 	RelayHost      string
 	RelayPort      int
 	RelayUsername  string
@@ -56,6 +60,11 @@ func Load() (Config, error) {
 	if err != nil || backupKeep < 0 {
 		return Config{}, fmt.Errorf("invalid BACKUP_KEEP")
 	}
+	adminTokens := splitCSV(env("ADMIN_TOKEN", ""))
+	adminAllowIPs, err := parseIPPrefixes(env("ADMIN_ALLOW_IPS", ""))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid ADMIN_ALLOW_IPS: %w", err)
+	}
 	cfg := Config{
 		Hostname:       env("MAIL_HOSTNAME", "mail.localhost"),
 		DataDir:        env("DATA_DIR", "/data"),
@@ -74,6 +83,8 @@ func Load() (Config, error) {
 		DKIMSelector:   env("DKIM_SELECTOR", "default"),
 		DKIMDomain:     env("DKIM_DOMAIN", ""),
 		AdminToken:     env("ADMIN_TOKEN", ""),
+		AdminTokens:    adminTokens,
+		AdminAllowIPs:  adminAllowIPs,
 		RelayHost:      env("RELAY_HOST", ""),
 		RelayPort:      relayPort,
 		RelayUsername:  env("RELAY_USERNAME", ""),
@@ -84,8 +95,38 @@ func Load() (Config, error) {
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
 	}
-	if cfg.AdminToken == "" {
+	if len(cfg.AdminTokens) == 0 {
 		return Config{}, fmt.Errorf("ADMIN_TOKEN is required")
 	}
 	return cfg, nil
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func parseIPPrefixes(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, item := range splitCSV(raw) {
+		if strings.Contains(item, "/") {
+			p, err := netip.ParsePrefix(item)
+			if err != nil {
+				return nil, fmt.Errorf("%q: %w", item, err)
+			}
+			out = append(out, p)
+			continue
+		}
+		addr, err := netip.ParseAddr(item)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", item, err)
+		}
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
 }
