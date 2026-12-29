@@ -90,6 +90,127 @@ function toast(message, type = 'success', duration = 3400) {
   }, duration);
 }
 
+function announce(message) {
+  const el = $('srAnnouncer');
+  if (el) el.textContent = String(message || '');
+}
+
+function copyTextWithFeedback(btn, value, label = '内容') {
+  if (!btn) return Promise.resolve(false);
+  const text = value == null ? '' : String(value);
+  const labelText = label || '内容';
+  const previous = btn.__copyState;
+  if (previous && previous.timer) clearTimeout(previous.timer);
+  const state = { token: previous ? previous.token + 1 : 1, timer: null };
+  btn.__copyState = state;
+  const setBase = () => {
+    if (btn.isConnected === false) return;
+    btn.textContent = '复制';
+    btn.classList.remove('copied');
+  };
+  const fail = (message) => {
+    setBase();
+    announce(message);
+    toast(message, 'error', 5200);
+    return false;
+  };
+  if (!text.trim()) return Promise.resolve(fail('复制失败：没有可复制的内容'));
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : null;
+  if (!clipboard || typeof clipboard.writeText !== 'function') {
+    return Promise.resolve(fail('复制失败：当前浏览器不支持剪贴板'));
+  }
+  btn.textContent = '复制中…';
+  let request;
+  try { request = Promise.resolve(clipboard.writeText(text)); }
+  catch (_) { return Promise.resolve(fail('复制失败：无法写入剪贴板，请检查浏览器权限')); }
+  return request.then(() => {
+    if (btn.__copyState !== state || btn.isConnected === false) return false;
+    btn.textContent = '✓ 已复制';
+    btn.classList.add('copied');
+    announce(`已复制${labelText}`);
+    toast(`已复制${labelText}`);
+    state.timer = setTimeout(() => {
+      if (btn.__copyState !== state) return;
+      setBase();
+      delete btn.__copyState;
+    }, 1500);
+    return true;
+  }, () => {
+    if (btn.__copyState !== state) return false;
+    return fail('复制失败：无法写入剪贴板，请检查浏览器权限');
+  });
+}
+
+function bindCopyButton(btn, getValue, label) {
+  if (!btn) return;
+  btn.type = 'button';
+  btn.textContent = '复制';
+  btn.onclick = () => {
+    if (btn.disabled) return Promise.resolve(false);
+    return copyTextWithFeedback(btn, getValue(), label);
+  };
+}
+
+function runAsyncAction(btn, opts) {
+  opts = opts || {};
+  if (!btn) return Promise.resolve(false);
+  const previous = btn.__asyncState;
+  if (previous && previous.busy) return Promise.resolve(false);
+  if (previous && previous.timer) clearTimeout(previous.timer);
+  const idleText = opts.idleText != null ? opts.idleText : String(btn.textContent || '');
+  const state = { token: previous ? previous.token + 1 : 1, busy: true, timer: null, idleText };
+  btn.__asyncState = state;
+  const current = () => !opts.isCurrent || opts.isCurrent();
+  const restore = () => {
+    state.busy = false;
+    state.timer = null;
+    if (btn.isConnected === false) return;
+    btn.disabled = false;
+    btn.textContent = idleText;
+    btn.classList.remove('is-busy', 'is-complete');
+    btn.removeAttribute('aria-busy');
+  };
+  btn.disabled = true;
+  btn.textContent = opts.pendingText || '处理中…';
+  btn.setAttribute('aria-busy', 'true');
+  btn.classList.add('is-busy');
+  const failAction = (err) => {
+    restore();
+    if (current()) {
+      const message = opts.errorMessage ? opts.errorMessage(err) : (err && err.message ? err.message : '操作失败');
+      if (!opts.silentError) {
+        toast(message, 'error', opts.errorDuration || 5200);
+        announce(message);
+      }
+      if (opts.onError) opts.onError(err);
+    }
+    return undefined;
+  };
+  let task;
+  try { task = Promise.resolve(opts.action()); }
+  catch (err) { return Promise.resolve(failAction(err)); }
+  return task.then((result) => {
+    if (!current()) { restore(); return result; }
+    if (opts.onSuccess) opts.onSuccess(result);
+    const message = typeof opts.successMessage === 'function' ? opts.successMessage(result) : opts.successMessage;
+    const announcement = typeof opts.successAnnouncement === 'function' ? opts.successAnnouncement(result) : opts.successAnnouncement;
+    if (message) toast(message);
+    if (announcement || message) announce(announcement || message);
+    btn.classList.remove('is-busy');
+    btn.classList.add('is-complete');
+    btn.removeAttribute('aria-busy');
+    btn.textContent = opts.successText || '✓ 已完成';
+    const delay = opts.successDuration != null ? opts.successDuration : 1500;
+    const finish = () => {
+      if (btn.__asyncState !== state) return;
+      restore();
+      if (opts.afterSuccess && current()) opts.afterSuccess(result);
+    };
+    if (delay > 0) state.timer = setTimeout(finish, delay); else finish();
+    return result;
+  }, failAction);
+}
+
 let dialogResolve = null;
 function openDialog({ title, text = '', fields = [], okText = '确定', cancelText = '取消', danger = false }) {
   $('dialogTitle').textContent = title;
@@ -2090,6 +2211,37 @@ function adminRunIsCurrent(ctx) {
   return ctx && state.mode === 'admin' && state.adminTab === ctx.tab && adminRenderSeq === ctx.seq;
 }
 
+const adminPending = new Map();
+function trackAdminPending(key, promise) {
+  if (!promise || typeof promise.then !== 'function') return promise;
+  let set = adminPending.get(key);
+  if (!set) { set = new Set(); adminPending.set(key, set); }
+  set.add(promise);
+  const cleanup = () => {
+    const current = adminPending.get(key);
+    if (!current || !current.has(promise)) return;
+    current.delete(promise);
+    if (!current.size) adminPending.delete(key);
+  };
+  promise.then(cleanup, cleanup);
+  return promise;
+}
+function hasAdminPending(key) {
+  const set = adminPending.get(key);
+  return !!(set && set.size);
+}
+async function waitForAdminPending(keys) {
+  while (true) {
+    const waits = [];
+    for (const key of keys) {
+      const set = adminPending.get(key);
+      if (set) for (const promise of set) waits.push(promise.catch(() => {}));
+    }
+    if (!waits.length) return;
+    await Promise.all(waits);
+  }
+}
+
 function loadAdminTab() {
   const seq = ++adminRenderSeq;
   const requestedTab = state.adminTab;
@@ -2183,6 +2335,8 @@ function regInviteUsageText(reg) {
 
 async function renderAdminUsers(ctx = currentAdminRun) {
   try {
+    await waitForAdminPending(['registrationWrite', 'batchDomains', 'domainRegistration']);
+    if (!adminRunIsCurrent(ctx)) return;
     const [users, reg, allDomains] = await Promise.all([api('/api/admin/users'), api('/api/admin/registration'), api('/api/admin/domains')]);
     if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
@@ -2195,10 +2349,13 @@ async function renderAdminUsers(ctx = currentAdminRun) {
               <span class="muted small">留空不启用</span>
             </div>
             <div class="reg-invite-row">
-              <label class="reg-field reg-invite-code-field">
-                <span class="reg-field-label">邀请码</span>
-                <input id="regInvite" type="text" maxlength="64" autocomplete="off" placeholder="留空则不需要邀请码" value="${esc(reg.invite_code || '')}">
-              </label>
+              <div class="reg-field reg-invite-code-field">
+                <label class="reg-field-label" for="regInvite">邀请码</label>
+                <div class="reg-invite-input-row">
+                  <input id="regInvite" type="text" maxlength="64" autocomplete="off" placeholder="留空则不需要邀请码" value="${esc(reg.invite_code || '')}">
+                  <button id="regCopyInviteBtn" class="copy-btn" type="button" aria-label="复制邀请码">复制</button>
+                </div>
+              </div>
               <button id="regGenInviteBtn" class="btn ghost reg-invite-gen-btn" type="button">随机生成</button>
               <label class="reg-field reg-invite-uses-field">
                 <span class="reg-field-label">单码可用次数（0 不限）</span>
@@ -2223,7 +2380,7 @@ async function renderAdminUsers(ctx = currentAdminRun) {
           </section>
         </div>
         <div class="form-row" style="margin-top:12px">
-          <span class="muted small">当前开放注册的域名：${(allDomains || []).filter((d) => d.registration_enabled).map((d) => esc(d.name)).join('、') || '无（登录页仍可进入注册，提交时提示未开放）'}</span>
+          <span id="regOpenDomainsSummary" class="muted small">当前开放注册的域名：${(allDomains || []).filter((d) => d.registration_enabled).map((d) => esc(d.name)).join('、') || '无（登录页仍可进入注册，提交时提示未开放）'}</span>
           <div class="spacer"></div>
           <button id="regOpenAllBtn" class="btn ghost sm">全部域名开放注册</button>
           <button id="regCloseAllBtn" class="btn ghost sm">全部关闭</button>
@@ -2273,64 +2430,159 @@ async function renderAdminUsers(ctx = currentAdminRun) {
       }
       return value;
     };
-    $('admSaveRegBtn').onclick = async () => {
+    const summaryEl = $('regOpenDomainsSummary');
+    const updateOpenDomainsSummary = () => {
+      if (!adminRunIsCurrent(ctx) || (summaryEl && summaryEl.isConnected === false)) return;
+      const names = (allDomains || []).filter((d) => d.registration_enabled).map((d) => d.name).join('、');
+      if (summaryEl) summaryEl.textContent = `当前开放注册的域名：${names || '无（登录页仍可进入注册，提交时提示未开放）'}`;
+    };
+    let regFormVersion = 0;
+    $('regInvite').oninput = () => { regFormVersion++; };
+    $('regInviteLimit').oninput = () => { regFormVersion++; };
+    $('regMaxUsers').oninput = () => { regFormVersion++; };
+    $('regApproval').onchange = () => { regFormVersion++; };
+    const lockInviteEditing = (otherButtonId) => {
+      ['regInvite', 'regInviteLimit', 'regCopyInviteBtn'].forEach((id) => { const el = $(id); if (el) el.disabled = true; });
+      const other = $(otherButtonId);
+      if (other) other.disabled = true;
+    };
+    const unlockInviteEditing = (otherButtonId) => {
+      ['regInvite', 'regInviteLimit', 'regCopyInviteBtn'].forEach((id) => { const el = $(id); if (el) el.disabled = false; });
+      const other = $(otherButtonId);
+      if (other) other.disabled = false;
+    };
+    bindCopyButton($('regCopyInviteBtn'), () => $('regInvite').value.trim(), '邀请码');
+    $('admSaveRegBtn').onclick = () => {
+      const btn = $('admSaveRegBtn');
+      if ((btn.__asyncState && btn.__asyncState.busy) || hasAdminPending('registrationWrite')) return;
       const inviteLimit = readNonNegativeInt($('regInviteLimit'), '单码可用次数', 100000);
       if (inviteLimit === null) return;
       const maxUsers = readNonNegativeInt($('regMaxUsers'), '用户总数上限');
       if (maxUsers === null) return;
       const inviteCode = $('regInvite').value.trim();
-      try {
-        await api('/api/admin/registration', {
-          method: 'PUT',
-          body: {
-            approval_required: $('regApproval').checked,
-            invite_code: inviteCode,
-            invite_limit: inviteCode ? inviteLimit : 0,
-            max_users: maxUsers,
-          },
-        });
-        toast('注册设置已保存');
-        reloadAdminTab('users');
-      } catch (e) { toast(e.message, 'error'); }
+      const payload = {
+        approval_required: $('regApproval').checked,
+        invite_code: inviteCode,
+        invite_limit: inviteCode ? inviteLimit : 0,
+        max_users: maxUsers,
+      };
+      const requestVersion = regFormVersion;
+      let editedDuringSave = false;
+      lockInviteEditing('regGenInviteBtn');
+      const task = runAsyncAction(btn, {
+        idleText: '保存注册设置',
+        pendingText: '保存中…',
+        successText: '✓ 已保存',
+        isCurrent: () => adminRunIsCurrent(ctx),
+        action: async () => {
+          await api('/api/admin/registration', { method: 'PUT', body: payload });
+          return api('/api/admin/registration');
+        },
+        onSuccess: (saved) => {
+          const actual = saved || {};
+          editedDuringSave = regFormVersion !== requestVersion;
+          reg.invite_code = actual.invite_code != null ? String(actual.invite_code) : payload.invite_code;
+          reg.invite_limit = actual.invite_limit != null ? Number(actual.invite_limit) : payload.invite_limit;
+          reg.invite_used = actual.invite_used != null ? Number(actual.invite_used) : Number(reg.invite_used || 0);
+          reg.invite_remaining = actual.invite_remaining !== undefined ? actual.invite_remaining : reg.invite_remaining;
+          reg.max_users = actual.max_users != null ? Number(actual.max_users) : payload.max_users;
+          reg.approval_required = actual.approval_required != null ? !!actual.approval_required : payload.approval_required;
+          $('regInvite').value = reg.invite_code;
+          $('regInviteLimit').value = String(reg.invite_limit);
+          $('regInviteUsage').textContent = regInviteUsageText(reg);
+        },
+        successMessage: () => editedDuringSave ? '注册设置已保存；保存期间的新输入尚未保存' : '注册设置已保存',
+        successAnnouncement: () => editedDuringSave ? '注册设置已保存；新输入尚未保存' : '注册设置已保存',
+      });
+      trackAdminPending('registrationWrite', task);
+      task.finally(() => {
+        if (adminRunIsCurrent(ctx)) unlockInviteEditing('regGenInviteBtn');
+      });
     };
     $('regGenInviteBtn').onclick = async () => {
       const btn = $('regGenInviteBtn');
+      if ((btn.__asyncState && btn.__asyncState.busy) || btn.__confirming || hasAdminPending('registrationWrite')) return;
       const limitInput = $('regInviteLimit');
       const uses = readNonNegativeInt(limitInput, '单码可用次数', 100000);
       if (uses === null) return;
-      if (reg.invite_code && !(await confirmBox(
-        '生成并替换邀请码',
-        `继续将立即生成并保存一个 12 位新邀请码（单码可用次数 ${uses === 0 ? '不限' : uses + ' 人'}），当前邀请码会立刻失效，旧码的已用份数不会保留。确定继续吗？`,
-        '生成并替换'
-      ))) return;
-      btn.disabled = true;
+      btn.__confirming = true;
+      let confirmed = true;
       try {
-        const generated = await api('/api/admin/registration/invite', { method: 'POST', body: { uses } });
-        $('regInvite').value = generated.invite_code;
-        limitInput.value = generated.invite_limit;
-        reg.invite_code = generated.invite_code;
-        reg.invite_limit = generated.invite_limit;
-        reg.invite_used = 0;
-        reg.invite_remaining = generated.invite_remaining;
-        $('regInviteUsage').textContent = regInviteUsageText({
-          invite_code: generated.invite_code, invite_limit: generated.invite_limit, invite_used: 0, invite_remaining: generated.invite_remaining,
-        });
-        toast('邀请码已生成并保存');
-      } catch (e) { toast(e.message, 'error'); }
-      finally { btn.disabled = false; }
-    };
-    async function setAllDomainsRegistration(open) {
-      if (!allDomains.length) { toast('尚未添加任何域名', 'warn'); return; }
-      try {
-        for (const d of allDomains) {
-          await api('/api/admin/domains/' + encodeURIComponent(d.name), { method: 'PATCH', body: { registration_enabled: open } });
+        if (reg.invite_code) {
+          confirmed = await confirmBox(
+            '生成并替换邀请码',
+            `继续将立即生成并保存一个 12 位新邀请码（单码可用次数 ${uses === 0 ? '不限' : uses + ' 人'}），当前邀请码会立刻失效，旧码的已用份数不会保留。确定继续吗？`,
+            '生成并替换'
+          );
         }
-        toast(open ? '已全部开放域名注册' : '已全部关闭域名注册；登录页仍可进入注册，但提交时会提示该域名未开放');
-        reloadAdminTab('users');
-      } catch (e) { toast(e.message, 'error'); }
+      } finally { btn.__confirming = false; }
+      if (!confirmed || hasAdminPending('registrationWrite')) return;
+      lockInviteEditing('admSaveRegBtn');
+      const task = runAsyncAction(btn, {
+        idleText: '随机生成',
+        pendingText: '生成中…',
+        successText: '✓ 已生成',
+        isCurrent: () => adminRunIsCurrent(ctx),
+        action: () => api('/api/admin/registration/invite', { method: 'POST', body: { uses } }),
+        onSuccess: (generated) => {
+          $('regInvite').value = generated.invite_code;
+          limitInput.value = String(generated.invite_limit);
+          reg.invite_code = generated.invite_code;
+          reg.invite_limit = generated.invite_limit;
+          reg.invite_used = generated.invite_used != null ? Number(generated.invite_used) : 0;
+          reg.invite_remaining = generated.invite_remaining;
+          $('regInviteUsage').textContent = regInviteUsageText({
+            invite_code: generated.invite_code,
+            invite_limit: generated.invite_limit,
+            invite_used: reg.invite_used,
+            invite_remaining: generated.invite_remaining,
+          });
+        },
+        successMessage: '邀请码已生成并保存',
+        successAnnouncement: '邀请码已生成并保存',
+      });
+      trackAdminPending('registrationWrite', task);
+      task.finally(() => {
+        if (adminRunIsCurrent(ctx)) unlockInviteEditing('admSaveRegBtn');
+      });
+    };
+    async function setAllDomainsRegistration(open, btn) {
+      if (!allDomains.length) { toast('尚未添加任何域名', 'warn'); return; }
+      if (!btn || hasAdminPending('batchDomains')) return;
+      const otherBtn = $(open ? 'regCloseAllBtn' : 'regOpenAllBtn');
+      if (otherBtn) otherBtn.disabled = true;
+      let succeeded = 0;
+      const total = allDomains.length;
+      const task = runAsyncAction(btn, {
+        idleText: open ? '全部域名开放注册' : '全部关闭',
+        pendingText: open ? '正在开放…' : '正在关闭…',
+        successText: '✓ 已完成',
+        isCurrent: () => adminRunIsCurrent(ctx),
+        action: async () => {
+          for (const d of allDomains) {
+            try {
+              await api('/api/admin/domains/' + encodeURIComponent(d.name), { method: 'PATCH', body: { registration_enabled: open } });
+              d.registration_enabled = open;
+              succeeded++;
+              updateOpenDomainsSummary();
+            } catch (err) {
+              const detail = err && err.message ? err.message : '请求失败';
+              if (succeeded > 0) throw new Error(`已更新 ${succeeded} / ${total} 个域名，其余更新失败：${detail}`);
+              throw err;
+            }
+          }
+          return succeeded;
+        },
+        successMessage: open ? '已全部开放域名注册' : '已全部关闭域名注册；登录页仍可进入注册，但提交时会提示该域名未开放',
+        successAnnouncement: open ? '已全部开放域名注册' : '已全部关闭域名注册',
+      });
+      trackAdminPending('batchDomains', task);
+      task.finally(() => {
+        if (adminRunIsCurrent(ctx) && otherBtn) otherBtn.disabled = false;
+      });
     }
-    $('regOpenAllBtn').onclick = () => setAllDomainsRegistration(true);
-    $('regCloseAllBtn').onclick = () => setAllDomainsRegistration(false);
+    $('regOpenAllBtn').onclick = () => setAllDomainsRegistration(true, $('regOpenAllBtn'));
+    $('regCloseAllBtn').onclick = () => setAllDomainsRegistration(false, $('regCloseAllBtn'));
     document.querySelectorAll('[data-approve-user]').forEach((btn) => {
       btn.onclick = async () => {
         try {
@@ -2400,6 +2652,8 @@ async function renderAdminUsers(ctx = currentAdminRun) {
 
 async function renderAdminDomains(ctx = currentAdminRun) {
   try {
+    await waitForAdminPending(['batchDomains', 'domainRegistration']);
+    if (!adminRunIsCurrent(ctx)) return;
     const domains = await api('/api/admin/domains');
     if (!adminRunIsCurrent(ctx)) return;
     $('adminContent').innerHTML = `
@@ -2444,7 +2698,7 @@ async function renderAdminDomains(ctx = currentAdminRun) {
       };
     });
     document.querySelectorAll('[data-dns]').forEach((btn) => {
-      btn.onclick = () => showDNSGuide(btn.dataset.dns);
+      btn.onclick = () => showDNSGuide(btn.dataset.dns, ctx);
     });
     document.querySelectorAll('[data-check-dns]').forEach((btn) => {
       btn.onclick = () => showDNSCheck(btn.dataset.checkDns);
@@ -2463,35 +2717,82 @@ async function renderAdminDomains(ctx = currentAdminRun) {
       };
     });
     document.querySelectorAll('[data-reg-domain]').forEach((el) => {
+      let committed = !!el.checked;
+      let pending = false;
       el.onchange = async () => {
+        if (pending || hasAdminPending('domainRegistration')) {
+          el.checked = committed;
+          return;
+        }
+        const next = !!el.checked;
+        const domain = el.dataset.regDomain;
+        pending = true;
+        el.disabled = true;
+        el.setAttribute('aria-busy', 'true');
+        el.classList.add('is-busy');
+        const isCurrent = () => adminRunIsCurrent(ctx) && el.isConnected !== false;
+        const request = api('/api/admin/domains/' + encodeURIComponent(domain), { method: 'PATCH', body: { registration_enabled: next } });
+        trackAdminPending('domainRegistration', request);
         try {
-          await api('/api/admin/domains/' + encodeURIComponent(el.dataset.regDomain), { method: 'PATCH', body: { registration_enabled: el.checked } });
-          toast(el.checked
-            ? '已允许该域名注册，登录页已可注册该域名邮箱'
-            : '已关闭该域名注册（关闭后登录页仍可进入注册，但提交时提示未开放）');
-        } catch (e) { toast(e.message, 'error'); el.checked = !el.checked; }
+          await request;
+          committed = next;
+          if (isCurrent()) {
+            el.checked = committed;
+            toast(committed
+              ? '已允许该域名注册，登录页已可注册该域名邮箱'
+              : '已关闭该域名注册（关闭后登录页仍可进入注册，但提交时提示未开放）');
+            announce(committed ? `已允许 ${domain} 注册` : `已关闭 ${domain} 注册`);
+          }
+        } catch (e) {
+          if (isCurrent()) {
+            el.checked = committed;
+            toast(e.message, 'error');
+            announce(`${domain} 开放注册更新失败：${e.message}`);
+          }
+        } finally {
+          pending = false;
+          if (isCurrent()) {
+            el.disabled = false;
+            el.removeAttribute('aria-busy');
+            el.classList.remove('is-busy');
+          }
+        }
       };
     });
-    if (domains.length) await showDNSGuide(domains[0].name);
+    if (domains.length) await showDNSGuide(domains[0].name, ctx);
   } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
 
-async function showDNSGuide(domain) {
+async function showDNSGuide(domain, ctx) {
+  const box = $('dnsGuideBox');
+  if (!box) return;
+  if (!box.dataset) box.dataset = {};
+  const seq = (Number(box.dataset.dnsSeq) || 0) + 1;
+  box.dataset.dnsSeq = String(seq);
+  const isCurrent = () => (!ctx || typeof adminRunIsCurrent !== 'function' || adminRunIsCurrent(ctx))
+    && $('dnsGuideBox') === box && String(box.dataset.dnsSeq) === String(seq);
   try {
     const data = await api('/api/admin/dns?domain=' + encodeURIComponent(domain));
-    $('dnsGuideBox').innerHTML = `<div class="card">
+    if (!isCurrent()) return;
+    box.innerHTML = `<div class="card">
       <div class="card-head"><h3>${esc(domain)} 的 DNS 解析指引</h3><span class="muted small">点击记录值即可复制</span></div>
       ${data.records.map((r, i) => `<div class="dns-record">
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="tag blue">${esc(r.type)}</span><code>${esc(r.host)}</code><span class="muted small">${esc(r.note || '')}</span></div>
+        <div class="dns-record-head">
+          <div class="dns-record-meta"><span class="tag blue">${esc(r.type)}</span><code>${esc(r.host)}</code><span class="muted small">${esc(r.note || '')}</span></div>
+          <button type="button" id="dnsCopy${i}" class="copy-btn" aria-label="复制记录值">复制</button>
+        </div>
         <div class="dns-code" id="dnsVal${i}" title="点击复制">${esc(r.value)}</div>
       </div>`).join('')}
     </div>`;
     data.records.forEach((r, i) => {
-      $(`dnsVal${i}`).onclick = () => {
-        navigator.clipboard && navigator.clipboard.writeText(r.value).then(() => toast('已复制记录值'));
-      };
+      const copyBtn = $(`dnsCopy${i}`);
+      bindCopyButton(copyBtn, () => r.value, '记录值');
+      $(`dnsVal${i}`).onclick = () => copyBtn.onclick();
     });
-  } catch (e) { toast(e.message, 'error'); }
+  } catch (e) {
+    if (!isCurrent()) return;
+    toast(e.message, 'error');
+  }
 }
 
 async function showDNSCheck(domain) {
@@ -2583,6 +2884,8 @@ async function renderAdminQueue(ctx = currentAdminRun) {
 
 async function renderAdminNotify(ctx = currentAdminRun) {
   try {
+    await waitForAdminPending(['notify']);
+    if (!adminRunIsCurrent(ctx)) return;
     const loaded = await api('/api/admin/notify');
     const channels = [
       { id: 'bark', title: 'Bark', desc: 'iPhone 系统推送', icon: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>', color: '#f59e0b', fields: ['barkUrl'] },
@@ -2600,6 +2903,9 @@ async function renderAdminNotify(ctx = currentAdminRun) {
     };
     const defaults = Object.fromEntries(channels.map((ch) => [ch.id, ch.title]));
     const optionalFields = new Set(['feishuSecret', 'dingtalkSecret']);
+    const sensitiveFields = new Set(['barkUrl', 'feishuUrl', 'feishuSecret', 'telegramToken', 'webhookUrl', 'wecomUrl', 'dingtalkUrl', 'dingtalkSecret']);
+    const copyableFields = new Set(['barkUrl', 'feishuUrl', 'webhookUrl', 'wecomUrl', 'dingtalkUrl']);
+    const eyeSvg = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>';
     const fromRow = (row) => ({
       enabled: !!row.enabled,
       provider: row.provider || 'bark',
@@ -2691,8 +2997,18 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       <div id="notify${escapeId(ch.id)}Fields" class="notify-provider-fields${isActive ? ' active' : ''}" data-provider="${ch.id}"${isActive ? '' : ' inert aria-hidden="true"'}>
         ${ch.fields.map((id) => {
           const label = labels[id] || 'Webhook 地址';
-          const type = optionalFields.has(id) || id === 'telegramToken' ? 'password' : id.endsWith('Url') ? 'url' : 'text';
-          return `<label class="field">${label}<input id="${inputId(id)}" type="${type}" autocomplete="off" placeholder="${esc(placeholders[id])}"></label>`;
+          const sensitive = sensitiveFields.has(id);
+          const type = sensitive ? 'password' : 'text';
+          return `<div class="field notify-field">
+            <div class="notify-field-head">
+              <label for="${inputId(id)}">${label}</label>
+              ${copyableFields.has(id) ? `<button type="button" id="notifyCopy${escapeId(id)}" class="copy-btn" aria-label="复制${label}">复制</button>` : ''}
+            </div>
+            <div class="notify-input-wrap">
+              <input id="${inputId(id)}" type="${type}" autocomplete="off" placeholder="${esc(placeholders[id])}">
+              ${sensitive ? `<button type="button" id="notifyEye${escapeId(id)}" class="secret-toggle" aria-label="显示${label}" aria-pressed="false">${eyeSvg}</button>` : ''}
+            </div>
+          </div>`;
         }).join('')}
       </div>`;
     }).join('');
@@ -2723,6 +3039,8 @@ async function renderAdminNotify(ctx = currentAdminRun) {
         </div>
       </div>`;
 
+    let notifyEditVersion = 0;
+    let notifyActionPending = false;
     const readFormInto = (provider) => {
       const draft = drafts[provider];
       if (!draft) return;
@@ -2730,12 +3048,27 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       draft.enabled = $('notifyEnabled').checked;
       Object.entries(fieldKeys).forEach(([id, key]) => { draft[key] = $(inputId(id)).value.trim(); });
     };
+    const setFieldMasked = (id, masked) => {
+      if (!sensitiveFields.has(id)) return;
+      const input = $(inputId(id));
+      const eye = $(`notifyEye${escapeId(id)}`);
+      const label = labels[id] || 'Webhook 地址';
+      if (input) input.type = masked ? 'password' : 'text';
+      if (eye) {
+        eye.setAttribute('aria-pressed', masked ? 'false' : 'true');
+        eye.setAttribute('aria-label', `${masked ? '显示' : '隐藏'}${label}`);
+      }
+    };
+    const maskAllFields = () => {
+      sensitiveFields.forEach((id) => setFieldMasked(id, true));
+    };
     const writeFormFrom = (provider) => {
       const draft = drafts[provider];
       if (!draft) return;
       $('notifyName').value = draft.name || defaults[provider] || '';
       $('notifyEnabled').checked = !!draft.enabled;
       Object.entries(fieldKeys).forEach(([id, key]) => { $(inputId(id)).value = draft[key] || ''; });
+      maskAllFields();
     };
     const setStackActive = (selector, activeId) => {
       document.querySelectorAll(selector).forEach((el) => {
@@ -2753,10 +3086,19 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       setStackActive('#notifyHelpStack .notify-help', active);
       setStackActive('#notifyProviderStack .notify-provider-fields', active);
     };
+    const notifyConflictIds = (activeAction) => {
+      const otherButtonId = activeAction === 'save' ? 'notifyDeleteBtn' : activeAction === 'delete' ? 'notifySaveBtn' : '';
+      return ['notifyCancelBtn', otherButtonId].filter(Boolean);
+    };
+    const setNotifyConflicts = (locked, activeAction) => {
+      notifyConflictIds(activeAction).forEach((id) => { const el = $(id); if (el) el.disabled = locked; });
+      document.querySelectorAll('#notifyChannelGrid [data-channel]').forEach((btn) => { if (btn) btn.disabled = locked; });
+    };
     const bindCards = () => {
       document.querySelectorAll('#notifyChannelGrid [data-channel]').forEach((btn) => {
+        btn.disabled = notifyActionPending;
         btn.onclick = () => {
-          if (btn.dataset.channel === active) return;
+          if (btn.dataset.channel === active || notifyActionPending || hasAdminPending('notify')) return;
           readFormInto(active);
           active = btn.dataset.channel;
           writeFormFrom(active);
@@ -2767,6 +3109,7 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       document.querySelectorAll('#notifyChannelGrid [data-toggle]').forEach((toggle) => {
         toggle.onchange = () => {
           readFormInto(active);
+          notifyEditVersion++;
           drafts[toggle.dataset.toggle].enabled = toggle.checked;
           renderCards();
           if (toggle.dataset.toggle === active) $('notifyEnabled').checked = toggle.checked;
@@ -2791,28 +3134,69 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       const enabledCount = channels.filter((ch) => drafts[ch.id].enabled).length;
       $('notifySummary').textContent = `已启用 ${enabledCount} / ${channels.length} 个渠道`;
     };
-    const applyResponse = (resp) => {
+    const updateServerDrafts = (resp) => {
       const list = Array.isArray(resp && resp.channels) ? resp.channels : [];
       channels.forEach((ch) => {
         const row = list.find((item) => item.provider === ch.id);
         if (row) serverDrafts[ch.id] = { ...fromRow(row), name: row.name || ch.title };
       });
-      channels.forEach((ch) => { drafts[ch.id] = { ...serverDrafts[ch.id] }; });
-      writeFormFrom(active);
+    };
+    const applyResponse = (resp, preserveDraft = false) => {
+      updateServerDrafts(resp);
+      if (!preserveDraft) {
+        channels.forEach((ch) => { drafts[ch.id] = { ...serverDrafts[ch.id] }; });
+        writeFormFrom(active);
+      } else {
+        maskAllFields();
+      }
+      renderCards();
+      syncFields();
+    };
+    const applyDeleteResponse = (resp, provider) => {
+      updateServerDrafts(resp);
+      const ch = channels.find((item) => item.id === provider);
+      const list = Array.isArray(resp && resp.channels) ? resp.channels : [];
+      const row = list.find((item) => item.provider === provider);
+      const cleared = { ...(row ? { ...fromRow(row), name: row.name || ch.title } : { ...fromRow({}), provider, name: ch.title }) };
+      Object.keys(fieldKeys).forEach((id) => { cleared[fieldKeys[id]] = ''; });
+      cleared.enabled = false;
+      serverDrafts[provider] = cleared;
+      drafts[provider] = { ...cleared };
+      if (active === provider) writeFormFrom(provider);
+      else maskAllFields();
       renderCards();
       syncFields();
     };
     $('notifyEnabled').onchange = () => {
+      notifyEditVersion++;
       drafts[active].enabled = $('notifyEnabled').checked;
       renderCards();
     };
     $('notifyName').oninput = () => {
+      notifyEditVersion++;
       drafts[active].name = $('notifyName').value;
       const cardTitle = document.querySelector(`#notifyChannelGrid [data-card="${active}"] .notify-channel-text strong`);
       if (cardTitle) cardTitle.textContent = drafts[active].name || defaults[active] || '';
     };
     Object.entries(fieldKeys).forEach(([id, key]) => {
-      $(inputId(id)).oninput = () => { drafts[active][key] = $(inputId(id)).value; };
+      $(inputId(id)).oninput = () => {
+        notifyEditVersion++;
+        drafts[active][key] = $(inputId(id)).value;
+      };
+    });
+    sensitiveFields.forEach((id) => {
+      const eye = $(`notifyEye${escapeId(id)}`);
+      if (!eye) return;
+      eye.onclick = () => {
+        const input = $(inputId(id));
+        if (!input) return;
+        const reveal = input.type === 'password';
+        setFieldMasked(id, !reveal);
+      };
+    });
+    copyableFields.forEach((id) => {
+      const copyBtn = $(`notifyCopy${escapeId(id)}`);
+      bindCopyButton(copyBtn, () => $(inputId(id)).value.trim(), labels[id] || '推送地址');
     });
     writeFormFrom(active);
     renderCards();
@@ -2822,17 +3206,36 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       readFormInto(active);
       return channels.map((ch) => ({ ...drafts[ch.id], provider: ch.id, name: drafts[ch.id].name || defaults[ch.id] }));
     };
-    $('notifySaveBtn').onclick = async () => {
+    $('notifySaveBtn').onclick = () => {
       const btn = $('notifySaveBtn');
-      btn.disabled = true;
-      try {
-        const resp = await api('/api/admin/notify', { method: 'PUT', body: { channels: collectAll() } });
-        applyResponse(resp);
-        toast('通知设置已保存');
-      } catch (e) { toast(e.message, 'error'); }
-      finally { btn.disabled = false; }
+      if ((btn.__asyncState && btn.__asyncState.busy) || notifyActionPending || hasAdminPending('notify')) return;
+      const payload = collectAll();
+      const requestVersion = notifyEditVersion;
+      let editedDuringSave = false;
+      notifyActionPending = true;
+      setNotifyConflicts(true, 'save');
+      const task = runAsyncAction(btn, {
+        idleText: '保存全部渠道',
+        pendingText: '保存中…',
+        successText: '✓ 已保存',
+        isCurrent: () => adminRunIsCurrent(ctx),
+        action: () => api('/api/admin/notify', { method: 'PUT', body: { channels: payload } }),
+        onSuccess: (resp) => {
+          editedDuringSave = notifyEditVersion !== requestVersion;
+          applyResponse(resp, editedDuringSave);
+        },
+        successMessage: () => editedDuringSave ? '通知设置已保存；保存期间的新输入尚未保存' : '通知设置已保存',
+        successAnnouncement: () => editedDuringSave ? '通知设置已保存；新输入尚未保存' : '通知设置已保存',
+      });
+      trackAdminPending('notify', task);
+      task.finally(() => {
+        if (!adminRunIsCurrent(ctx)) return;
+        notifyActionPending = false;
+        setNotifyConflicts(false, 'save');
+      });
     };
     $('notifyCancelBtn').onclick = () => {
+      if (notifyActionPending || hasAdminPending('notify')) return;
       channels.forEach((ch) => { drafts[ch.id] = { ...serverDrafts[ch.id] }; });
       writeFormFrom(active);
       renderCards();
@@ -2840,38 +3243,84 @@ async function renderAdminNotify(ctx = currentAdminRun) {
       toast('已恢复到上次保存的配置');
     };
     $('notifyDeleteBtn').onclick = async () => {
+      const btn = $('notifyDeleteBtn');
+      if ((btn.__asyncState && btn.__asyncState.busy) || btn.__confirming || notifyActionPending || hasAdminPending('notify')) return;
       const ch = channels.find((item) => item.id === active);
-      if (!(await confirmBox('清除通知渠道', `将清除「${ch.title}」的地址、密钥并停用该渠道，其他渠道的配置和启停状态会保留。确定继续吗？`, '清除'))) return;
+      btn.__confirming = true;
+      let confirmed = false;
       try {
-        const resp = await api('/api/admin/notify', { method: 'DELETE', body: { provider: active } });
-        applyResponse(resp);
-        toast('通知渠道已清除');
-      } catch (e) { toast(e.message, 'error'); }
+        confirmed = await confirmBox('清除通知渠道', `将清除「${ch.title}」的地址、密钥并停用该渠道，其他渠道的配置和启停状态会保留。确定继续吗？`, '清除');
+      } finally { btn.__confirming = false; }
+      if (!confirmed || notifyActionPending || hasAdminPending('notify')) return;
+      const provider = active;
+      notifyActionPending = true;
+      setNotifyConflicts(true, 'delete');
+      const task = runAsyncAction(btn, {
+        idleText: '清除此渠道',
+        pendingText: '清除中…',
+        successText: '✓ 已清除',
+        isCurrent: () => adminRunIsCurrent(ctx),
+        action: () => api('/api/admin/notify', { method: 'DELETE', body: { provider } }),
+        onSuccess: (resp) => { applyDeleteResponse(resp, provider); },
+        successMessage: '通知渠道已清除',
+        successAnnouncement: '通知渠道已清除',
+      });
+      trackAdminPending('notify', task);
+      task.finally(() => {
+        if (!adminRunIsCurrent(ctx)) return;
+        notifyActionPending = false;
+        setNotifyConflicts(false, 'delete');
+      });
     };
-    $('notifyTestBtn').onclick = async () => {
+    $('notifyTestBtn').onclick = () => {
       const btn = $('notifyTestBtn');
-      btn.disabled = true;
-      try {
-        readFormInto(active);
-        await api('/api/admin/notify/test', { method: 'POST', body: { channel: { ...drafts[active], provider: active, name: drafts[active].name || defaults[active] } } });
-        toast('当前渠道测试通知已发送，请检查接收端');
-      } catch (e) { toast(e.message, 'error'); }
-      finally { btn.disabled = false; }
+      if (btn.__asyncState && btn.__asyncState.busy) return;
+      readFormInto(active);
+      const provider = active;
+      const targetName = drafts[provider].name || defaults[provider] || (channels.find((ch) => ch.id === provider) || {}).title || provider;
+      const channelPayload = { ...drafts[provider], provider, name: drafts[provider].name || defaults[provider] };
+      runAsyncAction(btn, {
+        idleText: '测试当前渠道',
+        pendingText: '发送中…',
+        successText: '✓ 已发送',
+        isCurrent: () => adminRunIsCurrent(ctx),
+        action: () => api('/api/admin/notify/test', { method: 'POST', body: { channel: channelPayload } }),
+        successMessage: `当前渠道「${targetName}」测试通知已发送，请检查接收端`,
+        successAnnouncement: `当前渠道「${targetName}」测试通知已发送`,
+        errorMessage: (err) => `测试「${targetName}」失败：${err && err.message ? err.message : '未知错误'}`,
+      });
     };
-    $('notifyTestAllBtn').onclick = async () => {
+    $('notifyTestAllBtn').onclick = () => {
       const btn = $('notifyTestAllBtn');
-      btn.disabled = true;
-      try {
-        readFormInto(active);
-        const results = await Promise.allSettled(channels.filter((ch) => drafts[ch.id].enabled).map(async (ch) => {
-          return api('/api/admin/notify/test', { method: 'POST', body: { channel: { ...drafts[ch.id], provider: ch.id, name: drafts[ch.id].name || defaults[ch.id] } } });
-        }));
-        const failed = results.filter((r) => r.status === 'rejected');
-        if (!results.length) { toast('没有已启用的通知渠道', 'warn'); return; }
-        if (failed.length) toast(`${failed.length} 个渠道的测试通知发送失败：${failed[0].reason.message}`, 'error', 5200);
-        else toast('已向所有已启用渠道发送测试通知');
-      } catch (e) { toast(e.message, 'error'); }
-      finally { btn.disabled = false; }
+      if (btn.__asyncState && btn.__asyncState.busy) return;
+      readFormInto(active);
+      const payloads = channels.filter((ch) => drafts[ch.id].enabled).map((ch) => ({ ...drafts[ch.id], provider: ch.id, name: drafts[ch.id].name || defaults[ch.id] }));
+      if (!payloads.length) {
+        toast('没有已启用的通知渠道', 'warn');
+        announce('没有已启用的通知渠道');
+        return;
+      }
+      runAsyncAction(btn, {
+        idleText: '测试全部已启用',
+        pendingText: '发送中…',
+        successText: '✓ 已发送',
+        isCurrent: () => adminRunIsCurrent(ctx),
+        action: async () => {
+          const results = await Promise.all(payloads.map((channel) => (
+            api('/api/admin/notify/test', { method: 'POST', body: { channel } })
+              .then(() => ({ channel, ok: true }), (err) => ({ channel, ok: false, err }))
+          )));
+          const failed = results.filter((r) => !r.ok);
+          if (failed.length) {
+            const names = failed.map((r) => r.channel.name || r.channel.provider).join('、');
+            const reason = failed[0].err && failed[0].err.message ? failed[0].err.message : '未知错误';
+            throw new Error(`${failed.length} 个渠道的测试通知发送失败（${names}）：${reason}`);
+          }
+          return results;
+        },
+        successMessage: '已向所有已启用渠道发送测试通知',
+        successAnnouncement: '已向所有已启用渠道发送测试通知',
+      });
     };
   } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
@@ -2940,7 +3389,7 @@ function bindBackupSettingsEditor(root, settings, ctx) {
   };
   apply(settings);
   saveBtn.onclick = async () => {
-    if (backupSettingsSavePromise) return;
+    if (backupSettingsSavePromise || saveBtn.disabled) return;
     const rawInterval = intervalInput.value.trim();
     const rawKeep = keepInput.value.trim();
     if (!rawInterval) {
@@ -2982,6 +3431,8 @@ function bindBackupSettingsEditor(root, settings, ctx) {
     keepInput.disabled = true;
     saveBtn.disabled = true;
     saveBtn.textContent = '保存中…';
+    saveBtn.classList.add('is-busy');
+    saveBtn.setAttribute('aria-busy', 'true');
     const request = api('/api/admin/backup-settings', {
       method: 'PUT',
       body: { interval_seconds: intervalSeconds, keep },
@@ -2989,26 +3440,59 @@ function bindBackupSettingsEditor(root, settings, ctx) {
     backupSettingsSavePromise = request;
     try {
       const saved = await request;
-      if (adminRunIsCurrent(ctx) && saveBtn.isConnected) apply(saved);
-      toast('备份策略已保存并生效');
-    } catch (err) {
-      toast(err.message, 'error');
-    } finally {
       if (backupSettingsSavePromise === request) backupSettingsSavePromise = null;
-      if (saveBtn.isConnected) {
+      if (!adminRunIsCurrent(ctx) || saveBtn.isConnected === false) return;
+      apply(saved);
+      saveBtn.classList.remove('is-busy');
+      saveBtn.classList.add('is-complete');
+      saveBtn.removeAttribute('aria-busy');
+      saveBtn.textContent = '✓ 已保存';
+      toast('备份策略已保存并生效');
+      announce('备份策略已保存并生效');
+      setTimeout(() => {
+        if (!adminRunIsCurrent(ctx) || saveBtn.isConnected === false) return;
         intervalInput.disabled = false;
         unitSelect.disabled = false;
         keepInput.disabled = false;
         saveBtn.disabled = false;
         saveBtn.textContent = '保存';
-      }
+        saveBtn.classList.remove('is-complete');
+      }, 1500);
+    } catch (err) {
+      if (backupSettingsSavePromise === request) backupSettingsSavePromise = null;
+      if (!adminRunIsCurrent(ctx) || saveBtn.isConnected === false) return;
+      intervalInput.disabled = false;
+      unitSelect.disabled = false;
+      keepInput.disabled = false;
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存';
+      saveBtn.classList.remove('is-busy', 'is-complete');
+      saveBtn.removeAttribute('aria-busy');
+      toast(err.message, 'error');
+      announce(err.message);
     }
   };
+}
+
+function backupRowsHTML(backups) {
+  return backups.map((b) => `<tr>
+    <td><strong>${esc(b.name)}</strong></td>
+    <td>${formatBytes(b.size_bytes)}</td>
+    <td>${formatDateFull(b.created_at)}</td>
+    <td style="text-align:right;white-space:nowrap">
+      <a class="btn ghost sm" href="/api/admin/backups/${encodeURIComponent(b.name)}/download" download>下载</a>
+      <button class="btn ghost sm" data-verify-bk="${esc(b.name)}">校验</button>
+      <button class="btn subtle sm" data-restore-bk="${esc(b.name)}">恢复</button>
+      <button class="btn danger sm" data-del-bk="${esc(b.name)}">删除</button>
+    </td>
+  </tr>`).join('') || '<tr><td colspan="4" class="muted">还没有备份文件，点击右上角立即备份</td></tr>';
 }
 
 async function renderAdminBackups(ctx = currentAdminRun) {
   try {
     await waitForPendingBackupSettingsSave();
+    await waitForAdminPending(['backupCreate']);
+    if (!adminRunIsCurrent(ctx)) return;
     const [backups, backupSettings] = await Promise.all([
       api('/api/admin/backups'),
       api('/api/admin/backup-settings'),
@@ -3033,53 +3517,71 @@ async function renderAdminBackups(ctx = currentAdminRun) {
         </div>
         <div class="table-wrap"><table class="data-table keep-table">
           <thead><tr><th>备份文件</th><th>大小</th><th>创建时间</th><th style="text-align:right">操作</th></tr></thead>
-          <tbody>${backups.map((b) => `<tr>
-            <td><strong>${esc(b.name)}</strong></td>
-            <td>${formatBytes(b.size_bytes)}</td>
-            <td>${formatDateFull(b.created_at)}</td>
-            <td style="text-align:right;white-space:nowrap">
-              <a class="btn ghost sm" href="/api/admin/backups/${encodeURIComponent(b.name)}/download" download>下载</a>
-              <button class="btn ghost sm" data-verify-bk="${esc(b.name)}">校验</button>
-              <button class="btn subtle sm" data-restore-bk="${esc(b.name)}">恢复</button>
-              <button class="btn danger sm" data-del-bk="${esc(b.name)}">删除</button>
-            </td>
-          </tr>`).join('') || '<tr><td colspan="4" class="muted">还没有备份文件，点击右上角立即备份</td></tr>'}</tbody>
+          <tbody id="backupListBody">${backupRowsHTML(backups)}</tbody>
         </table></div>
       </div>`;
-    bindBackupSettingsEditor($('adminContent'), backupSettings, ctx);
-    $('admBackupNowBtn').onclick = async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      btn.textContent = '正在备份…';
-      try { await api('/api/admin/backups', { method: 'POST' }); toast('备份创建成功'); reloadAdminTab('backups'); }
-      catch (err) { toast(err.message, 'error'); btn.disabled = false; btn.textContent = '立即创建备份'; }
+    const bindBackupRowActions = () => {
+      const body = $('backupListBody');
+      if (!body) return;
+      body.querySelectorAll('[data-verify-bk]').forEach((btn) => {
+        btn.onclick = async () => {
+          try {
+            const r = await api(`/api/admin/backups/${encodeURIComponent(btn.dataset.verifyBk)}/verify`, { method: 'POST' });
+            toast(`完整性校验通过（${r.files} 个文件）`);
+          } catch (e) { toast(e.message, 'error', 6000); }
+        };
+      });
+      body.querySelectorAll('[data-restore-bk]').forEach((btn) => {
+        btn.onclick = async () => {
+          const name = btn.dataset.restoreBk;
+          if (!(await confirmBox('确认恢复备份', `将校验并合并/覆盖备份 ${name} 中的账号配置和邮件文件，并重建索引。\n确定继续吗？`, '开始恢复'))) return;
+          toast('正在恢复备份，请稍候…', 'info', 60000);
+          try {
+            const r = await api(`/api/admin/backups/${encodeURIComponent(name)}/restore`, { method: 'POST' });
+            toast(`恢复完成：恢复 ${r.restored_files} 个文件（新增索引 ${r.indexed_messages}，更新 ${r.updated_messages}，无需更新 ${r.unchanged_messages}，跳过 ${r.skipped_files}，恢复失败 ${r.failed_files}，索引失败 ${r.index_failures}）`, 'success', 8000);
+          } catch (e) { toast(e.message, 'error', 6000); }
+        };
+      });
+      body.querySelectorAll('[data-del-bk]').forEach((btn) => {
+        btn.onclick = async () => {
+          if (!(await confirmBox('删除备份文件', '确定删除备份 ' + btn.dataset.delBk + ' 吗？', '删除'))) return;
+          try { await api('/api/admin/backups/' + encodeURIComponent(btn.dataset.delBk), { method: 'DELETE' }); toast('备份已删除'); reloadAdminTab('backups'); }
+          catch (e) { toast(e.message, 'error'); }
+        };
+      });
     };
-    document.querySelectorAll('[data-verify-bk]').forEach((btn) => {
-      btn.onclick = async () => {
-        try {
-          const r = await api(`/api/admin/backups/${encodeURIComponent(btn.dataset.verifyBk)}/verify`, { method: 'POST' });
-          toast(`完整性校验通过（${r.files} 个文件）`);
-        } catch (e) { toast(e.message, 'error', 6000); }
-      };
-    });
-    document.querySelectorAll('[data-restore-bk]').forEach((btn) => {
-      btn.onclick = async () => {
-        const name = btn.dataset.restoreBk;
-        if (!(await confirmBox('确认恢复备份', `将校验并合并/覆盖备份 ${name} 中的账号配置和邮件文件，并重建索引。\n确定继续吗？`, '开始恢复'))) return;
-        toast('正在恢复备份，请稍候…', 'info', 60000);
-        try {
-          const r = await api(`/api/admin/backups/${encodeURIComponent(name)}/restore`, { method: 'POST' });
-          toast(`恢复完成：恢复 ${r.restored_files} 个文件（新增索引 ${r.indexed_messages}，更新 ${r.updated_messages}，无需更新 ${r.unchanged_messages}，跳过 ${r.skipped_files}，恢复失败 ${r.failed_files}，索引失败 ${r.index_failures}）`, 'success', 8000);
-        } catch (e) { toast(e.message, 'error', 6000); }
-      };
-    });
-    document.querySelectorAll('[data-del-bk]').forEach((btn) => {
-      btn.onclick = async () => {
-        if (!(await confirmBox('删除备份文件', '确定删除备份 ' + btn.dataset.delBk + ' 吗？', '删除'))) return;
-        try { await api('/api/admin/backups/' + encodeURIComponent(btn.dataset.delBk), { method: 'DELETE' }); toast('备份已删除'); reloadAdminTab('backups'); }
-        catch (e) { toast(e.message, 'error'); }
-      };
-    });
+    bindBackupSettingsEditor($('adminContent'), backupSettings, ctx);
+    bindBackupRowActions();
+    const refreshBackupList = async () => {
+      const list = await api('/api/admin/backups');
+      if (!adminRunIsCurrent(ctx)) return;
+      const body = $('backupListBody');
+      if (body) {
+        body.innerHTML = backupRowsHTML(Array.isArray(list) ? list : []);
+        bindBackupRowActions();
+      }
+      if (typeof applyAdminTableLabels === 'function') applyAdminTableLabels($('adminContent'));
+    };
+    $('admBackupNowBtn').onclick = (e) => {
+      const btn = e && e.currentTarget ? e.currentTarget : $('admBackupNowBtn');
+      if ((btn.__asyncState && btn.__asyncState.busy) || hasAdminPending('backupCreate')) return;
+      const task = runAsyncAction(btn, {
+        idleText: '立即创建备份',
+        pendingText: '正在备份…',
+        successText: '✓ 已备份',
+        isCurrent: () => adminRunIsCurrent(ctx),
+        action: () => api('/api/admin/backups', { method: 'POST' }),
+        successMessage: '备份创建成功',
+        successAnnouncement: '备份创建成功',
+        onSuccess: () => {
+          const refresh = refreshBackupList().catch((err) => {
+            if (adminRunIsCurrent(ctx)) toast(err.message, 'error');
+          });
+          trackAdminPending('backupCreate', refresh);
+        },
+      });
+      trackAdminPending('backupCreate', task);
+    };
   } catch (e) { if (adminRunIsCurrent(ctx)) adminErr(e); }
 }
 
