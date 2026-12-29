@@ -33,7 +33,7 @@ func createSyncBounceJob(t *testing.T, ctx context.Context, db *store.DB, sender
 	}
 	claimed := claimSyncJob(t, ctx, db, id)
 	if err := db.UpdateQueueResult(ctx, id, claimed.ClaimToken, store.QueueResult{
-		Recipients: []string{}, Attempts: 10, Done: true, Outcome: "failed", HadPermanentFailure: true,
+		Recipients: []string{"failed@example.net"}, Attempts: 10, Done: true, Outcome: "failed", HadPermanentFailure: true,
 		AttemptFailures: []store.RecipientFailure{{Recipient: "failed@example.net", Reason: "550 no user", Permanent: true}},
 		OriginalSubject: "sync crash", OriginalMessageID: "<sync-crash@example.net>",
 	}); err != nil {
