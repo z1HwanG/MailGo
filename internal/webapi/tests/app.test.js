@@ -144,5 +144,11 @@ function harness(fetchImpl) {
   await new Promise((r) => setTimeout(r, 10));
   assert.strictEqual(fwd.calls.compose.length, 1, 'stale forward attachments must not overwrite new compose');
 
+  const vh = harness();
+  vh.sb.api = async (path) => (path === '/api/version' ? { version: '0.0.10' } : {});
+  await vh.sb.loadVersion();
+  assert.strictEqual(vh.$('appVersion').textContent, 'v0.0.10');
+  assert.strictEqual(vh.$('loginVersion').textContent, 'v0.0.10');
+
   console.log('Webmail source regression tests passed');
 })().catch((err) => { console.error(err); process.exit(1); });

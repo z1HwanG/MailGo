@@ -368,6 +368,16 @@ function showApp() {
   });
 }
 
+async function loadVersion() {
+  try {
+    const data = await api('/api/version');
+    const raw = data && data.version ? String(data.version).trim() : '';
+    const text = raw ? (raw.startsWith('v') ? raw : 'v' + raw) : '';
+    if ($('loginVersion')) $('loginVersion').textContent = text;
+    if ($('appVersion')) $('appVersion').textContent = text;
+  } catch (_) {}
+}
+
 async function refreshMe(knownMe) {
   const me = knownMe || await api('/api/me');
   state.email = me.email;
@@ -2943,6 +2953,7 @@ setInterval(() => {
 }, 45000);
 
 hydrateIcons();
+loadVersion();
 api('/api/me').then(async (me) => {
   Object.assign(state, { email: me.email, isAdmin: me.is_admin });
   await refreshMe(me);

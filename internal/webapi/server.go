@@ -35,6 +35,7 @@ import (
 	"github.com/z1HwanG/MailGo/internal/notify"
 	"github.com/z1HwanG/MailGo/internal/smtpsrv"
 	"github.com/z1HwanG/MailGo/internal/store"
+	"github.com/z1HwanG/MailGo/internal/version"
 )
 
 //go:embed static/*
@@ -92,6 +93,9 @@ func New(cfg config.Config, db *store.DB, mail *maildir.Store, backups *backup.S
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"version": version.Version})
+	})
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/register", s.register)
 	mux.HandleFunc("GET /api/registration/options", s.registrationOptions)

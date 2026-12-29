@@ -34,6 +34,19 @@ func TestStaticPagesAndAuthGuard(t *testing.T) {
 	}
 }
 
+func TestVersionEndpoint(t *testing.T) {
+	s := &Server{sess: newSessions()}
+	req := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/version status = %d", rec.Code)
+	}
+	if got := rec.Body.String(); !strings.Contains(got, `"version"`) {
+		t.Fatalf("GET /api/version body = %q", got)
+	}
+}
+
 func TestBuildOutboundMessageWithAttachments(t *testing.T) {
 	attachments := []outAttachment{
 		{Filename: "测试 文件.txt", ContentType: "text/plain", Data: []byte("attachment text\n")},

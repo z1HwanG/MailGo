@@ -5,6 +5,9 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ## [Unreleased]
 
+### Added
+- **Webmail version display**: the running MailGO version is injected into the binary at build time, exposed at `GET /api/version`, and shown in the login footer and sidebar.
+
 ## [0.0.10] - 2026-12-28
 
 ### Changed
