@@ -181,6 +181,7 @@ html[data-theme="dark"] .login-card { background: transparent; }
 .error-msg { color: var(--danger); font-size: 12.5px; line-height: 1.45; margin-top: 10px; min-height: 38px; overflow-wrap: anywhere; }
 #registerHint { margin: 2px 0 10px; min-height: 18px; }
 .login-foot { text-align: center; }
+.version-label { text-align: center; padding: 6px 2px 0; font-size: 11px; opacity: .7; letter-spacing: .2px; }
 .login-tabs { display: flex; gap: 4px; margin-bottom: 22px; background: var(--surface-3); padding: 4px; border-radius: 14px; box-shadow: inset 0 1px 3px rgba(20, 40, 90, .08); }
 .login-tab { flex: 1; border: 1px solid transparent; background: transparent; padding: 9px 10px; border-radius: 10px; cursor: pointer; font: inherit; color: var(--muted); font-weight: 600; transition: all .2s; }
 .login-tab.active { background: var(--glass-strong); color: var(--text); border-color: var(--glass-edge); box-shadow: 0 4px 14px rgba(20, 40, 90, .1); }
