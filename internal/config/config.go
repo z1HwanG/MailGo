@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -43,6 +44,16 @@ type Config struct {
 	BackupUploadCommand string
 	BackupUploadTimeout time.Duration
 	SendLimitPerHour    int
+
+	// TLSCertNotAfter is populated from the leaf certificate loaded by main at startup.
+	TLSCertNotAfter         time.Time
+	OpsAlertsEnabled        bool
+	OpsAlertQueuePending    int
+	OpsAlertQueueOldest     time.Duration
+	OpsAlertDiskFreePercent float64
+	OpsAlertCertDays        int
+	OpsAlertBackupFailure   bool
+	OpsAlertCooldown        time.Duration
 }
 
 func env(key, fallback string) string {
@@ -82,6 +93,34 @@ func Load() (Config, error) {
 	if err != nil || sendLimit < 0 {
 		return Config{}, fmt.Errorf("invalid SEND_LIMIT_PER_HOUR")
 	}
+	queuePendingThreshold, err := strconv.Atoi(env("OPS_ALERT_QUEUE_PENDING", "100"))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid OPS_ALERT_QUEUE_PENDING")
+	}
+	queueOldestThreshold, err := time.ParseDuration(env("OPS_ALERT_QUEUE_OLDEST", "30m"))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid OPS_ALERT_QUEUE_OLDEST")
+	}
+	diskFreeThreshold, err := strconv.ParseFloat(env("OPS_ALERT_DISK_FREE_PERCENT", "10"), 64)
+	if err != nil || math.IsNaN(diskFreeThreshold) || math.IsInf(diskFreeThreshold, 0) || diskFreeThreshold > 100 {
+		return Config{}, fmt.Errorf("invalid OPS_ALERT_DISK_FREE_PERCENT")
+	}
+	certDaysThreshold, err := strconv.Atoi(env("OPS_ALERT_CERT_DAYS", "14"))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid OPS_ALERT_CERT_DAYS")
+	}
+	opsAlertsEnabled, err := strconv.ParseBool(env("OPS_ALERTS_ENABLED", "false"))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid OPS_ALERTS_ENABLED")
+	}
+	opsAlertBackupFailure, err := strconv.ParseBool(env("OPS_ALERT_BACKUP_FAILURE", "true"))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid OPS_ALERT_BACKUP_FAILURE")
+	}
+	opsAlertCooldown, err := time.ParseDuration(env("OPS_ALERT_COOLDOWN", "1h"))
+	if err != nil || opsAlertCooldown <= 0 {
+		return Config{}, fmt.Errorf("invalid OPS_ALERT_COOLDOWN")
+	}
 	adminTokens := splitCSV(env("ADMIN_TOKEN", ""))
 	adminAllowIPs, err := parseIPPrefixes(env("ADMIN_ALLOW_IPS", ""))
 	if err != nil {
@@ -92,36 +131,43 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("invalid TRUSTED_PROXY_CIDRS: %w", err)
 	}
 	cfg := Config{
-		Hostname:            env("MAIL_HOSTNAME", "mail.localhost"),
-		DataDir:             env("DATA_DIR", "/data"),
-		MaildirRoot:         env("MAILDIR_ROOT", "/data/maildir"),
-		BackupDir:           env("BACKUP_DIR", "/data/backups"),
-		DatabaseURL:         env("DATABASE_URL", ""),
-		RedisURL:            env("REDIS_URL", ""),
-		HTTPAddr:            env("HTTP_ADDR", ":8080"),
-		SMTPAddr:            env("SMTP_ADDR", ":25"),
-		SubmissionAddr:      env("SUBMISSION_ADDR", ":587"),
-		IMAPAddr:            env("IMAP_ADDR", ":143"),
-		IMAPSAddr:           env("IMAPS_ADDR", ":993"),
-		TLSCertPath:         env("TLS_CERT_PATH", ""),
-		TLSKeyPath:          env("TLS_KEY_PATH", ""),
-		DKIMKeyPath:         env("DKIM_PRIVATE_KEY_PATH", ""),
-		DKIMSelector:        env("DKIM_SELECTOR", "default"),
-		DKIMDomain:          env("DKIM_DOMAIN", ""),
-		AdminToken:          env("ADMIN_TOKEN", ""),
-		AdminTokens:         adminTokens,
-		AdminAllowIPs:       adminAllowIPs,
-		TrustedProxies:      trustedProxies,
-		RelayHost:           env("RELAY_HOST", ""),
-		RelayPort:           relayPort,
-		RelayUsername:       env("RELAY_USERNAME", ""),
-		RelayPassword:       env("RELAY_PASSWORD", ""),
-		BackupInterval:      backupInterval,
-		BackupKeep:          backupKeep,
-		BackupEncryptionKey: backupEncryptionKey,
-		BackupUploadCommand: backupUploadCommand,
-		BackupUploadTimeout: backupUploadTimeout,
-		SendLimitPerHour:    sendLimit,
+		Hostname:                env("MAIL_HOSTNAME", "mail.localhost"),
+		DataDir:                 env("DATA_DIR", "/data"),
+		MaildirRoot:             env("MAILDIR_ROOT", "/data/maildir"),
+		BackupDir:               env("BACKUP_DIR", "/data/backups"),
+		DatabaseURL:             env("DATABASE_URL", ""),
+		RedisURL:                env("REDIS_URL", ""),
+		HTTPAddr:                env("HTTP_ADDR", ":8080"),
+		SMTPAddr:                env("SMTP_ADDR", ":25"),
+		SubmissionAddr:          env("SUBMISSION_ADDR", ":587"),
+		IMAPAddr:                env("IMAP_ADDR", ":143"),
+		IMAPSAddr:               env("IMAPS_ADDR", ":993"),
+		TLSCertPath:             env("TLS_CERT_PATH", ""),
+		TLSKeyPath:              env("TLS_KEY_PATH", ""),
+		DKIMKeyPath:             env("DKIM_PRIVATE_KEY_PATH", ""),
+		DKIMSelector:            env("DKIM_SELECTOR", "default"),
+		DKIMDomain:              env("DKIM_DOMAIN", ""),
+		AdminToken:              env("ADMIN_TOKEN", ""),
+		AdminTokens:             adminTokens,
+		AdminAllowIPs:           adminAllowIPs,
+		TrustedProxies:          trustedProxies,
+		RelayHost:               env("RELAY_HOST", ""),
+		RelayPort:               relayPort,
+		RelayUsername:           env("RELAY_USERNAME", ""),
+		RelayPassword:           env("RELAY_PASSWORD", ""),
+		BackupInterval:          backupInterval,
+		BackupKeep:              backupKeep,
+		BackupEncryptionKey:     backupEncryptionKey,
+		BackupUploadCommand:     backupUploadCommand,
+		BackupUploadTimeout:     backupUploadTimeout,
+		SendLimitPerHour:        sendLimit,
+		OpsAlertsEnabled:        opsAlertsEnabled,
+		OpsAlertQueuePending:    queuePendingThreshold,
+		OpsAlertQueueOldest:     queueOldestThreshold,
+		OpsAlertDiskFreePercent: diskFreeThreshold,
+		OpsAlertCertDays:        certDaysThreshold,
+		OpsAlertBackupFailure:   opsAlertBackupFailure,
+		OpsAlertCooldown:        opsAlertCooldown,
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")

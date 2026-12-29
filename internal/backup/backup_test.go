@@ -408,13 +408,7 @@ func TestCreateCancellationCleansPartialArchive(t *testing.T) {
 	if _, err := svc.Create(ctx); err == nil || !strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("canceled create error = %v, want context canceled", err)
 	}
-	entries, err := os.ReadDir(backupDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("canceled backup left files behind: %v", entries)
-	}
+	assertOnlyOpsStatusSidecar(t, backupDir)
 
 	alreadyCanceled, stop := context.WithCancel(context.Background())
 	stop()
@@ -431,9 +425,7 @@ func TestCreateCancellationCleansPartialArchive(t *testing.T) {
 	if _, err := encSvc.Create(encCtx); err == nil || !strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("canceled encrypted create error = %v", err)
 	}
-	if entries, err := os.ReadDir(encryptedDir); err != nil || len(entries) != 0 {
-		t.Fatalf("canceled encrypted backup left files behind: %v, %v", entries, err)
-	}
+	assertOnlyOpsStatusSidecar(t, encryptedDir)
 }
 
 type overlapExporter struct {
@@ -675,13 +667,7 @@ func TestCreateFailsWhenMaildirRootMissing(t *testing.T) {
 	if _, err := svc.Create(context.Background()); err == nil {
 		t.Fatal("create should fail when the Maildir root is missing")
 	}
-	entries, err := os.ReadDir(backupDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("failed backup left files behind: %v", entries)
-	}
+	assertOnlyOpsStatusSidecar(t, backupDir)
 }
 
 func TestVerifyRejectsMissingAndUnexpectedEntries(t *testing.T) {

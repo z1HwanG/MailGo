@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"log"
 	"net/http"
 	"os"
@@ -77,6 +78,14 @@ func runServer() {
 		if cerr != nil {
 			log.Fatalf("load TLS cert/key: %v", cerr)
 		}
+		leaf := cert.Leaf
+		if leaf == nil && len(cert.Certificate) > 0 {
+			leaf, cerr = x509.ParseCertificate(cert.Certificate[0])
+		}
+		if leaf == nil {
+			log.Fatalf("load TLS cert/key: missing leaf certificate")
+		}
+		cfg.TLSCertNotAfter = leaf.NotAfter
 		tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	}
 	fallbackSigner, derr := dkim.LoadSigner(cfg.DKIMKeyPath, cfg.DKIMDomain, cfg.DKIMSelector)
@@ -116,7 +125,9 @@ func runServer() {
 	worker.EnableLocalDelivery(mail, notify.New(db))
 	go worker.Run(ctx)
 	inject.Notify = worker.Notify
-	webHandler := webapi.New(cfg, db, mail, backups, inject, signer).Handler()
+	webApp := webapi.New(cfg, db, mail, backups, inject, signer)
+	go webApp.StartOpsAlerts(ctx)
+	webHandler := webApp.Handler()
 	bootEmail := os.Getenv("BOOTSTRAP_ADMIN_EMAIL")
 	bootPass := os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")
 	bootResult, err := db.EnsureBootstrapAdmin(ctx, bootEmail, bootPass)

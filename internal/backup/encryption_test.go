@@ -54,6 +54,32 @@ func runUploadHookHelper() int {
 	case "remove_archive":
 		_ = os.Remove(archivePath)
 		return 0
+	case "ops_race":
+		lockPath := os.Getenv("BACKUP_UPLOAD_HELPER_LOCK")
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_ = f.Close()
+			_ = os.WriteFile(os.Getenv("BACKUP_UPLOAD_HELPER_START"), []byte("started"), 0o600)
+			releasePath := os.Getenv("BACKUP_UPLOAD_HELPER_RELEASE")
+			deadline := time.Now().Add(15 * time.Second)
+			for {
+				if _, statErr := os.Stat(releasePath); statErr == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					return 9
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if os.Getenv("BACKUP_UPLOAD_HELPER_A_RESULT") == "fail" {
+				return 3
+			}
+			return 0
+		}
+		if os.Getenv("BACKUP_UPLOAD_HELPER_B_MODE") == "fail" {
+			return 3
+		}
+		return 0
 	case "encrypted":
 		if !strings.HasSuffix(archivePath, EncryptedArchiveSuffix) {
 			return 6
@@ -119,8 +145,8 @@ func TestEncryptedBackupRoundTripStreamsAndRestores(t *testing.T) {
 	if bytes.Contains(raw, []byte("top-secret-marker")) || bytes.Contains(raw, []byte("alice@example.com")) {
 		t.Fatal("encrypted archive contains plaintext content")
 	}
-	if entries, err := filepath.Glob(filepath.Join(svc.Dir, "*")); err != nil || len(entries) != 2 {
-		t.Fatalf("backup dir entries = %v, err=%v; want archive + upload status only", entries, err)
+	if entries, err := filepath.Glob(filepath.Join(svc.Dir, "*")); err != nil || len(entries) != 3 {
+		t.Fatalf("backup dir entries = %v, err=%v; want archive + upload status + ops status", entries, err)
 	}
 
 	m, err := svc.Verify(info.Name)

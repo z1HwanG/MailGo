@@ -114,10 +114,7 @@ func TestCreateFailsExplicitlyOnIndexCheckErrorOrMissingChecker(t *testing.T) {
 			if _, err := svc.Create(context.Background()); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("Create error = %v, want containing %q", err, tc.wantErr)
 			}
-			entries, err := os.ReadDir(backupDir)
-			if err != nil || len(entries) != 0 {
-				t.Fatalf("failed backup left archive files: %d err=%v", len(entries), err)
-			}
+			assertOnlyOpsStatusSidecar(t, backupDir)
 		})
 	}
 }

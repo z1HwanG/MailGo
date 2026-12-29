@@ -517,9 +517,18 @@ func (n *Notifier) notifyNewMail(ctx context.Context, mail NewMail) error {
 }
 
 func (n *Notifier) sendAll(ctx context.Context, channels []Config, title, body string, extra map[string]any) error {
+	_, err := n.sendAllCount(ctx, channels, title, body, extra)
+	return err
+}
+
+// sendAllCount keeps the bounded parallel dispatch and error aggregation of sendAll
+// while also reporting how many channels actually succeeded. Operational alerts need
+// that count to distinguish partial delivery from complete failure.
+func (n *Notifier) sendAllCount(ctx context.Context, channels []Config, title, body string, extra map[string]any) (int, error) {
 	if len(channels) == 0 {
-		return nil
+		return 0, nil
 	}
+	succeeded := make([]bool, len(channels))
 	errs := make([]error, len(channels))
 	var wg sync.WaitGroup
 	for i, cfg := range channels {
@@ -532,11 +541,19 @@ func (n *Notifier) sendAll(ctx context.Context, channels []Config, title, body s
 			}
 			if err := n.send(ctx, cfg, title, body, extra); err != nil {
 				errs[i] = fmt.Errorf("%s: %w", cfg.Provider, err)
+				return
 			}
+			succeeded[i] = true
 		}(i, cfg)
 	}
 	wg.Wait()
-	return errors.Join(errs...)
+	okCount := 0
+	for _, ok := range succeeded {
+		if ok {
+			okCount++
+		}
+	}
+	return okCount, errors.Join(errs...)
 }
 
 // SendTest sends a test notification with the currently configured provider.

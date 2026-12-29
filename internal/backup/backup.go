@@ -90,10 +90,11 @@ type Service struct {
 	UploadTimeout time.Duration
 	uploadEnv     []string
 
-	wakeMu   sync.Mutex
-	wake     chan struct{}
-	gateOnce sync.Once
-	gate     chan struct{}
+	wakeMu      sync.Mutex
+	wake        chan struct{}
+	gateOnce    sync.Once
+	gate        chan struct{}
+	opsStatusMu sync.Mutex
 }
 
 // Schedule controls automatic backup timing and retention.
@@ -149,14 +150,34 @@ func (s *Service) acquireGate(ctx context.Context) (func(), error) {
 // Concurrent manual and scheduled calls are serialized, Maildir tmp entries are skipped,
 // and files that vanish during the walk (concurrent delivery or flag rename) are ignored.
 func (s *Service) Create(ctx context.Context) (Info, error) {
+	return s.create(ctx, "manual")
+}
+
+func (s *Service) create(ctx context.Context, trigger string) (info Info, err error) {
+	if err := ctx.Err(); err != nil {
+		return Info{}, err
+	}
 	release, err := s.acquireGate(ctx)
 	if err != nil {
+		return Info{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		// Canceled while waiting for the gate: work never started, so keep prior status.
+		release()
 		return Info{}, err
 	}
 	gateReleased := false
 	defer func() {
 		if !gateReleased {
 			release()
+		}
+	}()
+	localRecorded := false
+	// LIFO order runs this local-failure record before releasing the gate, preserving
+	// local run order even when a failure is canceled or returned early.
+	defer func() {
+		if !localRecorded {
+			s.recordOpsLocalRun(trigger, info, err)
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -309,10 +330,17 @@ func (s *Service) Create(ctx context.Context) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
+	finalInfo := Info{Name: name, SizeBytes: st.Size(), CreatedAt: m.CreatedAt, Encrypted: encrypted}
+	// Persist local outcome inside gate execution order before releasing the gate; upload
+	// stays outside the gate and updates only its own matching archive summary later.
+	localSeq := s.recordOpsLocalRun(trigger, finalInfo, nil)
+	localRecorded = true
 	gateReleased = true
 	release()
 	uploadStatus := s.performUpload(name)
-	return Info{Name: name, SizeBytes: st.Size(), CreatedAt: m.CreatedAt, Encrypted: encrypted, Upload: uploadStatus}, nil
+	s.recordOpsUploadResult(localSeq, name, uploadStatus)
+	finalInfo.Upload = uploadStatus
+	return finalInfo, nil
 }
 
 func (s *Service) allocateBackupName(createdAt time.Time, encrypted bool) (string, error) {
@@ -587,7 +615,7 @@ func (s *Service) RunScheduler(ctx context.Context, provider ScheduleProvider) {
 			continue
 		}
 		createCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-		info, err := s.Create(createCtx)
+		info, err := s.create(createCtx, "scheduled")
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {

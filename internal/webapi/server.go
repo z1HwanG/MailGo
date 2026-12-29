@@ -57,6 +57,7 @@ type Server struct {
 	dns          dnsResolver
 	regLimiter   regLimiter
 	notifier     *notify.Notifier
+	opsAlerts    *opsAlertRunner
 	mailSync     maildirSyncGate
 	restoreMu    sync.Mutex
 	messageViews messageViewCache
@@ -83,17 +84,20 @@ func (g *maildirSyncGate) due(email string, interval time.Duration) bool {
 
 // New builds the web server.
 func New(cfg config.Config, db *store.DB, mail *maildir.Store, backups *backup.Service, inject *smtpsrv.Injector, dkimMgr *dkim.Manager) *Server {
-	return &Server{
+	s := &Server{
 		cfg: cfg, db: db, mail: mail, messages: mailstore.New(db, mail), backups: backups, inject: inject, sess: newSessions(),
 		dkim: dkimMgr, dns: net.DefaultResolver, notifier: notify.New(db),
 		messageViews: newMessageViewCache(messageViewCacheMaxEntries, messageViewCacheMaxBytes),
 	}
+	s.opsAlerts = newOpsAlertRunner(cfg, s.notifier, s.collectOpsSnapshot)
+	return s
 }
 
 // Handler wires all HTTP routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("GET /metrics", s.admin(s.opsMetrics))
 	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"version": version.Version})
 	})
