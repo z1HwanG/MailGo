@@ -36,10 +36,10 @@ Run static checks only — do not start a local web preview server or open headl
 - `gofmt -l .` (output must be empty)
 - `go vet ./...`
 - `go test -count=1 ./...`
-- `node --check internal/webapi/static/app.js`
-- `node internal/webapi/tests/app.test.js`
 - Linux cross-compile check: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (do not leave untracked binaries in the repo).
 - `git diff --check`
+
+Node.js is not required for the local L1 gate. When Node.js is available locally, `node --check internal/webapi/static/app.js` and `node internal/webapi/tests/app.test.js` may be run as optional extra checks; the GitHub Actions `test` job is the authoritative runner for both Node checks.
 
 ## Branch Model (Trunk-Based — No Permanent `dev`)
 
@@ -52,6 +52,7 @@ Run static checks only — do not start a local web preview server or open headl
 - **WIP=1 — one active PR at a time:** keep at most one active topic branch / open PR at a time ("submit one, verify one, merge one"). Do not open the next branch or PR until the current PR is merged or closed, `main` is synced to the private Gitea mirror, and L3 is green for that commit. Multiple open Issues are allowed as backlog.
 - Merge via **Squash Merge** on GitHub (`Closes #<issue>` in PR body auto-closes the linked issue). Branch commits inside a PR can be WIP; the squashed commit on `main` uses Conventional Commits (`feat(scope): ...`, `fix(scope): ...`).
 - GitHub repository settings: squash merge only, `Automatically delete head branches` enabled. `Dependabot` is enabled weekly for Go modules and GitHub Actions with `open-pull-requests-limit: 1` per ecosystem; GitHub Actions updates are grouped into a single PR while Go module updates stay ungrouped.
+- **Dependabot single-active-PR automation:** `.github/workflows/dependabot-wip.yml` runs daily and on manual dispatch to enforce WIP=1 across Dependabot PRs. It keeps the oldest open Dependabot-authored PR and comments in English then closes newer Dependabot PRs with branch deletion (explaining that WIP=1 keeps one active PR at a time and the newer PR is deferred). It does nothing for zero or one Dependabot PR and never touches human-authored PRs.
 - Line endings: `.gitattributes` forces `eol=lf` for shell scripts and text files (`*.ps1`/`*.bat` stay CRLF). Never commit CRLF shell scripts.
 
 ## Autonomous Execution, Merge Confirmation, and Release Confirmation
@@ -89,24 +90,28 @@ SSH to the production server via the alias recorded in local private notes (writ
 
 ## CI Workflows & Three Quality Gates
 
-Keep both workflow files in their respective directories — GitHub reads `.github/workflows/`, Gitea reads `.gitea/workflows/`:
+Keep the build workflow files in their respective directories — GitHub reads `.github/workflows/`, Gitea reads `.gitea/workflows/`:
 
 - **GitHub Actions** (`.github/workflows/build.yml`, `ubuntu-latest`):
-  - Job `test`: checks `gofmt -l .` (must be empty), `go vet ./...`, `go test -race -count=1 ./...`, runs the PostgreSQL-gated tests serially against an isolated test-only PostgreSQL service (`MAILGO_TEST_DATABASE_URL`, no production secrets), checks `node --check internal/webapi/static/app.js`, verifies JS/CSS references in `index.html` exist, and runs `node internal/webapi/tests/app.test.js`.
+  - Job `test`: checks `gofmt -l .` (must be empty), `go vet ./...`, `go test -race -count=1 ./...`, runs the PostgreSQL-gated tests serially against an isolated test-only PostgreSQL service (`MAILGO_TEST_DATABASE_URL`, no production secrets), checks `node --check internal/webapi/static/app.js`, verifies JS/CSS references in `index.html` exist, and runs `node internal/webapi/tests/app.test.js`. This job is the authoritative runner for both Node checks.
   - Job `build`: `needs: test`, runs with read-only `contents: read`, cross-compiles `mail-server-linux-amd64`, writes `checksums.txt` (SHA-256), uploads a per-SHA artifact (`retention-days: 14`).
   - Job `release`: `if: startsWith(github.ref, 'refs/tags/v')`, `needs: build`, sole job with `permissions: contents: write`. It rebuilds the release binary, validates the SemVer tag, and publishes an **immutable** GitHub Release named `$TAG_NAME` with `mail-server-linux-amd64`, `checksums.txt`, and release notes built from the tag's `CHANGELOG.md` section plus grouped commits (`-rc`/suffix tags become GitHub prereleases). It fails if the release already exists, the tag is invalid, or the changelog section is missing — **never delete and re-tag an existing release**.
   - `test`/`build` run on fork PRs with GitHub's read-only token and `persist-credentials: false`; only `release` has write permission and it only runs on `v*` tag pushes.
   - Branch push (`main`) and PRs do **not** publish any `latest` release anymore.
+- **Dependabot WIP workflow** (`.github/workflows/dependabot-wip.yml`):
+  - Triggered only by `schedule` (daily) and `workflow_dispatch`; never `pull_request`/`pull_request_target`.
+  - Job-level permissions are `contents: write` and `pull-requests: write` only (needed to comment, close, and delete branches of closed Dependabot PRs); it uses `GITHUB_TOKEN` via `gh`, needs no repository secrets, and uploads no artifacts.
+  - Keeps the oldest open Dependabot-authored PR (author login containing `dependabot`, case-insensitive), comments in English on each newer Dependabot PR explaining WIP=1 and the deferral, then closes those PRs with branch deletion. It never touches human-authored PRs.
 - **Gitea Actions** (`.gitea/workflows/build.yml`):
   - Job `build` **must use the self-hosted runner label configured in `.gitea/workflows/build.yml`** (referred to as "the Gitea runner" below).
-  - Runner facts: self-hosted shell runner with no container isolation, `git`, `curl`, `node` v22 preinstalled, **Go is not preinstalled in `PATH`**; outbound HTTPS to the Go download host works. Exact runner version/user details live in local private notes.
-  - Workflow checks out via `git init` + `git fetch --depth 1 <private-mirror-url> <sha>`, installs/caches Go `1.26.0` under `$HOME/.cache/mailgo-toolchain/`, then runs `gofmt` check, `go test -count=1 ./...`, `go vet ./...`, `node --check` and builds `mail-server-linux-amd64`.
+  - Runner facts: self-hosted shell runner with no container isolation, `git`, `curl`, `node` v22 preinstalled (not used by the workflow), **Go is not preinstalled in `PATH`**; outbound HTTPS to the Go download host works. Exact runner version/user details live in local private notes.
+  - Workflow checks out via `git init` + `git fetch --depth 1 <private-mirror-url> <sha>`, installs/caches Go `1.26.0` under `$HOME/.cache/mailgo-toolchain/`, then runs `gofmt` check, `go test -count=1 ./...`, `go vet ./...`, and builds `mail-server-linux-amd64`. It does not run Node checks; Node validation is GitHub-only.
   - Workflow triggers on `push` only (all branches and tags on Gitea) — do **not** add a `pull_request` trigger: on a public repository, fork PR code would run directly on the self-hosted shell runner host without container isolation. Pushing a topic branch to Gitea on demand gives a pre-merge Gitea-runner check for risky changes; delete the Gitea branch after.
 
 Gate rules:
 1. **L1 Local static gate** (before pushing a topic branch — never start a local server or browser preview):
-   `gofmt -l .` (empty), `go vet ./...`, `go test -count=1 ./...`, `node --check internal/webapi/static/app.js`, `node internal/webapi/tests/app.test.js`, `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the output binary), `git diff --check`.
-   The standalone Node regression runs in the local L1 gate and the GitHub `test` job; the Gitea workflow runs only the `node --check` syntax check.
+   `gofmt -l .` (empty), `go vet ./...`, `go test -count=1 ./...`, `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the output binary), `git diff --check`.
+   Node checks (`node --check internal/webapi/static/app.js` and `node internal/webapi/tests/app.test.js`) are optional locally when Node.js is available; GitHub Actions `test` is the authoritative runner for both Node checks, and the Gitea workflow does not run Node.
 2. **L2 Merge gate** (before merging PR to `main` on GitHub): GitHub `test` and `build` jobs pass on the PR. Optionally push the branch to Gitea for a Gitea-runner pre-check on high-risk protocol/storage changes.
 3. **L3 Release gate** (before tagging a production release): GitHub `main` is green **and** Gitea `main` on the Gitea runner is green for the same commit.
 
@@ -123,6 +128,7 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
 - See `SECURITY.md` for private vulnerability reporting; do not ask reporters to open public issues.
 - Do not configure repository secrets for workflows triggered by untrusted fork PRs.
 - Review PRs touching `AGENTS.md`, `.github/workflows/`, `.gitea/workflows/` or `deploy/` carefully before merging.
+- `.github/workflows/dependabot-wip.yml` is triggered only by `schedule` and `workflow_dispatch` (never `pull_request`/`pull_request_target`), uses job-level `contents: write` and `pull-requests: write` permissions only, needs no secrets or artifacts, and never touches human-authored PRs.
 - The Gitea runner is a self-hosted shell runner with no container isolation: keep `.gitea/workflows/build.yml` triggered by `push` only (requires write access), never `pull_request`.
 - **No deployment fingerprints in public content.** Public Issues, PR bodies, comments, templates, docs, and commit messages must not contain the server host/IP, SSH alias, production app directory, panel/WAF product names, private mirror URL/account, runner label/version/user, or local proxy ports. Use placeholders such as `<prod>`, `<app-dir>`, and `<private-mirror-url>`; exact values live only in local private notes. Never include fingerprints in new public content.
 - Public-content hygiene is enforced by `internal/config/public_hygiene_test.go` (`TestPublicRepositoryHygiene`), which runs in `go test` across the local L1 gate, GitHub Actions, and Gitea Actions. It scans tracked files for blocked deployment/personal tokens (stored only as lowercase SHA-256 digests), non-approved email domains, private-key headers, and user-home absolute paths; failures report only path, line, and a generic category, never the matched value.
@@ -152,7 +158,7 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
    `git checkout main && git pull origin main`
    `git checkout -b feat/42-short-desc`
    ... edit ...
-   `gofmt -l .` / `go vet ./...` / `go test -count=1 ./...` / `node --check internal/webapi/static/app.js` / `node internal/webapi/tests/app.test.js` / `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` / `git diff --check`
+   `gofmt -l .` / `go vet ./...` / `go test -count=1 ./...` / `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` / `git diff --check`
 3. Commit and push topic branch to GitHub, open PR (use `gh` if installed, or GitHub web UI / API):
    `git push -u origin feat/42-short-desc`
    PR body includes `Closes #42` and fills the template checklist.
