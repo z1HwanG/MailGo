@@ -150,7 +150,7 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ### Fixed
 - **Message body view**: Plain-text-only mail now renders correctly in HTML view, and an empty HTML part falls back to plain text. Safe `<style>` blocks are retained while style-tag escape is prevented.
-- **HTML compose/draft 403**: 1Panel WAF XSS rules blocked requests containing HTML bodies. A server-side allowlist was added and is intentionally not distributed with the repository.
+- **HTML compose/draft 403**: Reverse-proxy WAF XSS rules blocked requests containing HTML bodies. A server-side allowlist was added and is intentionally not distributed with the repository.
 - **Duplicate delivery and queue stalls**: After a cross-domain partial success, only remaining recipients are retried. A 5xx rejection for one recipient removes only that address instead of blocking the whole batch.
 - **Draft safety**: Failed sends no longer delete drafts. Draft updates write the new draft before removing the old one to avoid draft loss.
 - **Account and permission security**: Disabled or pending accounts cannot log in through IMAP/SMTP. Changing a password while managing another mailbox changes the login account's password. Revoking administrator access, resetting a password, or changing a password invalidates affected old sessions. Port 587 now verifies that the envelope sender matches the authenticated account.
@@ -189,4 +189,4 @@ GitHub Actions publishes release notes from the matching version section below a
 - **Account and admin console**: Self-service password changes and quota visibility. The admin console provides Overview, Users, Domains & DNS, Outbound Queue, and Backups, including copyable DNS records, queue retry, backup validation, and restore.
 - **Security**: Sandboxed HTML email rendering with scripts, forms, and remote resources blocked, a plain-text switch, a remote-image privacy switch, CSRF header validation, and `BOOTSTRAP_ADMIN_*` behavior that never resets an existing password.
 - **Frontend experience**: No Node build step, light/dark themes, toasts and dialogs, drag-and-drop attachments, keyboard shortcuts (`C`/`/`/`R`/`J`/`K`/`Esc`), and responsive mobile layout.
-- **Operations and delivery**: GitHub and Gitea mirror synchronization, GitHub Actions tests and immutable tag builds, Gitea Actions tests and compilation on `stoke-2cpu`, and an `update.sh` with versioned directories and pinned-version rollback.
+- **Operations and delivery**: GitHub and Gitea mirror synchronization, GitHub Actions tests and immutable tag builds, Gitea Actions tests and compilation on the self-hosted Gitea runner, and an `update.sh` with versioned directories and pinned-version rollback.
