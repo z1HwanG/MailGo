@@ -26,7 +26,7 @@
 打包成 Alpine 运行镜像（**不会从 Go 源码编译**），读取 `deploy/.env`，映射 25/587/143/993
 与宿主机回环 `127.0.0.1:18080:8080`，并挂载 `deploy/data/maildir`、`deploy/data/backups`、
 `deploy/data/spool`。**它不包含也不启动 PostgreSQL，也不会把数据库暴露到公网**；请另外准备
-PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compose 服务，或 1Panel PostgreSQL），
+PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compose 服务，或服务器面板自带的 PostgreSQL），
 确保 `mail` 容器可访问该地址。
 
 ### 步骤
@@ -77,7 +77,7 @@ PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compo
    curl -fsS http://127.0.0.1:18080/healthz    # 应返回 ok
    MAILGO_DIR="$PWD" ./smoke-check.sh      # 只读检查本目录部署的健康、容器、端口与近期日志
    ```
-   `smoke-check.sh` 默认 `MAILGO_DIR=/opt/1panel/apps/mailgo/mailgo`；在其他部署目录运行必须像上面
+   `smoke-check.sh` 默认 `MAILGO_DIR` 为生产部署目录；在其他部署目录运行必须像上面
    一样显式传 `MAILGO_DIR="$PWD"`（`update.sh` 在非自身目录调用同理），这样版本/日志检查才会指向
    你的真实部署目录。
 10. 通过 HTTPS 反向代理（或首次使用 SSH 隧道到 `127.0.0.1:18080`）打开 Webmail/管理界面，使用
