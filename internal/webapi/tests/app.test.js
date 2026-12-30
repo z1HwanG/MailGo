@@ -1285,6 +1285,13 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
 
   assert(/\.admin-topbar\s*\{[^}]*padding:\s*var\(--space-5\) var\(--space-5\)/.test(styleCss), 'admin title uses the shared left baseline');
   assert(/\.admin-content\s*\{[^}]*padding:\s*var\(--space-4\) var\(--space-5\)/.test(styleCss), 'admin cards use the shared left baseline');
+  assert(/\.app\s*\{[^}]*height:\s*100vh;\s*height:\s*100dvh;/.test(styleCss), 'app height tracks the dynamic mobile viewport with a vh fallback');
+  assert(/\.admin-view\s*\{[^}]*min-height:\s*0/.test(styleCss), 'admin view can shrink inside the app flex row');
+  assert(/\.admin-main\s*\{[^}]*min-height:\s*0/.test(styleCss), 'admin main can shrink inside the admin column');
+  assert(/\.admin-main\s*\{\s*display:\s*contents;\s*\}/.test(styleCss), 'mobile admin main yields its children to the admin shell column');
+  assert(/\.admin-topbar\s*\{[^}]*order:\s*1/.test(styleCss), 'mobile admin header renders first');
+  assert(/\.admin-subnav\s*\{[^}]*order:\s*2/.test(styleCss), 'mobile admin tabs render below the header');
+  assert(/\.admin-content\s*\{[^}]*order:\s*3[^}]*min-height:\s*0[^}]*overflow-y:\s*auto[^}]*overscroll-behavior:\s*contain/.test(styleCss), 'mobile admin content scrolls below the tabs');
   assert(/\.notify-layout\s*\{[^}]*max-width:\s*640px/.test(styleCss), 'notification form is limited to 640px');
   assert(/\.notify-fields \.field\s*\{[^}]*flex-direction:\s*column/.test(styleCss), 'notification fields stack in one left-aligned column');
   assert(/\.notify-channel-grid\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(min\(100%,\s*200px\),\s*1fr\)\)/.test(styleCss), 'notification channel grid adapts to container width');

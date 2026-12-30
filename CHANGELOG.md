@@ -5,6 +5,9 @@ GitHub Actions publishes release notes from the matching version section below a
 
 ## [Unreleased]
 
+### Fixed
+- **Mobile admin layout**: the admin console now uses the dynamic viewport height and shrinkable flex sizing on mobile so the content area scrolls instead of being clipped, and the admin tab strip renders below the page title/actions header on small screens.
+
 ## [0.0.11] - 2026-12-30
 
 ### Security
