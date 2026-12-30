@@ -23,6 +23,12 @@ Human contributor guidance lives in `CONTRIBUTING.md`; the full agent workflow i
 - Additional Chinese documentation is allowed only as an explicitly supplemental translation, for example `README.zh-CN.md` or `docs/zh-CN/...`. Keep the English document as the canonical source, link translations from it, and resolve conflicts in favor of the English version.
 - Technical identifiers, commands, paths, API names, and quoted third-party content may retain their original language or spelling.
 
+## Pre-Release Documentation Audit
+
+- Before any release is tagged, audit and update all project documentation as part of the release-prep PR (or the final feature PR when it is the only pending change) so the documentation matches the release at the tagged commit.
+- At minimum review `README.md`, `docs/deployment.md`, `docs/zh-CN/deployment.md`, deployment examples under `deploy/` (`deploy/.env.example`, `deploy/docker-compose.yml`, `deploy/update.sh`, `deploy/smoke-check.sh`), and update `CONTRIBUTING.md` / `AGENTS.md` whenever workflow, configuration, or commands changed.
+- Do not tag a release while documentation still describes older behavior, configuration, or commands; the audit is part of the release confirmation chain like finalizing `CHANGELOG.md`.
+
 ## Local Checks
 
 Run static checks only — do not start a local web preview server or open headless browsers for local UI debugging (user preference).
@@ -119,6 +125,7 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
 - Review PRs touching `AGENTS.md`, `.github/workflows/`, `.gitea/workflows/` or `deploy/` carefully before merging.
 - The Gitea runner is a self-hosted shell runner with no container isolation: keep `.gitea/workflows/build.yml` triggered by `push` only (requires write access), never `pull_request`.
 - **No deployment fingerprints in public content.** Public Issues, PR bodies, comments, templates, docs, and commit messages must not contain the server host/IP, SSH alias, production app directory, panel/WAF product names, private mirror URL/account, runner label/version/user, or local proxy ports. Use placeholders such as `<prod>`, `<app-dir>`, and `<private-mirror-url>`; exact values live only in local private notes. Never include fingerprints in new public content.
+- Public-content hygiene is enforced by `internal/config/public_hygiene_test.go` (`TestPublicRepositoryHygiene`), which runs in `go test` across the local L1 gate, GitHub Actions, and Gitea Actions. It scans tracked files for blocked deployment/personal tokens (stored only as lowercase SHA-256 digests), non-approved email domains, private-key headers, and user-home absolute paths; failures report only path, line, and a generic category, never the matched value.
 - Public GitHub Actions logs and artifacts are visible to everyone; never upload secrets or private configuration in artifacts or logs.
 
 ## Database & Storage Safety (Expand-Contract)
@@ -154,7 +161,7 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
    `git checkout main && git pull origin main && git push gitea main`
    Confirm Gitea Actions run for this SHA succeeds on the Gitea runner. Only after this L3 pass may the next Issue/branch/PR begin (WIP=1).
 6. Stop and request a separate explicit confirmation to publish and deploy the next release. If the user already gave a combined instruction such as `merge and release` or `merge and deploy`, continue without asking again.
-7. After release confirmation, finalize `CHANGELOG.md` as described in the Changelog Policy, create and merge the release-prep PR under that confirmation, then tag and push the immutable release (`-` suffix like `-rc.1` creates a GitHub prerelease):
+7. After release confirmation, finalize `CHANGELOG.md` as described in the Changelog Policy and complete the pre-release documentation audit described above, create and merge the release-prep PR under that confirmation, then tag and push the immutable release (`-` suffix like `-rc.1` creates a GitHub prerelease):
    `git tag -a v0.0.2 -m "Release v0.0.2"`
    `git push origin v0.0.2`
    `git push gitea v0.0.2`
