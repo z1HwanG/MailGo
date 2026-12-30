@@ -19,13 +19,14 @@ configuration table.
 | Delivery failures | At most one local `multipart/report` DSN to the local envelope sender's INBOX, stored/indexed like local mail | Remote DSN generation or forwarding; historical queue jobs are not backfilled |
 | Backups / restore | Scheduled/manual archives, optional encrypted `.zip.enc`, offsite upload hook, verify/stage/restore with Maildir reindex, bare-metal encrypted archive recovery | Native S3/object-storage client (use `BACKUP_UPLOAD_COMMAND`); automatic backup of queue/spool, external TLS/DKIM key files, or the upload hook executable |
 | Monitoring | Admin-protected Prometheus `GET /metrics` (queue, disk, loaded leaf certificate, backup/upload states); opt-in cooldown-limited alerts through enabled notify channels | Unauthenticated public metrics; built-in Prometheus/Grafana or metrics UI panel; email-specific alert channel; alert state/cooldown is per process (in memory) |
-| Platforms | Linux amd64 is the primary deployment target and produces real disk metrics via `statfs`; Windows builds use `GetDiskFreeSpaceExW` | Disk metrics report explicit collection failure on other operating systems; external mail client/platform compatibility is not exhaustively certified |
+| Platforms | Linux x86_64/amd64 and aarch64/arm64 are supported deployment targets with prebuilt release binaries (`mail-server-linux-amd64`, `mail-server-linux-arm64`) and real disk metrics via `statfs`; `update.sh` selects the host architecture automatically. Windows builds use `GetDiskFreeSpaceExW` | Disk metrics report explicit collection failure on other architectures/operating systems; unsupported host architectures fail clearly in `update.sh`; external mail client/platform compatibility is not exhaustively certified |
 
 ## Recommended deployment: Docker Compose with a PostgreSQL service
 
 The repository ships `deploy/docker-compose.yml` and `deploy/Dockerfile.runtime`. The bundled
-Compose file defines only the `mail` service: it packages the verified prebuilt release
-`mail-server-linux-amd64` binary into a small Alpine runtime via `Dockerfile.runtime` (it does
+Compose file defines only the `mail` service: it packages the verified prebuilt release binary
+stored at the legacy active filename `mail-server-linux-amd64` (its contents match the host
+architecture, amd64 or arm64) into a small Alpine runtime via `Dockerfile.runtime` (it does
 not compile Go source), reads `.env`, maps SMTP/IMAP/Webmail ports, mounts `./data/maildir`,
 `./data/backups`, and `./data/spool`, and binds the Webmail HTTP port to
 `127.0.0.1:18080:8080`. It does **not** start or expose PostgreSQL: provision PostgreSQL 17
@@ -35,7 +36,7 @@ container.
 
 ### 1. Prepare the host and files
 
-1. Use a stable Linux server with persistent storage for `deploy/data/maildir`,
+1. Use a stable Linux server (x86_64/amd64 or aarch64/arm64) with persistent storage for `deploy/data/maildir`,
    `deploy/data/backups`, and the external PostgreSQL data directory. Do not store mail in
    the container's writable layer.
 2. Install the tools needed by the deployment scripts and sample commands: Docker Engine with
@@ -44,16 +45,19 @@ container.
    generate `ADMIN_TOKEN`/`BACKUP_ENCRYPTION_KEY` and, if needed, a test certificate), GNU
    coreutils (`sha256sum`, `od`, `tr`, `sort -V`, `tail`, `mktemp`, `cp`, `mv`, `rm`, `mkdir`,
    `chmod`), `grep`, and `sed`. `update.sh` also uses POSIX `sh` built-ins/utilities such as
-   `dirname`, `basename`, `cat`, `ls`, and `sleep`. PostgreSQL client tools (`psql`/`createdb`)
+   `dirname`, `basename`, `cat`, `ls`, `uname`, and `sleep`. PostgreSQL client tools (`psql`/`createdb`)
    are additionally needed
    if you initialize the database from the host. Optional `GITHUB_TOKEN` is only for GitHub API
    rate limits. The native systemd path also needs a service manager (`systemd`) and a TLS
    reverse proxy such as Nginx/Caddy/OpenResty for Webmail HTTPS.
-3. Place the release `mail-server-linux-amd64` binary beside `deploy/docker-compose.yml`
-   (download the tagged release binary and `checksums.txt` from GitHub Releases and verify the
-   SHA-256 checksum). The bundled Compose build only builds the runtime image from this binary.
-   Building from Go source through the root `Dockerfile` is a separate path documented below;
-   it is not what `docker compose up --build` in `deploy/` does.
+3. Place the release binary for the host architecture beside `deploy/docker-compose.yml`
+   under the legacy active filename `mail-server-linux-amd64` expected by `Dockerfile.runtime`:
+   on x86_64/amd64 hosts download `mail-server-linux-amd64`, on aarch64/arm64 hosts download
+   `mail-server-linux-arm64`, verify its exact line in `checksums.txt`, and save it as
+   `mail-server-linux-amd64` (or run `update.sh`, which performs this selection, verification,
+   and placement automatically). The bundled Compose build only builds the runtime image from
+   this binary. Building from Go source through the root `Dockerfile` is a separate path
+   documented below; it is not what `docker compose up --build` in `deploy/` does.
 4. Copy `deploy/.env.example` to `deploy/.env` and set `chmod 600 deploy/.env`. `.env` is
    ignored by Git; `.env.example` is safe to keep tracked. Never commit real credentials or
    private keys.
@@ -285,16 +289,24 @@ Run the same Linux binary directly when you do not want Compose:
 ## Upgrade and rollback with `update.sh`
 
 On the versioned Docker deployment layout (see README "Server update and rollback" and
-`deploy/update.sh`), `./update.sh` downloads the latest stable GitHub Release binary and
-checksums, verifies SHA-256, stores cached releases, replaces the active binary atomically,
-rebuilds/starts the existing Compose service, and runs health checks. `./update.sh vX.Y.Z`
-selects an immutable version; `./update.sh status` shows local versions; `./update.sh
-pre-tags` restores the one-time pre-versioning snapshot. `MAILGO_AUTO_ROLLBACK=1` enables
-automatic rollback when health checks fail. Run the read-only smoke check from the deployment
+`deploy/update.sh`), `./update.sh` detects the host architecture with `uname -m`
+(`x86_64`/`amd64` -> `amd64`, `aarch64`/`arm64` -> `arm64`; unsupported architectures fail
+clearly), downloads the matching `mail-server-linux-$ARCH` release asset and `checksums.txt`,
+verifies the exact asset line's SHA-256 and ELF header, caches the binary under
+`releases/<tag>/mail-server-linux-$ARCH`, replaces the active binary atomically, rebuilds/starts
+the existing Compose service, and runs health checks. The active path intentionally keeps the
+legacy filename `mail-server-linux-amd64` because `deploy/Dockerfile.runtime` copies that name;
+its contents match the host architecture (amd64 or arm64). `./update.sh vX.Y.Z` selects an
+immutable version; `./update.sh status` shows local versions and the active binary SHA-256;
+`./update.sh pre-tags` restores the one-time pre-versioning snapshot kept at the legacy path
+`releases/pre-tags/mail-server-linux-amd64`. `MAILGO_AUTO_ROLLBACK=1` enables automatic rollback
+when health checks fail, using the arch-specific cached binary for tagged releases or the legacy
+`pre-tags` path. Existing amd64 cached releases (`releases/<tag>/mail-server-linux-amd64`) and
+pre-tags snapshots remain compatible. Run the read-only smoke check from the deployment
 directory with `MAILGO_DIR="$PWD" ./smoke-check.sh` (or pass `MAILGO_DIR=/path/to/deploy`)
 after any deploy or rollback, and run `update.sh` from its own deployment directory or set
 `MAILGO_DIR` explicitly. `update.sh` depends on `curl`, `python3`, `sha256sum`, `od`, GNU
-`sort -V`, `sed`, `grep`, `tail`, `mktemp`, `mkdir`, `chmod`, `tr`, and Docker Compose v2
+`sort -V`, `sed`, `grep`, `tail`, `mktemp`, `mkdir`, `chmod`, `tr`, `uname`, and Docker Compose v2
 (optional `GITHUB_TOKEN`); `smoke-check.sh` depends on `curl`, `docker`, `docker compose`,
 `grep`, and `python3`. `update.sh` never overwrites an operator-managed production `docker-compose.yml`;
 keep TLS mounts, network, and environment customization there.
@@ -306,7 +318,9 @@ rewrite an existing tag or release.
 
 ## Continuous integration boundary
 
-GitHub Actions `test` runs unit/race/PostgreSQL-gated tests plus a real-service loopback E2E
+The GitHub Actions `build` job and tag release job cross-compile both `linux/amd64` and
+`linux/arm64` static binaries with matching `checksums.txt`; Gitea Actions cross-compiles both
+as well. GitHub Actions `test` runs unit/race/PostgreSQL-gated tests plus a real-service loopback E2E
 step (within the protected `test` job after the serial PostgreSQL-gated step, with a bounded
 step timeout) before `build` can run. That E2E step builds the native Go binary, creates a
 fresh isolated `mailgo_e2e_*` database in the job's PostgreSQL 17 service, starts MailGO only

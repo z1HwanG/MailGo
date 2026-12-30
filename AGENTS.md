@@ -36,7 +36,7 @@ Run static checks only — do not start a local web preview server or open headl
 - `gofmt -l .` (output must be empty)
 - `go vet ./...`
 - `go test -count=1 ./...`
-- Linux cross-compile check: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (do not leave untracked binaries in the repo).
+- Linux cross-compile checks: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` and `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/server` (remove the output binaries; do not leave untracked binaries in the repo).
 - `git diff --check`
 
 Node.js is not required for the local L1 gate. When Node.js is available locally, `node --check internal/webapi/static/app.js` and `node internal/webapi/tests/app.test.js` may be run as optional extra checks; the GitHub Actions `test` job is the authoritative runner for both Node checks.
@@ -94,8 +94,8 @@ Keep the build workflow files in their respective directories — GitHub reads `
 
 - **GitHub Actions** (`.github/workflows/build.yml`, `ubuntu-latest`):
   - Job `test`: checks `gofmt -l .` (must be empty), `go vet ./...`, `go test -race -count=1 ./...`, runs the PostgreSQL-gated tests serially against an isolated test-only PostgreSQL service (`MAILGO_TEST_DATABASE_URL`, no production secrets), checks `node --check internal/webapi/static/app.js`, verifies JS/CSS references in `index.html` exist, and runs `node internal/webapi/tests/app.test.js`. This job is the authoritative runner for both Node checks.
-  - Job `build`: `needs: test`, runs with read-only `contents: read`, cross-compiles `mail-server-linux-amd64`, writes `checksums.txt` (SHA-256), uploads a per-SHA artifact (`retention-days: 14`).
-  - Job `release`: `if: startsWith(github.ref, 'refs/tags/v')`, `needs: build`, sole job with `permissions: contents: write`. It rebuilds the release binary, validates the SemVer tag, and publishes an **immutable** GitHub Release named `$TAG_NAME` with `mail-server-linux-amd64`, `checksums.txt`, and release notes built from the tag's `CHANGELOG.md` section plus grouped commits (`-rc`/suffix tags become GitHub prereleases). It fails if the release already exists, the tag is invalid, or the changelog section is missing — **never delete and re-tag an existing release**.
+  - Job `build`: `needs: test`, runs with read-only `contents: read`, cross-compiles `mail-server-linux-amd64` and `mail-server-linux-arm64` with the same ldflags version, writes `checksums.txt` (SHA-256 for both binaries), uploads a per-SHA artifact named `mail-server-linux-${{ github.sha }}` containing both binaries and `checksums.txt` (`retention-days: 14`).
+  - Job `release`: `if: startsWith(github.ref, 'refs/tags/v')`, `needs: build`, sole job with `permissions: contents: write`. It rebuilds both release binaries (`mail-server-linux-amd64`, `mail-server-linux-arm64`) with the same ldflags, writes `checksums.txt` for both, validates the SemVer tag, and publishes an **immutable** GitHub Release named `$TAG_NAME` with `mail-server-linux-amd64`, `mail-server-linux-arm64`, `checksums.txt`, and release notes built from the tag's `CHANGELOG.md` section plus grouped commits (`-rc`/suffix tags become GitHub prereleases). It fails if the release already exists, the tag is invalid, or the changelog section is missing — **never delete and re-tag an existing release**.
   - `test`/`build` run on fork PRs with GitHub's read-only token and `persist-credentials: false`; only `release` has write permission and it only runs on `v*` tag pushes.
   - Branch push (`main`) and PRs do **not** publish any `latest` release anymore.
 - **Dependabot WIP workflow** (`.github/workflows/dependabot-wip.yml`):
@@ -105,12 +105,12 @@ Keep the build workflow files in their respective directories — GitHub reads `
 - **Gitea Actions** (`.gitea/workflows/build.yml`):
   - Job `build` **must use the self-hosted runner label configured in `.gitea/workflows/build.yml`** (referred to as "the Gitea runner" below).
   - Runner facts: self-hosted shell runner with no container isolation, `git`, `curl`, `node` v22 preinstalled (not used by the workflow), **Go is not preinstalled in `PATH`**; outbound HTTPS to the Go download host works. Exact runner version/user details live in local private notes.
-  - Workflow checks out via `git init` + `git fetch --depth 1 <private-mirror-url> <sha>`, installs/caches Go `1.26.0` under `$HOME/.cache/mailgo-toolchain/`, then runs `gofmt` check, `go test -count=1 ./...`, `go vet ./...`, and builds `mail-server-linux-amd64`. It does not run Node checks; Node validation is GitHub-only.
+  - Workflow checks out via `git init` + `git fetch --depth 1 <private-mirror-url> <sha>`, installs/caches Go `1.26.0` under `$HOME/.cache/mailgo-toolchain/`, then runs `gofmt` check, `go test -count=1 ./...`, `go vet ./...`, and builds `mail-server-linux-amd64` and `mail-server-linux-arm64` with the same ldflags. It does not run Node checks; Node validation is GitHub-only.
   - Workflow triggers on `push` only (all branches and tags on Gitea) — do **not** add a `pull_request` trigger: on a public repository, fork PR code would run directly on the self-hosted shell runner host without container isolation. Pushing a topic branch to Gitea on demand gives a pre-merge Gitea-runner check for risky changes; delete the Gitea branch after.
 
 Gate rules:
 1. **L1 Local static gate** (before pushing a topic branch — never start a local server or browser preview):
-   `gofmt -l .` (empty), `go vet ./...`, `go test -count=1 ./...`, `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the output binary), `git diff --check`.
+   `gofmt -l .` (empty), `go vet ./...`, `go test -count=1 ./...`, `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` and `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/server` (remove the output binaries), `git diff --check`.
    Node checks (`node --check internal/webapi/static/app.js` and `node internal/webapi/tests/app.test.js`) are optional locally when Node.js is available; GitHub Actions `test` is the authoritative runner for both Node checks, and the Gitea workflow does not run Node.
 2. **L2 Merge gate** (before merging PR to `main` on GitHub): GitHub `test` and `build` jobs pass on the PR. Optionally push the branch to Gitea for a Gitea-runner pre-check on high-risk protocol/storage changes.
 3. **L3 Release gate** (before tagging a production release): GitHub `main` is green **and** Gitea `main` on the Gitea runner is green for the same commit.
@@ -158,7 +158,7 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
    `git checkout main && git pull origin main`
    `git checkout -b feat/42-short-desc`
    ... edit ...
-   `gofmt -l .` / `go vet ./...` / `go test -count=1 ./...` / `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` / `git diff --check`
+   `gofmt -l .` / `go vet ./...` / `go test -count=1 ./...` / `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` / `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/server` / `git diff --check`
 3. Commit and push topic branch to GitHub, open PR (use `gh` if installed, or GitHub web UI / API):
    `git push -u origin feat/42-short-desc`
    PR body includes `Closes #42` and fills the template checklist.
@@ -171,7 +171,7 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
    `git tag -a v0.0.2 -m "Release v0.0.2"`
    `git push origin v0.0.2`
    `git push gitea v0.0.2`
-8. Wait for GitHub Actions `build` on tag `v0.0.2` to succeed and create the GitHub Release with `mail-server-linux-amd64` and `checksums.txt`.
+8. Wait for GitHub Actions `build` on tag `v0.0.2` to succeed and create the GitHub Release with `mail-server-linux-amd64`, `mail-server-linux-arm64`, and `checksums.txt`.
 9. Without asking again after release confirmation, deploy that specific version on the production server (run explicitly over SSH), unless the user explicitly requested merge-only or no deployment:
    `ssh <prod> "<app-dir>/update.sh v0.0.2"`
    Then run smoke check:
@@ -182,13 +182,14 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
 
 - Production app directory on the server (written as `<app-dir>` below; exact path in local private notes).
 - Multi-version storage:
-  - `releases/<tag>/mail-server-linux-amd64` + `checksums.txt` (cached verified downloads, keeps last 5 tags by default via `MAILGO_KEEP_RELEASES`, always keeps active and previous tag).
+  - `releases/<tag>/mail-server-linux-$ARCH` + `checksums.txt` (cached verified downloads for the host architecture: `x86_64`/`amd64` -> `amd64`, `aarch64`/`arm64` -> `arm64`; keeps last 5 tags by default via `MAILGO_KEEP_RELEASES`, always keeps active and previous tag).
   - `current-release`: text file recording the currently active tag.
-  - `mail-server-linux-amd64`: atomically replaced copy used by the existing `docker compose` build (`Dockerfile` does `COPY mail-server-linux-amd64 ...`). `docker-compose.yml` on the server contains server-specific config (panel network, cert volume, env vars) and is **never** overwritten by `update.sh`.
-  - `releases/pre-tags/mail-server-linux-amd64`: automatic one-time backup of the pre-versioning binary on the first new-script run.
+  - `mail-server-linux-amd64`: legacy active filename atomically replaced for `Dockerfile.runtime` compatibility (`Dockerfile.runtime` does `COPY mail-server-linux-amd64 ...`); its binary content matches the host architecture (`amd64` or `arm64`). `docker-compose.yml` on the server contains server-specific config (panel network, cert volume, env vars) and is **never** overwritten by `update.sh`.
+  - `releases/pre-tags/mail-server-linux-amd64`: automatic one-time backup of the pre-versioning binary on the first new-script run (legacy snapshot filename on every host architecture, with `checksums.txt` computed over that filename).
+- `./update.sh` detects the host architecture via `uname -m` (fails clearly for unsupported architectures), downloads and verifies the matching `mail-server-linux-$ARCH` release asset from `checksums.txt` using the exact asset name, and caches it under `releases/<tag>/mail-server-linux-$ARCH`. Existing amd64 caches (`releases/<tag>/mail-server-linux-amd64`) and pre-tags snapshots stay compatible.
 - `./update.sh` (no args) queries GitHub `/releases/latest` API (which automatically returns the latest **stable** release, skipping `-rc` prereleases).
-- `./update.sh vX.Y.Z` deploys a specific tag. `./update.sh status` shows current and local versions.
-- `MAILGO_AUTO_ROLLBACK=1` (off by default): if health checks fail within ~50s, automatically re-deploys the previous release from `releases/`. Otherwise prints the exact manual rollback command.
+- `./update.sh vX.Y.Z` deploys a specific tag. `./update.sh status` shows current and local versions and still prints the active binary SHA-256.
+- `MAILGO_AUTO_ROLLBACK=1` (off by default): if health checks fail within ~50s, automatically re-deploys the previous release from `releases/` using the arch-specific cached binary for tagged releases or the legacy `pre-tags` snapshot path. Otherwise prints the exact manual rollback command.
 
 ### Rollback procedure
 

@@ -24,7 +24,7 @@ Maildir storage. See [docs/deployment.md](docs/deployment.md) for operator workf
 | Delivery queue | PostgreSQL-persistent outbound queue, direct MX STARTTLS or relay STARTTLS+PLAIN, retries/backoff, manual retry/delete | Built-in active-active clustering; `REDIS_URL` is read but currently unused (no Redis cache/coordination) |
 | Failure notifications | At most one local `multipart/report` DSN to the local envelope sender's INBOX | Remote DSN sending/forwarding; backfill of historical jobs |
 | Backups/restore | Scheduled/manual archives, optional encrypted `.zip.enc`, verify/stage/restore with reindexing, offsite upload command hook, offline config extraction/bare-metal recovery | Native S3 client (use `BACKUP_UPLOAD_COMMAND`); queue/spool and external TLS/DKIM key files or upload hook are not archived |
-| Monitoring/platform | Admin-protected Prometheus `/metrics` for queue/disk/loaded leaf cert/backup+upload states; optional cooldown-limited alerts via enabled notify channels. Linux amd64 (`statfs`) and Windows (`GetDiskFreeSpaceExW`) disk collection | No built-in Prometheus/Grafana/panel or email-specific notification channel; alert cooldown is in-memory per process; disk metrics explicitly fail on other platforms; no exhaustive external client certification |
+| Monitoring/platform | Admin-protected Prometheus `/metrics` for queue/disk/loaded leaf cert/backup+upload states; optional cooldown-limited alerts via enabled notify channels. Linux amd64/arm64 (`statfs`) and Windows (`GetDiskFreeSpaceExW`) disk collection | No built-in Prometheus/Grafana/panel or email-specific notification channel; alert cooldown is in-memory per process; disk metrics explicitly fail on other platforms; no exhaustive external client certification |
 
 ## Production readiness
 
@@ -126,11 +126,12 @@ third-party clients and external notification providers must be verified on your
 
 #### Bare-metal recovery from an encrypted archive (Linux binary)
 
-1. Install the matching `mail-server-linux-amd64` binary and PostgreSQL on the new host. Create the directory layout (`/data/maildir`, `/data/backups`, `/data/spool`) and copy the encrypted archive into `BACKUP_DIR`. Copy the separately backed-up external files to their configured paths: TLS certificate/key (`TLS_CERT_PATH`/`TLS_KEY_PATH`), fallback DKIM private key (`DKIM_PRIVATE_KEY_PATH`), and the upload hook executable. Do not reuse the old `.env`; recreate it in step 3. Per-domain DKIM private keys are already inside the archive's `database/core.json`.
+1. Install the matching `mail-server-linux-amd64` or `mail-server-linux-arm64` binary for the new host architecture and PostgreSQL on the new host. Create the directory layout (`/data/maildir`, `/data/backups`, `/data/spool`) and copy the encrypted archive into `BACKUP_DIR`. Copy the separately backed-up external files to their configured paths: TLS certificate/key (`TLS_CERT_PATH`/`TLS_KEY_PATH`), fallback DKIM private key (`DKIM_PRIVATE_KEY_PATH`), and the upload hook executable. Do not reuse the old `.env`; recreate it in step 3. Per-domain DKIM private keys are already inside the archive's `database/core.json`.
 2. Extract the runtime snapshot offline with the archive key loaded from offline storage (the key is not in the archive and must never be passed as a command-line argument):
    ```bash
    read -rsp 'BACKUP_ENCRYPTION_KEY: ' BACKUP_ENCRYPTION_KEY; echo
    export BACKUP_ENCRYPTION_KEY
+   # Use the binary matching the host architecture (amd64 or arm64).
    ./mail-server-linux-amd64 backup-extract-config \
      /data/backups/backup-YYYYMMDD-HHMMSS-xxxxxxxx.zip.enc \
      /root/mailgo-runtime.json
@@ -266,16 +267,16 @@ Admin routes (Bearer token or admin session): `GET /api/admin/stats`; `GET|POST 
 
 MailGO uses trunk-based development: short-lived topic branches, GitHub PRs gated by CI (`test` and `build`), Squash Merge into `main`, a mirror push to Gitea, and immutable `vX.Y.Z` GitHub Releases. The full contributor workflow and quality gates live in [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
-- Pushing a `v*` tag runs the release job, which validates the SemVer tag, reads the matching section of [CHANGELOG.md](CHANGELOG.md), and publishes an immutable GitHub Release with `mail-server-linux-amd64` and `checksums.txt`. Existing tags and releases are never recreated or overwritten.
-- Pushes to `main` and pull requests run tests and the Linux amd64 build and upload a per-commit artifact; they do not publish a release.
+- Pushing a `v*` tag runs the release job, which validates the SemVer tag, reads the matching section of [CHANGELOG.md](CHANGELOG.md), and publishes an immutable GitHub Release with `mail-server-linux-amd64`, `mail-server-linux-arm64`, and `checksums.txt`. Existing tags and releases are never recreated or overwritten.
+- Pushes to `main` and pull requests run tests and the Linux amd64/arm64 builds and upload a per-commit artifact containing both binaries and `checksums.txt`; they do not publish a release.
 
 ### Server update and rollback
 
 See [docs/deployment.md](docs/deployment.md) (English canonical) or [docs/zh-CN/deployment.md](docs/zh-CN/deployment.md) (中文新手补充) for the full `.env.example`-based deployment checklist and production readiness guidance.
 
-`deploy/update.sh` is the versioned deployment and rollback script for a Docker Compose deployment (`deploy/docker-compose.yml` builds `deploy/Dockerfile.runtime` from the verified prebuilt `mail-server-linux-amd64` release binary — it does not compile Go source — reads runtime configuration from `.env`, and mounts the Maildir, backups and spool volumes). Run it from the deployment directory:
+`deploy/update.sh` is the versioned deployment and rollback script for a Docker Compose deployment (`deploy/docker-compose.yml` builds `deploy/Dockerfile.runtime` from the verified prebuilt release binary at the legacy active filename `mail-server-linux-amd64` — its contents match the host architecture and the script does not compile Go source — reads runtime configuration from `.env`, and mounts the Maildir, backups and spool volumes). Run it from the deployment directory:
 
-Scripts and example commands require Docker Engine with Compose v2 (`docker compose`), `curl`, `python3` (used by `update.sh` GitHub JSON parsing and `smoke-check.sh` socket checks), `openssl` (for `ADMIN_TOKEN`/`BACKUP_ENCRYPTION_KEY` and certificate generation examples), GNU coreutils (`sha256sum`, `od`, `tr`, `sort -V`, `tail`, `mktemp`, `cp`, `mv`, `rm`, `mkdir`, `chmod`), `grep`, and `sed`; provisioning PostgreSQL from the host additionally needs `psql`/`createdb`. Optional `GITHUB_TOKEN` only helps GitHub API rate limits. The bundled `deploy/docker-compose.yml` contains only the `mail` service (no PostgreSQL service); set `DATABASE_URL` to a host reachable from inside the container as explained in `.env.example` and [docs/deployment.md](docs/deployment.md), and never expose PostgreSQL publicly.
+Scripts and example commands require Docker Engine with Compose v2 (`docker compose`), `curl`, `python3` (used by `update.sh` GitHub JSON parsing and `smoke-check.sh` socket checks), `openssl` (for `ADMIN_TOKEN`/`BACKUP_ENCRYPTION_KEY` and certificate generation examples), GNU coreutils (`sha256sum`, `od`, `tr`, `sort -V`, `tail`, `mktemp`, `cp`, `mv`, `rm`, `mkdir`, `chmod`, `uname`), `grep`, and `sed`; provisioning PostgreSQL from the host additionally needs `psql`/`createdb`. Optional `GITHUB_TOKEN` only helps GitHub API rate limits. The bundled `deploy/docker-compose.yml` contains only the `mail` service (no PostgreSQL service); set `DATABASE_URL` to a host reachable from inside the container as explained in `.env.example` and [docs/deployment.md](docs/deployment.md), and never expose PostgreSQL publicly.
 
 ```bash
 # Deploy the latest stable GitHub Release (GitHub's releases/latest skips -rc prereleases)
@@ -298,10 +299,10 @@ MAILGO_DIR="$PWD" ./smoke-check.sh
 
 What `update.sh` does:
 
-- Resolves the target tag, downloads `mail-server-linux-amd64` and `checksums.txt` from the GitHub Release, verifies SHA-256 and the ELF header, and caches them under `releases/<tag>/`. Cached versions are re-verified before reuse. Set `GITHUB_TOKEN` only if GitHub API rate limits require it.
-- On the first versioned run it saves the previous binary once under `releases/pre-tags/`.
-- Atomically replaces `mail-server-linux-amd64`, rebuilds the Compose service (`docker compose up -d --build`) and polls `/healthz` up to 25 times at 2-second intervals. On success it records the tag in `current-release` and prunes old `releases/v*` directories beyond `MAILGO_KEEP_RELEASES` (default 5), always keeping the active and previous release.
-- If health checks fail, it prints the manual rollback command. With `MAILGO_AUTO_ROLLBACK=1` it rolls back automatically only when the previous binary exists in `releases/` and differs from the target, and disables the auto-rollback flag during the rollback so two versions cannot bounce in a loop.
+- Resolves the target tag and host architecture (`uname -m`: `x86_64`/`amd64` -> `amd64`, `aarch64`/`arm64` -> `arm64`; unsupported architectures fail clearly), downloads the matching `mail-server-linux-$ARCH` and `checksums.txt` from the GitHub Release, verifies the exact asset entry in `checksums.txt` and the ELF header, and caches them under `releases/<tag>/mail-server-linux-$ARCH`. Cached versions are re-verified before reuse. Set `GITHUB_TOKEN` only if GitHub API rate limits require it.
+- On the first versioned run it saves the previous binary once under `releases/pre-tags/mail-server-linux-amd64` (legacy snapshot filename on every architecture).
+- Atomically replaces the legacy active path `mail-server-linux-amd64` with the host-architecture binary for `Dockerfile.runtime` compatibility, rebuilds the Compose service (`docker compose up -d --build`) and polls `/healthz` up to 25 times at 2-second intervals. On success it records the tag in `current-release` and prunes old `releases/v*` directories beyond `MAILGO_KEEP_RELEASES` (default 5), always keeping the active and previous release.
+- If health checks fail, it prints the manual rollback command. With `MAILGO_AUTO_ROLLBACK=1` it rolls back automatically only when the previous arch-specific cached binary (or legacy `pre-tags` snapshot) exists in `releases/` and differs from the target, and disables the auto-rollback flag during the rollback so two versions cannot bounce in a loop.
 
 Rollback notes:
 

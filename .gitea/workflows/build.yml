@@ -49,12 +49,14 @@ jobs:
           go test -count=1 ./...
           go vet ./...
 
-      - name: Build Linux amd64 binary
+      - name: Build Linux amd64 and arm64 binaries
         run: |
           export PATH="$HOME/.cache/mailgo-toolchain/go1.26.0/bin:$PATH"
           export GOPATH="$HOME/.cache/mailgo-gopath"
           export GOCACHE="$HOME/.cache/mailgo-gocache"
           VERSION="${{ github.ref_name }}"
           [ -n "$VERSION" ] || VERSION="dev"
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X github.com/z1HwanG/MailGo/internal/version.Version=${VERSION}" -o mail-server-linux-amd64 ./cmd/server
-          ls -lh mail-server-linux-amd64
+          LDFLAGS="-s -w -X github.com/z1HwanG/MailGo/internal/version.Version=${VERSION}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o mail-server-linux-amd64 ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o mail-server-linux-arm64 ./cmd/server
+          ls -lh mail-server-linux-amd64 mail-server-linux-arm64

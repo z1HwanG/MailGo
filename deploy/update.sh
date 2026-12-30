@@ -8,6 +8,15 @@ set -eu
 #   ./update.sh status          Show active release and downloaded local versions
 #   MAILGO_AUTO_ROLLBACK=1 ./update.sh v0.0.2
 #                               Also roll back automatically if health check fails after restart
+#
+# Host architecture is detected with `uname -m`: x86_64/amd64 -> amd64,
+# aarch64/arm64 -> arm64. The matching release asset mail-server-linux-<arch>
+# is verified from checksums.txt and cached under releases/<tag>/.
+#
+# The active path intentionally keeps the legacy filename
+# mail-server-linux-amd64 for Dockerfile.runtime compatibility; its contents
+# match the host architecture. The one-time releases/pre-tags snapshot also
+# keeps the legacy filename mail-server-linux-amd64 on every host architecture.
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 SCRIPT_PATH="$SCRIPT_DIR/$(basename -- "$0")"
@@ -17,7 +26,9 @@ HEALTH_URL="${MAILGO_HEALTH_URL:-http://127.0.0.1:18080/healthz}"
 KEEP_RELEASES="${MAILGO_KEEP_RELEASES:-5}"
 KEEP_CURRENT="${MAILGO_CURRENT_FILE:-$APP_DIR/current-release}"
 RELEASES_DIR="$APP_DIR/releases"
-ACTIVE_LINK="$APP_DIR/mail-server-linux-amd64"
+LEGACY_ASSET="mail-server-linux-amd64"
+# Legacy active filename expected by deploy/Dockerfile.runtime; contents are host-arch.
+ACTIVE_LINK="$APP_DIR/$LEGACY_ASSET"
 API_BASE="${MAILGO_GITHUB_API:-https://api.github.com/repos/$REPO}"
 
 CURL_AUTH=""
@@ -45,6 +56,42 @@ download() {
 
 resolve_latest_tag() {
   api_get "$API_BASE/releases/latest" | python3 -c 'import sys, json; print(json.load(sys.stdin)["tag_name"])'
+}
+
+detect_host_arch() {
+  machine="$(uname -m)"
+  case "$machine" in
+    x86_64|amd64) printf '%s\n' amd64 ;;
+    aarch64|arm64) printf '%s\n' arm64 ;;
+    *)
+      echo "Unsupported host architecture '$machine' (supported: x86_64/amd64 and aarch64/arm64)." >&2
+      exit 1
+      ;;
+  esac
+}
+
+release_binary_for_tag() {
+  tag="$1"
+  if [ "$tag" = "pre-tags" ]; then
+    printf '%s\n' "$RELEASES_DIR/pre-tags/$LEGACY_ASSET"
+  else
+    printf '%s\n' "$RELEASES_DIR/$tag/$RELEASE_ASSET"
+  fi
+}
+
+verify_asset_checksum() {
+  dir="$1"
+  asset="$2"
+  sumfile="$dir/checksums.txt"
+  checksum_line="$(grep -E "(^|[[:space:]])\*?${asset}\$" "$sumfile" || true)"
+  if [ -z "$checksum_line" ]; then
+    echo "Missing checksum entry for $asset in $sumfile." >&2
+    exit 1
+  fi
+  (
+    cd "$dir"
+    printf '%s\n' "$checksum_line" | sha256sum -c -
+  )
 }
 
 read_current() {
@@ -88,23 +135,31 @@ case "$TARGET_TAG" in
     ;;
 esac
 
+HOST_ARCH="$(detect_host_arch)"
+RELEASE_ASSET="mail-server-linux-$HOST_ARCH"
+echo "Host architecture: $HOST_ARCH (release asset: $RELEASE_ASSET)"
+
 mkdir -p "$RELEASES_DIR/$TARGET_TAG"
 REL_DIR="$RELEASES_DIR/$TARGET_TAG"
-REL_BIN="$REL_DIR/mail-server-linux-amd64"
 REL_SUM="$REL_DIR/checksums.txt"
+if [ "$TARGET_TAG" = "pre-tags" ]; then
+  REL_ASSET_NAME="$LEGACY_ASSET"
+else
+  REL_ASSET_NAME="$RELEASE_ASSET"
+fi
+REL_BIN="$REL_DIR/$REL_ASSET_NAME"
 
 PREV_TAG="$(read_current)"
-PREV_BIN_SNAPSHOT=""
 if [ "$PREV_TAG" = "(unmanaged binary at $ACTIVE_LINK)" ] && [ -f "$ACTIVE_LINK" ]; then
   # Preserve the pre-versioning binary once so rollback works even before the first tagged deploy.
   mkdir -p "$RELEASES_DIR/pre-tags"
-  if [ ! -f "$RELEASES_DIR/pre-tags/mail-server-linux-amd64" ]; then
-    cp "$ACTIVE_LINK" "$RELEASES_DIR/pre-tags/mail-server-linux-amd64"
+  if [ ! -f "$RELEASES_DIR/pre-tags/$LEGACY_ASSET" ]; then
+    cp "$ACTIVE_LINK" "$RELEASES_DIR/pre-tags/$LEGACY_ASSET"
   fi
   if [ ! -f "$RELEASES_DIR/pre-tags/checksums.txt" ]; then
     (
       cd "$RELEASES_DIR/pre-tags"
-      sha256sum mail-server-linux-amd64 > checksums.txt
+      sha256sum "$LEGACY_ASSET" > checksums.txt
     )
   fi
 fi
@@ -113,7 +168,7 @@ fi
 if [ "$TARGET_TAG" = "pre-tags" ] && [ -f "$REL_BIN" ] && [ ! -f "$REL_SUM" ]; then
   (
     cd "$REL_DIR"
-    sha256sum mail-server-linux-amd64 > checksums.txt
+    sha256sum "$LEGACY_ASSET" > checksums.txt
   )
 fi
 
@@ -125,28 +180,22 @@ if [ ! -f "$REL_BIN" ] || [ ! -f "$REL_SUM" ]; then
   TMP_DIR="$(mktemp -d "$APP_DIR/.dl-$TARGET_TAG.XXXXXX")"
   trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
   BASE_URL="https://github.com/$REPO/releases/download/$TARGET_TAG"
-  echo "Downloading $TARGET_TAG assets..."
-  download "$BASE_URL/mail-server-linux-amd64" "$TMP_DIR/mail-server-linux-amd64"
+  echo "Downloading $TARGET_TAG asset $RELEASE_ASSET..."
+  download "$BASE_URL/$RELEASE_ASSET" "$TMP_DIR/$RELEASE_ASSET"
   download "$BASE_URL/checksums.txt" "$TMP_DIR/checksums.txt"
-  (
-    cd "$TMP_DIR"
-    grep 'mail-server-linux-amd64' checksums.txt | sha256sum -c -
-  )
-  if [ "$(od -An -tx1 -N4 "$TMP_DIR/mail-server-linux-amd64" | tr -d ' \n')" != "7f454c46" ]; then
+  verify_asset_checksum "$TMP_DIR" "$RELEASE_ASSET"
+  if [ "$(od -An -tx1 -N4 "$TMP_DIR/$RELEASE_ASSET" | tr -d ' \n')" != "7f454c46" ]; then
     echo "Downloaded file is not a Linux ELF binary." >&2
     exit 1
   fi
-  chmod 755 "$TMP_DIR/mail-server-linux-amd64"
-  cp "$TMP_DIR/mail-server-linux-amd64" "$REL_BIN"
+  chmod 755 "$TMP_DIR/$RELEASE_ASSET"
+  cp "$TMP_DIR/$RELEASE_ASSET" "$REL_BIN"
   cp "$TMP_DIR/checksums.txt" "$REL_SUM"
   rm -rf "$TMP_DIR"
   trap - EXIT INT TERM
 else
   echo "Using cached binary in $REL_DIR (verifying SHA-256)..."
-  (
-    cd "$REL_DIR"
-    grep 'mail-server-linux-amd64' checksums.txt | sha256sum -c -
-  )
+  verify_asset_checksum "$REL_DIR" "$REL_ASSET_NAME"
 fi
 
 echo "Switching MailGO: $PREV_TAG -> $TARGET_TAG"
@@ -176,7 +225,7 @@ if [ "$healthy" -ne 1 ]; then
   can_rollback=0
   case "$PREV_TAG" in
     v[0-9]*|pre-tags)
-      if [ "$PREV_TAG" != "$TARGET_TAG" ] && [ -f "$RELEASES_DIR/$PREV_TAG/mail-server-linux-amd64" ]; then
+      if [ "$PREV_TAG" != "$TARGET_TAG" ] && [ -f "$(release_binary_for_tag "$PREV_TAG")" ]; then
         can_rollback=1
       fi
       ;;
@@ -192,7 +241,7 @@ if [ "$healthy" -ne 1 ]; then
   else
     echo "To roll back manually run: $0 $PREV_TAG" >&2
     if [ -d "$RELEASES_DIR/pre-tags" ] && [ "$PREV_TAG" = "(unmanaged binary at $ACTIVE_LINK)" ]; then
-      echo "Pre-tag snapshot binary saved at: $RELEASES_DIR/pre-tags/mail-server-linux-amd64" >&2
+      echo "Pre-tag snapshot binary saved at: $RELEASES_DIR/pre-tags/$LEGACY_ASSET" >&2
     fi
   fi
   exit 1
