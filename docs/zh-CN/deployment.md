@@ -17,13 +17,13 @@
 | 退信通知 | 最终失败/部分失败任务向本地发件人 INBOX 写至多一封本地 DSN | 不向外部发件人发送远程 DSN；不回填历史任务 |
 | 备份/恢复 | 定时/手动归档、可选加密 `.zip.enc`、异地命令钩子、校验/恢复/重新索引、离线加密恢复 | 没有内建 S3 客户端（请用 `BACKUP_UPLOAD_COMMAND`）；不包含队列/spool、外部证书/DKIM 私钥文件、上传脚本 |
 | 监控 | 受管理员认证保护的 Prometheus `GET /metrics`（队列、磁盘、已加载叶证书、备份/上传状态）、可选冷却告警 | 不提供公开匿名 metrics；无内建 Grafana/面板；无邮件专用告警通道；告警冷却状态为进程内内存状态 |
-| 平台 | Linux amd64 为主部署目标，真实采集磁盘空间；Windows 使用 `GetDiskFreeSpaceExW` | 其他系统磁盘指标明确显示采集失败；未对全部第三方客户端逐一认证 |
+| 平台 | Linux x86_64/amd64 与 aarch64/arm64 为支持部署目标，提供预编译 release 二进制（`mail-server-linux-amd64`、`mail-server-linux-arm64`），真实采集磁盘空间（`statfs`）；`update.sh` 自动选择宿主机架构；Windows 使用 `GetDiskFreeSpaceExW` | 其他架构/系统磁盘指标明确显示采集失败；不支持的架构在 `update.sh` 中明确报错；未对全部第三方客户端逐一认证 |
 
 ## 2. 最快上手：Docker Compose + 独立 PostgreSQL 17
 
 仓库自带 `deploy/docker-compose.yml` 与 `deploy/Dockerfile.runtime`。默认编排**只有 `mail` 一个服务**：
-它通过 `Dockerfile.runtime` 把已下载校验的**预编译 release 二进制** `mail-server-linux-amd64`
-打包成 Alpine 运行镜像（**不会从 Go 源码编译**），读取 `deploy/.env`，映射 25/587/143/993
+它通过 `Dockerfile.runtime` 把已下载校验的**预编译 release 二进制**（使用遗留活动文件名
+`mail-server-linux-amd64`，其内容与宿主机架构一致）打包成 Alpine 运行镜像（**不会从 Go 源码编译**），读取 `deploy/.env`，映射 25/587/143/993
 与宿主机回环 `127.0.0.1:18080:8080`，并挂载 `deploy/data/maildir`、`deploy/data/backups`、
 `deploy/data/spool`。**它不包含也不启动 PostgreSQL，也不会把数据库暴露到公网**；请另外准备
 PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compose 服务，或服务器面板自带的 PostgreSQL），
@@ -31,20 +31,23 @@ PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compo
 
 ### 步骤
 
-1. 准备一台 Linux 服务器，为 `deploy/data/maildir`、`deploy/data/backups` 和 PostgreSQL 数据
+1. 准备一台 Linux 服务器（x86_64/amd64 或 aarch64/arm64），为 `deploy/data/maildir`、`deploy/data/backups` 和 PostgreSQL 数据
    准备持久化磁盘；不要把邮件只保存在容器临时层。
 2. 安装脚本和示例命令实际需要的依赖：Docker Engine 及 Compose v2 插件（`docker compose`）、
    `curl`、`python3`（`update.sh` 用它解析 GitHub Release JSON，`smoke-check.sh` 用它做
    SMTP/IMAPS 端口探测）、`openssl`（生成 `ADMIN_TOKEN`/`BACKUP_ENCRYPTION_KEY` 及测试证书）、
    GNU coreutils（`sha256sum`、`od`、`tr`、`sort -V`、`tail`、`mktemp`、`cp`、`mv`、`rm`、
    `mkdir`、`chmod`）、`grep`、`sed`；`update.sh` 另外使用 POSIX `sh` 内置/常见命令（`dirname`、
-   `basename`、`cat`、`ls`、`sleep`）。若在宿主机初始化数据库还需要 PostgreSQL 客户端
+   `basename`、`cat`、`ls`、`uname`、`sleep`）。若在宿主机初始化数据库还需要 PostgreSQL 客户端
    （`psql`/`createdb`）。
    可选 `GITHUB_TOKEN` 仅用于缓解 GitHub API 限流；原生 systemd 方式还需要 `systemd` 以及用于
    Webmail HTTPS 的反向代理（Nginx/Caddy/OpenResty 等）。然后为 MailGO 创建独立的 PostgreSQL
    数据库与账号，不要把 PostgreSQL 开放到公网。
-3. 从 GitHub Releases 下载带标签版本的 `mail-server-linux-amd64` 和 `checksums.txt`，校验
-   SHA-256 后放到 `deploy/` 目录，与 `docker-compose.yml` 同级。随附 Compose 只使用这个二进制
+3. 从 GitHub Releases 下载适用于宿主机架构的 release 二进制（x86_64/amd64 用
+   `mail-server-linux-amd64`，aarch64/arm64 用 `mail-server-linux-arm64`）和 `checksums.txt`，
+   校验 `checksums.txt` 中对应文件名的 SHA-256 后，保存为 `Dockerfile.runtime` 使用的遗留活动
+   文件名 `mail-server-linux-amd64` 并放到 `deploy/` 目录，与 `docker-compose.yml` 同级
+   （直接运行 `update.sh` 会自动完成架构选择、校验与放置）。随附 Compose 只使用这个二进制
    打包运行镜像；根目录 `Dockerfile` 是从源码构建的**另一条独立路径**（见下文“用根目录
    Dockerfile 从源码构建”），不能用 `deploy/` 下的 `docker compose up --build` 直接编译源码。
 4. 复制 `deploy/.env.example` 为 `deploy/.env`，执行 `chmod 600 deploy/.env`。`.env` 已被
@@ -183,18 +186,27 @@ docker ps --filter name=mailgo
   旧版本未加密 ZIP 归档仍可恢复。
 - 归档不包含外部 TLS 证书/私钥、`.env`、上传脚本本身以及发件队列/spool，请另行备份这些外部文件；
   恢复后重新配置 `.env` 并检查队列/备份/监控。加密归档的离线裸机恢复步骤见英文 README。
-- 版本化 Docker 部署使用 `deploy/update.sh`：默认部署最新稳定 GitHub Release（校验 SHA-256），
-  `./update.sh vX.Y.Z` 指定版本，`./update.sh status` 查看本地版本，`./update.sh pre-tags` 恢复
-  升级前快照；`MAILGO_AUTO_ROLLBACK=1` 健康检查失败时自动回滚。请在部署目录执行脚本，部署/回滚后
-  用只读 `MAILGO_DIR="$PWD" ./smoke-check.sh` 检查（不在部署目录调用时需显式设 `MAILGO_DIR`）。
-  脚本与示例命令依赖 `docker` + Compose v2、`curl`、`python3`、`openssl`、GNU coreutils
-  （`sha256sum`、`od`、`tr`、`sort -V`、`tail`、`mktemp`、`cp`、`mv`、`rm`、`mkdir`、`chmod`）、
-  `grep`、`sed` 及 POSIX `sh` 常用命令（`dirname`、`basename`、`cat`、`ls`、`sleep`）；可选
-  `GITHUB_TOKEN`；初始化数据库另需 `psql`/`createdb`。升级/回滚前确认数据库变更为向后兼容的
-  扩展式变更并先做备份。
+- 版本化 Docker 部署使用 `deploy/update.sh`：通过 `uname -m` 检测宿主机架构
+  （`x86_64`/`amd64` -> `amd64`，`aarch64`/`arm64` -> `arm64`，不支持的架构会明确报错），
+  从 GitHub Release 下载匹配的 `mail-server-linux-$ARCH` 与 `checksums.txt`，按精确文件名校验
+  SHA-256 与 ELF 头，并缓存到 `releases/<tag>/mail-server-linux-$ARCH`。活动路径继续使用遗留
+  文件名 `mail-server-linux-amd64` 以兼容 `deploy/Dockerfile.runtime`，但其内容与宿主机架构一致
+  （amd64 或 arm64）；`releases/pre-tags/mail-server-linux-amd64` 也在所有架构上保留遗留快照
+  文件名。`./update.sh vX.Y.Z` 指定版本，`./update.sh status` 查看本地版本及活动二进制 SHA-256，
+  `./update.sh pre-tags` 恢复升级前快照；`MAILGO_AUTO_ROLLBACK=1` 健康检查失败时按当前架构缓存
+  的对应版本（或遗留 `pre-tags` 路径）自动回滚；已有 amd64 缓存和 `pre-tags` 快照继续兼容。
+  请在部署目录执行脚本，部署/回滚后用只读 `MAILGO_DIR="$PWD" ./smoke-check.sh` 检查（不在部署
+  目录调用时需显式设 `MAILGO_DIR`）。脚本与示例命令依赖 `docker` + Compose v2、`curl`、
+  `python3`、`openssl`、GNU coreutils（`sha256sum`、`od`、`tr`、`sort -V`、`tail`、`mktemp`、
+  `cp`、`mv`、`rm`、`mkdir`、`chmod`）、`grep`、`sed` 及 POSIX `sh` 常用命令（`dirname`、
+  `basename`、`cat`、`ls`、`uname`、`sleep`）；可选 `GITHUB_TOKEN`；初始化数据库另需
+  `psql`/`createdb`。升级/回滚前确认数据库变更为向后兼容的扩展式变更并先做备份。
   脚本不会覆盖生产环境定制的 `docker-compose.yml`。
 
 ## 6. CI 与真实生产/客户端边界
+
+GitHub Actions 的 `build` 与 tag `release` 任务会交叉编译 `linux/amd64` 与 `linux/arm64` 静态
+二进制并生成包含两者校验和的 `checksums.txt`；Gitea Actions 也会编译这两种架构。
 
 GitHub Actions 的 `test` 任务在串行 PostgreSQL 测试后运行真实服务回环 E2E：在 CI 内编译原生 Go
 程序、只创建随机隔离的 `mailgo_e2e_*` 数据库、只在 `127.0.0.1` 高端口启动服务、使用临时测试

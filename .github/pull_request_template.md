@@ -17,7 +17,7 @@ Closes #
 - [ ] `gofmt -l .` produces no output
 - [ ] `go vet ./...` passes
 - [ ] `go test -count=1 ./...` passes
-- [ ] `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` passes and the output binary is removed
+- [ ] `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` and `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/server` pass and the output binaries are removed
 - [ ] `git diff --check` passes
 
 Node.js is not required for local L1. If Node.js is available locally, `node --check internal/webapi/static/app.js` and `node internal/webapi/tests/app.test.js` may be run as optional extra checks; the GitHub Actions `test` job is the authoritative runner for both Node checks.

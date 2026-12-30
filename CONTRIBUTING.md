@@ -23,12 +23,12 @@ Run the L1 static checks before pushing. Do not start local preview servers or h
 - `gofmt -l .` (output must be empty)
 - `go vet ./...`
 - `go test -count=1 ./...`
-- `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the resulting binary after verification)
+- `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` and `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/server` (remove the resulting binaries after verification)
 - `git diff --check`
 
 Node.js is not required for local L1. When Node.js is available locally, `node --check internal/webapi/static/app.js` and `node internal/webapi/tests/app.test.js` may be run as optional extra checks.
 
-GitHub Actions runs the Go suite with the race detector (`go test -race -count=1 ./...`), while Gitea Actions runs the non-race suite with `-count=1` and cross-compiles the Linux amd64 binary. GitHub Actions `test` is the authoritative runner for both Node checks (`node --check internal/webapi/static/app.js` and `node internal/webapi/tests/app.test.js`); the Gitea workflow does not run Node.
+GitHub Actions runs the Go suite with the race detector (`go test -race -count=1 ./...`), while Gitea Actions runs the non-race suite with `-count=1` and cross-compiles the Linux amd64 and arm64 binaries. GitHub Actions `test` is the authoritative runner for both Node checks (`node --check internal/webapi/static/app.js` and `node internal/webapi/tests/app.test.js`); the Gitea workflow does not run Node.
 
 ## Changelog
 
