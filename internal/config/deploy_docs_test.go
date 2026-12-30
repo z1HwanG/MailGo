@@ -68,9 +68,16 @@ func TestDeployEnvExampleCoversAllRuntimeKeys(t *testing.T) {
 	if got["ADMIN_TOKEN"] != "" || got["BOOTSTRAP_ADMIN_PASSWORD"] != "" || got["BOOTSTRAP_ADMIN_EMAIL"] != "" {
 		t.Fatal(".env.example must not ship enabled admin/bootstrap credentials")
 	}
-	for _, forbidden := range []string{"BEGIN PRIVATE KEY", "z1hwang", "git.z1hwang.cn"} {
-		if strings.Contains(string(raw), forbidden) {
-			t.Fatalf(".env.example contains forbidden real/private value %q", forbidden)
+	if strings.Contains(string(raw), "BEGIN PRIVATE KEY") {
+		t.Fatal(".env.example must not ship a private key")
+	}
+	if regexp.MustCompile(`(?i)(https?://|ssh://|git@)`).Match(raw) {
+		t.Fatal(".env.example must not contain concrete repository or service URLs")
+	}
+	credentialURLRe := regexp.MustCompile(`://[^\s:@/]+:[^\s@/]+@([^\s:/?#]+)`)
+	for _, m := range credentialURLRe.FindAllStringSubmatch(string(raw), -1) {
+		if !strings.HasPrefix(m[1], "REPLACE_WITH_") {
+			t.Fatalf(".env.example must not embed credentials for a concrete host %q", m[1])
 		}
 	}
 }

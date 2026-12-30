@@ -102,7 +102,7 @@ curl -fsS http://127.0.0.1:18080/healthz
 MAILGO_DIR="$PWD" ./smoke-check.sh   # read-only health/container/port/log check for this directory
 ```
 
-`smoke-check.sh` defaults `MAILGO_DIR` to the production app directory; when running it from
+`smoke-check.sh` defaults `MAILGO_DIR` to its own script directory; when running it from
 another deployment directory, pass `MAILGO_DIR="$PWD"` as shown so container log checks and
 `current-release` reporting use your real directory. The same applies to `update.sh` when run
 outside its own deployment directory (`MAILGO_DIR=/path/to/deploy ./update.sh ...`).

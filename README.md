@@ -294,7 +294,7 @@ Scripts and example commands require Docker Engine with Compose v2 (`docker comp
 MAILGO_DIR="$PWD" ./smoke-check.sh
 ```
 
-`smoke-check.sh` defaults `MAILGO_DIR` to the production app directory; from any other deployment directory pass `MAILGO_DIR="$PWD"` as shown (and likewise set `MAILGO_DIR` for `update.sh` if invoking it outside its own directory) so release/version/log checks point at your real deployment directory. The root `Dockerfile` source-build path is separate from this release-binary Compose workflow; see [docs/deployment.md](docs/deployment.md) for its explicit `docker build`/`docker run` usage.
+`smoke-check.sh` defaults `MAILGO_DIR` to the directory containing the script; from any other deployment directory pass `MAILGO_DIR="$PWD"` as shown (and likewise set `MAILGO_DIR` for `update.sh` if invoking it outside its own directory) so release/version/log checks point at your real deployment directory. The root `Dockerfile` source-build path is separate from this release-binary Compose workflow; see [docs/deployment.md](docs/deployment.md) for its explicit `docker build`/`docker run` usage.
 
 What `update.sh` does:
 

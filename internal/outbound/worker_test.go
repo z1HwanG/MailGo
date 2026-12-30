@@ -19,8 +19,8 @@ import (
 func TestNormalizeAddress(t *testing.T) {
 	cases := map[string]string{
 		"Alice <Alice@Example.com>":         "alice@example.com",
-		`"ryan wong" <z1hwang@foxmail.com>`: "z1hwang@foxmail.com",
-		"<mail@z1.cn.eu.org>":               "mail@z1.cn.eu.org",
+		`"Example User" <User@Example.org>`: "user@example.org",
+		"<Bracket@Example.com>":             "bracket@example.com",
 		" bob@example.net ":                 "bob@example.net",
 	}
 	for in, want := range cases {
