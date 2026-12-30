@@ -571,7 +571,7 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
   assert.strictEqual(h.sb.state.compose.draftId, 12);
   assert.strictEqual(h.$('msgDetail').classList.contains('detail-loading'), false, 'opening a draft clears detail loading state');
   const normal = harness();
-  normal.sb.api = async () => ({ id: 32, folder: 'INBOX', subject: 'n', from: 'a@b.co', body: 'hi', html: '' });
+  normal.sb.api = async () => ({ id: 32, folder: 'INBOX', subject: 'n', from: 'alice@example.com', body: 'hi', html: '' });
   await normal.sb.openMessage(32);
   assert.strictEqual(normal.sb.state.currentMsg.id, 32);
   assert.strictEqual(normal.calls.compose.length, 0, 'INBOX message must not open in draft editor');
@@ -582,7 +582,7 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
     return { ok: true, blob: async () => ({}) };
   });
   fwd.sb.state.currentMsg = {
-    id: 55, from: 'a@b.co', subject: 'FW', body: 'hi', attachments: [{ index: 0, filename: 'a.txt' }],
+    id: 55, from: 'alice@example.com', subject: 'FW', body: 'hi', attachments: [{ index: 0, filename: 'a.txt' }],
   };
   fwd.sb.replyToMessage('forward');
   await new Promise((r) => setTimeout(r, 5));
@@ -669,7 +669,7 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
       offsets.push(offset);
       return {
         total,
-        messages: offset === lastOffset ? [{ id: 1, folder: 'INBOX', from: 'a@b.co', subject: 's', date: '', flags: ['\\Seen'] }] : [],
+        messages: offset === lastOffset ? [{ id: 1, folder: 'INBOX', from: 'alice@example.com', subject: 's', date: '', flags: ['\\Seen'] }] : [],
         stats: {},
       };
     };
@@ -688,7 +688,7 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
   const normalOffsets = [];
   normalUi.sb.api = async (path) => {
     normalOffsets.push(Number(new URL(path, 'https://mail.example').searchParams.get('offset')));
-    return { total: 45, messages: [{ id: 2, folder: 'INBOX', from: 'a@b.co', subject: 'n', date: '', flags: ['\\Seen'] }], stats: {} };
+    return { total: 45, messages: [{ id: 2, folder: 'INBOX', from: 'alice@example.com', subject: 'n', date: '', flags: ['\\Seen'] }], stats: {} };
   };
   await normalUi.loadMessages();
   assert.deepStrictEqual(normalOffsets, [30], 'normal last page does not refetch');
@@ -702,7 +702,7 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
     const offset = Number(new URL(path, 'https://mail.example').searchParams.get('offset'));
     retryCapOffsets.push(offset);
     if (retryCapOffsets.length <= 2) return { total: Math.max(1, offset), messages: [], stats: {} };
-    return { total: 99, messages: [{ id: 9, folder: 'INBOX', from: 'a@b.co', subject: 'ok', date: '', flags: ['\\Seen'] }], stats: {} };
+    return { total: 99, messages: [{ id: 9, folder: 'INBOX', from: 'alice@example.com', subject: 'ok', date: '', flags: ['\\Seen'] }], stats: {} };
   };
   await retryCapUi.loadMessages();
   assert.deepStrictEqual(retryCapOffsets, [100, 99], 'clamp refetch is bounded to one corrective retry');
@@ -724,12 +724,12 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
     ['发票', '星标 · 搜索“发票” · 1-30 / 共 30 封'],
   ]) {
     const rows = Array.from({ length: 30 }, (_, i) => ({
-      id: i + 1, folder: 'INBOX', from: 'a@b.co', subject: 's' + i, date: '', flags: ['\\Seen', '\\Flagged'],
+      id: i + 1, folder: 'INBOX', from: 'alice@example.com', subject: 's' + i, date: '', flags: ['\\Seen', '\\Flagged'],
     }));
     const starUi = uiHarness({
       state: {
         folder: 'INBOX', filter: 'starred', quickView: '', query, offset: 30, limit: 30, total: 31,
-        messages: [{ id: 31, folder: 'INBOX', from: 'a@b.co', subject: 'last', date: '', flags: ['\\Seen', '\\Flagged'] }],
+        messages: [{ id: 31, folder: 'INBOX', from: 'alice@example.com', subject: 'last', date: '', flags: ['\\Seen', '\\Flagged'] }],
         selectedIds: new Set([31]), currentMsg: { id: 31, folder: 'INBOX', flags: ['\\Seen', '\\Flagged'] },
       },
     });
@@ -775,7 +775,7 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
     const offset = Number(url.searchParams.get('offset'));
     if (folder === 'INBOX' && offset === 60) return Promise.resolve({ total: 50, messages: [], stats: {} });
     if (folder === 'INBOX' && offset === 30) return new Promise((resolve) => { resolveStaleRetry = resolve; });
-    return Promise.resolve({ total: 1, messages: [{ id: 7, folder: 'Sent', from: 'x@y.co', subject: 'new', date: '', flags: ['\\Seen'] }], stats: {} });
+    return Promise.resolve({ total: 1, messages: [{ id: 7, folder: 'Sent', from: 'bob@example.com', subject: 'new', date: '', flags: ['\\Seen'] }], stats: {} });
   };
   const staleFirst = staleUi.loadMessages();
   await new Promise((resolve) => setTimeout(resolve, 0));
