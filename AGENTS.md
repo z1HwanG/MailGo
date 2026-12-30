@@ -43,13 +43,15 @@ Run static checks only — do not start a local web preview server or open headl
 - Use short-lived topic branches (aim ≤ 1–2 days, ≤ ~400 effective lines per PR, one concern per PR):
   - `feat/<issue>-<desc>` (new features), `fix/<issue>-<desc>` (bugs), `refactor/<desc>`, `chore/<desc>`, `docs/<desc>`
   - `hotfix/<desc>`: urgent production fix. If `main` contains unreleasable work, branch from the last production tag (`git checkout -b hotfix/x v0.0.1`), release `v0.0.2` from it, then **merge `hotfix/x` back into `main`** so the fix is not lost in the next release.
+- **WIP=1 — one active PR at a time:** keep at most one active topic branch / open PR at a time ("submit one, verify one, merge one"). Do not open the next branch or PR until the current PR is merged or closed, `main` is synced to the private Gitea mirror, and L3 is green for that commit. Multiple open Issues are allowed as backlog.
 - Merge via **Squash Merge** on GitHub (`Closes #<issue>` in PR body auto-closes the linked issue). Branch commits inside a PR can be WIP; the squashed commit on `main` uses Conventional Commits (`feat(scope): ...`, `fix(scope): ...`).
-- GitHub repository settings: squash merge only, `Automatically delete head branches` enabled. `Dependabot` is enabled weekly for Go modules and GitHub Actions.
+- GitHub repository settings: squash merge only, `Automatically delete head branches` enabled. `Dependabot` is enabled weekly for Go modules and GitHub Actions with `open-pull-requests-limit: 1` per ecosystem; GitHub Actions updates are grouped into a single PR while Go module updates stay ungrouped.
 - Line endings: `.gitattributes` forces `eol=lf` for shell scripts and text files (`*.ps1`/`*.bat` stay CRLF). Never commit CRLF shell scripts.
 
 ## Autonomous Execution, Merge Confirmation, and Release Confirmation
 
 - For an implementation or fix request, autonomously execute through a reviewable, CI-green PR: Issue -> branch -> L1 -> PR -> L2 CI. Then stop and report the PR URL, CI status, target version, and release impact. Do **not** merge the PR automatically.
+- **WIP=1:** if another topic branch or PR is active, do not start a new branch or PR. Finish the current one (merge or close), sync `main` to the private Gitea mirror, and pass L3 first; multiple open Issues may remain as backlog.
 - **Merging always requires explicit user confirmation.** A generic request to implement, fix, review, continue, or follow the workflow does not authorize a merge. Ask the user to confirm the merge before taking any merge action.
 - A merge confirmation authorizes only Squash Merge -> Gitea `main` sync -> L3 CI. It does **not** authorize a version Tag, GitHub Release, or production deployment.
 - **Release and deployment require a separate explicit user confirmation after one or more PRs are merged.** Release confirmation authorizes the full remaining chain without further prompts: release-prep changelog PR if needed -> Gitea sync and L3 CI -> immutable version Tag -> push Tag to both remotes -> GitHub Release -> SSH production deployment -> smoke check -> end-to-end verification.
@@ -91,9 +93,9 @@ Keep both workflow files in their respective directories — GitHub reads `.gith
   - Branch push (`main`) and PRs do **not** publish any `latest` release anymore.
 - **Gitea Actions** (`.gitea/workflows/build.yml`):
   - Job `build` **must use the self-hosted runner label configured in `.gitea/workflows/build.yml`** (referred to as "the Gitea runner" below).
-  - Runner facts: `hostexecutor` runner with no container isolation, `git`, `curl`, `node` v22 preinstalled, **Go is not preinstalled in `PATH`**; outbound HTTPS to the Go download host works. Exact runner version/user details live in local private notes.
+  - Runner facts: self-hosted shell runner with no container isolation, `git`, `curl`, `node` v22 preinstalled, **Go is not preinstalled in `PATH`**; outbound HTTPS to the Go download host works. Exact runner version/user details live in local private notes.
   - Workflow checks out via `git init` + `git fetch --depth 1 <private-mirror-url> <sha>`, installs/caches Go `1.26.0` under `$HOME/.cache/mailgo-toolchain/`, then runs `gofmt` check, `go test -count=1 ./...`, `go vet ./...`, `node --check` and builds `mail-server-linux-amd64`.
-  - Workflow triggers on `push` only (all branches and tags on Gitea) — do **not** add a `pull_request` trigger: on a public repository, fork PR code would run directly on the `hostexecutor` runner host without container isolation. Pushing a topic branch to Gitea on demand gives a pre-merge Gitea-runner check for risky changes; delete the Gitea branch after.
+  - Workflow triggers on `push` only (all branches and tags on Gitea) — do **not** add a `pull_request` trigger: on a public repository, fork PR code would run directly on the self-hosted shell runner host without container isolation. Pushing a topic branch to Gitea on demand gives a pre-merge Gitea-runner check for risky changes; delete the Gitea branch after.
 
 Gate rules:
 1. **L1 Local static gate** (before pushing a topic branch — never start a local server or browser preview):
@@ -115,7 +117,8 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
 - See `SECURITY.md` for private vulnerability reporting; do not ask reporters to open public issues.
 - Do not configure repository secrets for workflows triggered by untrusted fork PRs.
 - Review PRs touching `AGENTS.md`, `.github/workflows/`, `.gitea/workflows/` or `deploy/` carefully before merging.
-- The Gitea runner is a `hostexecutor` runner with no container isolation: keep `.gitea/workflows/build.yml` triggered by `push` only (requires write access), never `pull_request`.
+- The Gitea runner is a self-hosted shell runner with no container isolation: keep `.gitea/workflows/build.yml` triggered by `push` only (requires write access), never `pull_request`.
+- **No deployment fingerprints in public content.** Public Issues, PR bodies, comments, templates, docs, and commit messages must not contain the server host/IP, SSH alias, production app directory, panel/WAF product names, private mirror URL/account, runner label/version/user, or local proxy ports. Use placeholders such as `<prod>`, `<app-dir>`, and `<private-mirror-url>`; exact values live only in local private notes. Never include fingerprints in new public content.
 - Public GitHub Actions logs and artifacts are visible to everyone; never upload secrets or private configuration in artifacts or logs.
 
 ## Database & Storage Safety (Expand-Contract)
@@ -149,7 +152,7 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
 4. Wait for GitHub `test` and `build` checks to pass. Do **not** merge. Report the PR URL, CI result, target version, and release impact, then request explicit user confirmation to merge.
 5. After the user explicitly confirms the merge, Squash Merge the PR on GitHub; the topic branch is auto-deleted. Sync `main` to Gitea and pass L3. Do not create a Tag, Release, or deployment yet:
    `git checkout main && git pull origin main && git push gitea main`
-   Confirm Gitea Actions run for this SHA succeeds on the Gitea runner.
+   Confirm Gitea Actions run for this SHA succeeds on the Gitea runner. Only after this L3 pass may the next Issue/branch/PR begin (WIP=1).
 6. Stop and request a separate explicit confirmation to publish and deploy the next release. If the user already gave a combined instruction such as `merge and release` or `merge and deploy`, continue without asking again.
 7. After release confirmation, finalize `CHANGELOG.md` as described in the Changelog Policy, create and merge the release-prep PR under that confirmation, then tag and push the immutable release (`-` suffix like `-rc.1` creates a GitHub prerelease):
    `git tag -a v0.0.2 -m "Release v0.0.2"`

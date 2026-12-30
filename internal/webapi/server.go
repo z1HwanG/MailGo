@@ -273,7 +273,7 @@ func (s *Server) cookieSession(r *http.Request) (sessionEntry, string, bool) {
 }
 
 // isSecureRequest reports whether the client reached MailGO over HTTPS, either directly
-// or through a TLS-terminating reverse proxy (e.g. 1Panel OpenResty).
+// or through a TLS-terminating reverse proxy.
 func isSecureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true

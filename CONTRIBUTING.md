@@ -11,7 +11,9 @@
 - `main` is the only long-lived branch; do not create a permanent `dev` branch.
 - Use short-lived branches such as `feat/<issue>-<desc>`, `fix/<issue>-<desc>`, `refactor/<desc>`, `chore/<desc>`, or `docs/<desc>`.
 - Pull requests are Squash Merged on GitHub only after explicit maintainer confirmation. Include `Closes #<issue>` in the PR body and fill in the PR template.
+- **WIP=1:** keep at most one active topic branch / open PR at a time — submit one, verify one, merge one. Do not open the next branch or PR until the current PR is merged or closed, `main` is synced to the private mirror, and L3 is green. Multiple open Issues are fine as backlog.
 - Keep each PR focused on one concern and small enough to review safely.
+- Public Issues, PR bodies, comments, templates, docs, and commit messages must not contain deployment fingerprints (server host/IP, SSH alias, production app directory, panel/WAF product names, private mirror URL/account, runner label/version/user, local proxy ports). Use placeholders such as `<prod>`, `<app-dir>`, and `<private-mirror-url>`; exact values live only in local private notes.
 
 ## Local Checks
 
@@ -25,7 +27,7 @@ Run the L1 static checks before pushing. Do not start local preview servers or h
 - `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` (remove the resulting binary after verification)
 - `git diff --check`
 
-GitHub Actions runs the Go suite with the race detector (`go test -race -count=1 ./...`), while Gitea Actions runs the non-race suite with `-count=1` and cross-compiles the Linux amd64 binary. Both workflows run `node --check internal/webapi/static/app.js`; the standalone Node regression (`node internal/webapi/tests/app.test.js`) is a local L1 check and is not currently run by either CI workflow.
+GitHub Actions runs the Go suite with the race detector (`go test -race -count=1 ./...`), while Gitea Actions runs the non-race suite with `-count=1` and cross-compiles the Linux amd64 binary. Both workflows run `node --check internal/webapi/static/app.js`; GitHub Actions also runs the standalone Node regression (`node internal/webapi/tests/app.test.js`) in its `test` job, while the Gitea workflow does not.
 
 ## Changelog
 

@@ -77,7 +77,7 @@ PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compo
    curl -fsS http://127.0.0.1:18080/healthz    # 应返回 ok
    MAILGO_DIR="$PWD" ./smoke-check.sh      # 只读检查本目录部署的健康、容器、端口与近期日志
    ```
-   `smoke-check.sh` 默认 `MAILGO_DIR` 为生产部署目录；在其他部署目录运行必须像上面
+   `smoke-check.sh` 默认 `MAILGO_DIR` 为脚本所在目录；在其他部署目录运行必须像上面
    一样显式传 `MAILGO_DIR="$PWD"`（`update.sh` 在非自身目录调用同理），这样版本/日志检查才会指向
    你的真实部署目录。
 10. 通过 HTTPS 反向代理（或首次使用 SSH 隧道到 `127.0.0.1:18080`）打开 Webmail/管理界面，使用

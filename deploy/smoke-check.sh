@@ -2,7 +2,8 @@
 set -eu
 
 # Post-deploy smoke check for MailGO on the production host (does NOT change any state).
-APP_DIR="${MAILGO_DIR:-/opt/1panel/apps/mailgo/mailgo}"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+APP_DIR="${MAILGO_DIR:-$SCRIPT_DIR}"
 HEALTH_URL="${MAILGO_HEALTH_URL:-http://127.0.0.1:18080/healthz}"
 SMTP_PORT="${MAILGO_SMTP_PORT:-25}"
 IMAPS_PORT="${MAILGO_IMAPS_PORT:-993}"

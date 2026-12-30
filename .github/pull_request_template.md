@@ -26,5 +26,9 @@ Closes #
 - [ ] User-visible changes are recorded under `[Unreleased]` in `CHANGELOG.md`
 - [ ] Internal or documentation-only change with no changelog entry required (explain):
 
+## Workflow Hygiene
+- [ ] Public content contains no deployment fingerprints (placeholders only; exact server, mirror, and runner details stay in local private notes)
+- [ ] This is the only active open PR (submit one, verify one, merge one)
+
 ## Post-Deployment Verification
-<!-- List the endpoints, ports, or UI behavior that require special verification after deployment to 1panel. -->
+<!-- List the endpoints, ports, or UI behavior that require special verification after deployment to production. -->
