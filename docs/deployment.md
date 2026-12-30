@@ -29,7 +29,7 @@ Compose file defines only the `mail` service: it packages the verified prebuilt 
 not compile Go source), reads `.env`, maps SMTP/IMAP/Webmail ports, mounts `./data/maildir`,
 `./data/backups`, and `./data/spool`, and binds the Webmail HTTP port to
 `127.0.0.1:18080:8080`. It does **not** start or expose PostgreSQL: provision PostgreSQL 17
-separately (a managed/private instance, a private Compose service you add, or 1Panel's
+separately (a managed/private instance, a private Compose service you add, or a server panel's
 PostgreSQL service), keep it off the public Internet, and make it reachable from the `mail`
 container.
 
@@ -102,7 +102,7 @@ curl -fsS http://127.0.0.1:18080/healthz
 MAILGO_DIR="$PWD" ./smoke-check.sh   # read-only health/container/port/log check for this directory
 ```
 
-`smoke-check.sh` defaults `MAILGO_DIR` to `/opt/1panel/apps/mailgo/mailgo`; when running it from
+`smoke-check.sh` defaults `MAILGO_DIR` to the production app directory; when running it from
 another deployment directory, pass `MAILGO_DIR="$PWD"` as shown so container log checks and
 `current-release` reporting use your real directory. The same applies to `update.sh` when run
 outside its own deployment directory (`MAILGO_DIR=/path/to/deploy ./update.sh ...`).
