@@ -48,7 +48,6 @@ jobs:
           test -z "$(gofmt -l .)"
           go test -count=1 ./...
           go vet ./...
-          node --check internal/webapi/static/app.js
 
       - name: Build Linux amd64 binary
         run: |

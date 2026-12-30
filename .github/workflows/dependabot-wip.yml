@@ -1,0 +1,47 @@
+name: dependabot-wip
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  enforce-single-dependabot-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Keep only the oldest open Dependabot PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          prs="$(gh pr list --state open --limit 100 --json number,author,createdAt)"
+          mapfile -t newer_prs < <(
+            printf '%s\n' "$prs" | jq -r '
+              [ .[]
+                | select((.author.login // "") | ascii_downcase | contains("dependabot"))
+              ]
+              | sort_by([.createdAt, .number])
+              | .[1:]
+              | .[]
+              | .number
+            '
+          )
+          if [ "${#newer_prs[@]}" -eq 0 ]; then
+            echo "No newer Dependabot PRs to close."
+            exit 0
+          fi
+          status=0
+          for number in "${newer_prs[@]}"; do
+            echo "Closing newer Dependabot PR #$number to enforce WIP=1."
+            if ! gh pr close "$number" --delete-branch --comment "Closing this Dependabot PR to enforce the repository's WIP=1 rule (one active pull request at a time). The oldest open Dependabot PR is kept so it can be reviewed and merged first; this PR is closed and deferred and can be reopened or recreated after the active PR is merged."; then
+              echo "Failed to close Dependabot PR #$number." >&2
+              status=1
+            fi
+          done
+          exit "$status"
