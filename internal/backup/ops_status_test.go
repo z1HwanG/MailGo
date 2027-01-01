@@ -33,7 +33,7 @@ func (e *opsTestExporter) ExportCoreTables(context.Context) (map[string][]map[st
 func TestBackupOpsStatusPersistsAcrossRestartAndUsesSidecars(t *testing.T) {
 	mailDir := t.TempDir()
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/msg.eml", "Subject: ops\r\n\r\nbody")
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}, AllowPlaintext: true}
 
 	st0, err := svc.OpsStatus(context.Background())
 	if err != nil || st0.LastRunState != "" {
@@ -50,7 +50,7 @@ func TestBackupOpsStatusPersistsAcrossRestartAndUsesSidecars(t *testing.T) {
 	}
 
 	secretErr := errors.New("raw secret /abs/path/alice@example.com token=topsecret")
-	failedSvc := &Service{Dir: svc.Dir, Maildir: mailDir, Export: &opsTestExporter{exportErr: secretErr}}
+	failedSvc := &Service{Dir: svc.Dir, Maildir: mailDir, Export: &opsTestExporter{exportErr: secretErr}, AllowPlaintext: true}
 	if _, err := failedSvc.Create(context.Background()); err == nil {
 		t.Fatal("expected manual failure")
 	}
@@ -108,7 +108,7 @@ func TestBackupOpsStatusTimeoutPersistsAndMonitoringFailureDoesNotBreakBackup(t 
 	mailDir := t.TempDir()
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/msg.eml", "Subject: upload ops\r\n\r\nbody")
 	svc := &Service{
-		Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{},
+		Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}, AllowPlaintext: true,
 		UploadCommand: uploadHelperCommand(t), UploadTimeout: 100 * time.Millisecond,
 		uploadEnv: uploadHelperEnv("sleep"),
 	}
@@ -130,7 +130,7 @@ func TestBackupOpsStatusTimeoutPersistsAndMonitoringFailureDoesNotBreakBackup(t 
 		t.Fatalf("persisted timeout after restart/prune = %+v err=%v", st, err)
 	}
 
-	svc2 := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}}
+	svc2 := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}, AllowPlaintext: true}
 	if err := os.Mkdir(svc2.opsStatusPath(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestBackupOpsStatusTimeoutPersistsAndMonitoringFailureDoesNotBreakBackup(t 
 func TestRunSchedulerRecordsScheduledTrigger(t *testing.T) {
 	mailDir := t.TempDir()
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/msg.eml", "Subject: scheduler ops\r\n\r\nbody")
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}, AllowPlaintext: true}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -212,7 +212,7 @@ func TestSlowUploadDoesNotOverwriteNewerBackupState(t *testing.T) {
 				"BACKUP_UPLOAD_HELPER_B_MODE="+tc.bUpload,
 			)
 			svc := &Service{
-				Dir: dir, Maildir: mailDir, Export: exporter,
+				Dir: dir, Maildir: mailDir, Export: exporter, AllowPlaintext: true,
 				UploadCommand: helper, UploadTimeout: 20 * time.Second, uploadEnv: env,
 			}
 			type createResult struct {
@@ -316,7 +316,7 @@ func TestSlowUploadDoesNotOverwriteNewerBackupState(t *testing.T) {
 func TestPreGateCancellationDoesNotOverwriteBackupStatusAndStartedCancelDoes(t *testing.T) {
 	mailDir := t.TempDir()
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/msg.eml", "Subject: cancel policy\r\n\r\nbody")
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}, AllowPlaintext: true}
 	if _, err := svc.Create(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestPreGateCancellationDoesNotOverwriteBackupStatusAndStartedCancelDoes(t *
 
 	ctx, cancel := context.WithCancel(context.Background())
 	canceling := &cancelingExporter{cancel: cancel}
-	svcCancel := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: canceling}
+	svcCancel := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: canceling, AllowPlaintext: true}
 	if _, err := svcCancel.Create(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("started canceled create err = %v", err)
 	}
@@ -367,7 +367,7 @@ func TestPreGateCancellationDoesNotOverwriteBackupStatusAndStartedCancelDoes(t *
 func TestCorruptOrUnknownUploadStateNormalizesToUnknown(t *testing.T) {
 	mailDir := t.TempDir()
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/msg.eml", "Subject: corrupt upload state\r\n\r\nbody")
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &opsTestExporter{}, AllowPlaintext: true}
 	info, err := svc.Create(context.Background())
 	if err != nil {
 		t.Fatal(err)

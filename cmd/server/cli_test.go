@@ -226,7 +226,7 @@ func TestBackupExtractConfigPlaintextSnapshot(t *testing.T) {
 	if err := os.WriteFile(msg, []byte("Subject: plain\r\n\r\nbody"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	svc := &backup.Service{Dir: t.TempDir(), Maildir: mailDir, Export: cliFakeExporter{}}
+	svc := &backup.Service{Dir: t.TempDir(), Maildir: mailDir, Export: cliFakeExporter{}, AllowPlaintext: true}
 	info, err := svc.Create(context.Background())
 	if err != nil {
 		t.Fatalf("create synthetic plaintext archive: %v", err)

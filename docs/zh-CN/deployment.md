@@ -15,7 +15,7 @@
 | 账号与域名 | 管理员建账号/域名、可选邀请/审核/人数上限/限流自助注册、按域 DKIM、DNS 指引与实时检查 | 不会自动调用 DNS 服务商创建记录 |
 | 外发队列 | PostgreSQL 持久化队列、直连 MX STARTTLS 或中继 STARTTLS+PLAIN、退避重试、手动重试/删除 | 没有内建高可用集群 |
 | 退信通知 | 最终失败/部分失败任务向本地发件人 INBOX 写至多一封本地 DSN | 不向外部发件人发送远程 DSN；不回填历史任务 |
-| 备份/恢复 | 定时/手动归档、可选加密 `.zip.enc`、异地命令钩子、校验/恢复/重新索引、离线加密恢复 | 没有内建 S3 客户端（请用 `BACKUP_UPLOAD_COMMAND`）；不包含队列/spool、外部证书/DKIM 私钥文件、上传脚本 |
+| 备份/恢复 | 定时/手动归档、默认加密 `.zip.enc`（可明确选择明文）、异地命令钩子、校验/恢复/重新索引、离线加密恢复 | 没有内建 S3 客户端（请用 `BACKUP_UPLOAD_COMMAND`）；不包含队列/spool、外部证书/DKIM 私钥文件、上传脚本 |
 | 监控 | 受管理员认证保护的 Prometheus `GET /metrics`（队列、磁盘、已加载叶证书、备份/上传状态）、可选冷却告警 | 不提供公开匿名 metrics；无内建 Grafana/面板；无邮件专用告警通道；告警冷却状态为进程内内存状态 |
 | 平台 | Linux x86_64/amd64 与 aarch64/arm64 为支持部署目标，提供预编译 release 二进制（`mail-server-linux-amd64`、`mail-server-linux-arm64`），真实采集磁盘空间（`statfs`）；`update.sh` 自动选择宿主机架构；Windows 使用 `GetDiskFreeSpaceExW` | 其他架构/系统磁盘指标明确显示采集失败；不支持的架构在 `update.sh` 中明确报错；未对全部第三方客户端逐一认证 |
 
@@ -69,6 +69,8 @@ PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compo
    `/etc/mailgo/tls/privkey.pem`）。留空可在无 TLS 情况下本地试跑，但**不要公开用于生产**。
    MailGO 在进程启动时加载证书，续期证书后需重启容器/进程。
 7. 备份与告警（生产强烈建议）：设置不少于 16 字节的随机 `BACKUP_ENCRYPTION_KEY`，离线单独保管；
+   未设置该密钥时 MailGO 会拒绝创建新备份（仅当明确接受明文归档时才设置
+   `BACKUP_ALLOW_PLAINTEXT=true`，明文归档内的密码哈希与 DKIM 私钥为明文）；
    如需异地备份，把上传脚本/程序挂载进容器并设置绝对路径 `BACKUP_UPLOAD_COMMAND`。告警默认关闭
    （`OPS_ALERTS_ENABLED=false`），启用前先在管理界面配置并测试已有通知渠道（不支持邮件通道）。
 8. 首次启动可选：仅在全新空数据库设置一次 `BOOTSTRAP_ADMIN_EMAIL` 与
@@ -181,9 +183,12 @@ docker ps --filter name=mailgo
 
 ## 5. 备份、升级与回滚
 
-- 管理后台“备份与恢复”可设置自动备份间隔/保留数量并手动创建、校验、恢复归档；建议生产开启
-  `BACKUP_ENCRYPTION_KEY` 并离线保存密钥。定期做一次“备份 → 校验 → 恢复到干净目标”演练；
-  旧版本未加密 ZIP 归档仍可恢复。
+- 管理后台“备份与恢复”可设置自动备份间隔/保留数量并手动创建、校验、恢复归档；生产必须设置
+  `BACKUP_ENCRYPTION_KEY` 并离线保存密钥，否则新备份会被拒绝（管理界面会显示当前模式：
+  已加密 / 明文 / 禁止创建）。定期做一次“备份 → 校验 → 恢复到干净目标”演练；
+  旧版本未加密 ZIP 归档仍可恢复，加密归档用创建时的那把密钥读取。
+- DKIM 私钥保存在 PostgreSQL 中，必须静态保护：数据库账号仅授予实际所需权限、数据库与备份卷
+  仅允许 MailGO 进程及其管理员访问、对数据库卷与备份卷启用磁盘加密，并在怀疑泄露后轮换私钥。
 - 归档不包含外部 TLS 证书/私钥、`.env`、上传脚本本身以及发件队列/spool，请另行备份这些外部文件；
   恢复后重新配置 `.env` 并检查队列/备份/监控。加密归档的离线裸机恢复步骤见英文 [docs/features-reference.md](../features-reference.md#bare-metal-recovery-from-an-encrypted-archive-linux-binary)。
 - 版本化 Docker 部署使用 `deploy/update.sh`：通过 `uname -m` 检测宿主机架构

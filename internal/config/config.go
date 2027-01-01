@@ -40,9 +40,11 @@ type Config struct {
 	BackupInterval      time.Duration
 	BackupKeep          int
 	BackupEncryptionKey string
-	BackupUploadCommand string
-	BackupUploadTimeout time.Duration
-	SendLimitPerHour    int
+	// BackupAllowPlaintext allows creating plaintext archives without an encryption key.
+	BackupAllowPlaintext bool
+	BackupUploadCommand  string
+	BackupUploadTimeout  time.Duration
+	SendLimitPerHour     int
 
 	// TLSCertNotAfter is populated from the leaf certificate loaded by main at startup.
 	TLSCertNotAfter         time.Time
@@ -79,6 +81,10 @@ func Load() (Config, error) {
 	backupEncryptionKey := env("BACKUP_ENCRYPTION_KEY", "")
 	if backupEncryptionKey != "" && len(backupEncryptionKey) < 16 {
 		return Config{}, fmt.Errorf("BACKUP_ENCRYPTION_KEY must be at least 16 bytes when set")
+	}
+	backupAllowPlaintext, err := strconv.ParseBool(env("BACKUP_ALLOW_PLAINTEXT", "false"))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid BACKUP_ALLOW_PLAINTEXT")
 	}
 	backupUploadCommand := env("BACKUP_UPLOAD_COMMAND", "")
 	if backupUploadCommand != "" && !filepath.IsAbs(backupUploadCommand) {
@@ -156,6 +162,7 @@ func Load() (Config, error) {
 		BackupInterval:          backupInterval,
 		BackupKeep:              backupKeep,
 		BackupEncryptionKey:     backupEncryptionKey,
+		BackupAllowPlaintext:    backupAllowPlaintext,
 		BackupUploadCommand:     backupUploadCommand,
 		BackupUploadTimeout:     backupUploadTimeout,
 		SendLimitPerHour:        sendLimit,

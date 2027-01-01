@@ -46,6 +46,23 @@ func TestLoadBackupSecuritySettings(t *testing.T) {
 	}
 }
 
+func TestLoadBackupAllowPlaintext(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
+	t.Setenv("ADMIN_TOKEN", "tok")
+	cfg, err := Load()
+	if err != nil || cfg.BackupAllowPlaintext {
+		t.Fatalf("BACKUP_ALLOW_PLAINTEXT default = %v err = %v, want false", cfg.BackupAllowPlaintext, err)
+	}
+	t.Setenv("BACKUP_ALLOW_PLAINTEXT", "true")
+	if cfg, err = Load(); err != nil || !cfg.BackupAllowPlaintext {
+		t.Fatalf("BACKUP_ALLOW_PLAINTEXT=true: allowed=%v err=%v", cfg.BackupAllowPlaintext, err)
+	}
+	t.Setenv("BACKUP_ALLOW_PLAINTEXT", "maybe")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BACKUP_ALLOW_PLAINTEXT") {
+		t.Fatal("Load should reject invalid BACKUP_ALLOW_PLAINTEXT")
+	}
+}
+
 func TestLoadAdminTokensAndAllowIPs(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
 	t.Setenv("ADMIN_TOKEN", "old-token, new-token")

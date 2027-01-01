@@ -171,7 +171,7 @@ func TestBackupFiltersUnindexedBounceDsnPostgres(t *testing.T) {
 	}
 
 	backupDir := t.TempDir()
-	srcBackups := &backup.Service{Dir: backupDir, Maildir: srcMail.Root, Export: srcDB}
+	srcBackups := &backup.Service{Dir: backupDir, Maildir: srcMail.Root, Export: srcDB, AllowPlaintext: true}
 	info, err := srcBackups.Create(ctx)
 	if err != nil {
 		t.Fatalf("create backup: %v", err)

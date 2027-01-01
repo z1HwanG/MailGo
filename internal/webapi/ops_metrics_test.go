@@ -590,7 +590,7 @@ func (opsStaticExporter) ExportCoreTables(context.Context) (map[string][]map[str
 
 func TestOpsLocalStatusSurvivesQueueBudgetTimeout(t *testing.T) {
 	backupDir, dataDir, mailDir := t.TempDir(), t.TempDir(), t.TempDir()
-	backupSvc := &backup.Service{Dir: backupDir, Maildir: mailDir, Export: opsStaticExporter{}}
+	backupSvc := &backup.Service{Dir: backupDir, Maildir: mailDir, Export: opsStaticExporter{}, AllowPlaintext: true}
 	ctx := context.Background()
 	if _, err := backupSvc.Create(ctx); err != nil {
 		t.Fatal(err)

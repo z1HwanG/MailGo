@@ -8,7 +8,7 @@ MailGO is a self-hosted mail server in one static Go binary. It combines SMTP in
 
 - **Single process to run**: one Linux binary serves SMTP, submission, IMAP, Webmail/admin API, backup scheduling, and outbound delivery. The PostgreSQL driver is pure Go, and the embedded UI needs no Node build step.
 - **Built-in Webmail**: a browser-ready mailbox and admin console are embedded in the binary, which reduces the number of services to install and keep updated.
-- **Careful backup and restore**: Maildir plus core PostgreSQL data are archived, optionally encrypted, verified, restored with reindexing, and can support offline recovery. See [docs/features-reference.md](docs/features-reference.md#backups-and-restore) and [docs/deployment.md](docs/deployment.md#backups-restore-and-offline-recovery).
+- **Careful backup and restore**: Maildir plus core PostgreSQL data are archived, encrypted by default unless plaintext is explicitly allowed, verified, restored with reindexing, and can support offline recovery. See [docs/features-reference.md](docs/features-reference.md#backups-and-restore) and [docs/deployment.md](docs/deployment.md#backups-restore-and-offline-recovery).
 - **PostgreSQL is required**: accounts, domains, message metadata, settings, and the outbound queue live in PostgreSQL 17, while message bodies stay in local Maildir.
 - **Source available, not OSI open source**: MailGO uses the [MIT + No Capture License (MITNC-1.1)](LICENSE), which is not OSI-approved. Read it before redistribution or production use.
 
@@ -35,7 +35,7 @@ if [ ! -e deploy/.env ]; then cp deploy/.env.example deploy/.env; fi
 chmod 600 deploy/.env
 ```
 
-Edit `deploy/.env` to set `DATABASE_URL` (reachable from inside the container), `MAIL_HOSTNAME`, and other settings from [deploy/.env.example](deploy/.env.example). Before first use, set a strong `ADMIN_TOKEN` and, for production, a `BACKUP_ENCRYPTION_KEY`. For a new empty database, optionally set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD`, then remove both after first login. See [docs/deployment.md](docs/deployment.md#1-prepare-the-host-and-files) and the [production readiness checklist](docs/deployment.md#production-readiness-checklist).
+Edit `deploy/.env` to set `DATABASE_URL` (reachable from inside the container), `MAIL_HOSTNAME`, and other settings from [deploy/.env.example](deploy/.env.example). Before first use, set a strong `ADMIN_TOKEN` and a `BACKUP_ENCRYPTION_KEY` (at least 16 bytes, kept offline): without it, new backups are refused unless `BACKUP_ALLOW_PLAINTEXT=true` is set explicitly. For a new empty database, optionally set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD`, then remove both after first login. See [docs/deployment.md](docs/deployment.md#1-prepare-the-host-and-files) and the [production readiness checklist](docs/deployment.md#production-readiness-checklist).
 
 For example, release `v0.0.11` publishes only `mail-server-linux-amd64` and `checksums.txt` and has
 no arm64 asset. From `deploy/`, `./update.sh v0.0.11` downloads the matching amd64 asset, verifies

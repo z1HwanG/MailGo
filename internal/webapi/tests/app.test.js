@@ -1829,13 +1829,14 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
     let getBackupsCalls = 0;
     let postCalls = 0;
     let releasePost = null;
+    let settingsResponse = { interval_seconds: 3600, keep: 5 };
     const ui = adminPageHarness({ tab: 'backups', querySelectorAll: () => [] });
     loadAdminPending(ui);
     vm.runInContext(
       "let backupSettingsSavePromise = null; const BACKUP_INTERVAL_UNITS = [{ value: 1, label: '秒' }, { value: 60, label: '分钟' }, { value: 3600, label: '小时' }, { value: 86400, label: '天' }]; const MAX_BACKUP_INTERVAL_SECONDS = 315360000;",
       ui.sb
     );
-    for (const name of ['backupRowsHTML', 'backupIntervalParts', 'backupSettingsEditorHTML', 'bindBackupSettingsEditor', 'waitForPendingBackupSettingsSave', 'renderAdminBackups']) {
+    for (const name of ['backupRowsHTML', 'backupEncryptionModeHTML', 'backupIntervalParts', 'backupSettingsEditorHTML', 'bindBackupSettingsEditor', 'waitForPendingBackupSettingsSave', 'renderAdminBackups']) {
       vm.runInContext(fn(name), ui.sb);
     }
     const intervalInput = ui.$('admBackupIntervalValue');
@@ -1865,7 +1866,7 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
           };
         });
       }
-      if (path === '/api/admin/backup-settings') return { interval_seconds: 3600, keep: 5 };
+      if (path === '/api/admin/backup-settings') return settingsResponse;
       return {};
     };
     await ui.sb.renderAdminBackups({ tab: 'backups', seq: 1 });
@@ -1904,6 +1905,20 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
     assert.strictEqual(intervalInput.value, '11');
     assert.strictEqual(unitSelect.value, '3600');
     assert.strictEqual(keepInput.value, '13', 'backup list refresh preserves unsaved policy inputs');
+    settingsResponse = { interval_seconds: 3600, keep: 5, encryption_mode: 'blocked' };
+    backups.length = 0;
+    activeSeq = 4;
+    await ui.sb.renderAdminBackups({ tab: 'backups', seq: 4 });
+    assert.strictEqual(nowBtn.disabled, true, 'blocked backup mode disables the create button');
+    nowBtn.onclick({ currentTarget: nowBtn });
+    assert.strictEqual(postCalls, 2, 'blocked create handler never posts a backup');
+    const blockedEmpty = ui.sb.backupRowsHTML([], true);
+    assert(blockedEmpty.includes('请先配置密钥并离线保存') && !blockedEmpty.includes('点击「立即创建备份」'));
+    settingsResponse = { interval_seconds: 3600, keep: 5 };
+    activeSeq = 5;
+    await ui.sb.renderAdminBackups({ tab: 'backups', seq: 5 });
+    assert.strictEqual(nowBtn.disabled, false, 'legacy backend without encryption_mode keeps create enabled');
+    assert(ui.sb.backupRowsHTML([], false).includes('点击「立即创建备份」'), 'non-blocked empty list keeps the original create hint');
   }
   {
     const loaded = {
@@ -2073,7 +2088,7 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
       "let backupSettingsSavePromise = null; const BACKUP_INTERVAL_UNITS = [{ value: 1, label: '秒' }, { value: 60, label: '分钟' }, { value: 3600, label: '小时' }, { value: 86400, label: '天' }]; const MAX_BACKUP_INTERVAL_SECONDS = 315360000;",
       ui.sb
     );
-    for (const name of ['backupRowsHTML', 'backupIntervalParts', 'backupSettingsEditorHTML', 'bindBackupSettingsEditor', 'waitForPendingBackupSettingsSave', 'renderAdminBackups']) {
+    for (const name of ['backupRowsHTML', 'backupEncryptionModeHTML', 'backupIntervalParts', 'backupSettingsEditorHTML', 'bindBackupSettingsEditor', 'waitForPendingBackupSettingsSave', 'renderAdminBackups']) {
       vm.runInContext(fn(name), ui.sb);
     }
     const intervalInput = ui.$('admBackupIntervalValue');
@@ -2406,6 +2421,23 @@ const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
     const backupEmpty = backupUi.sb.backupRowsHTML([]);
     assert(backupEmpty.includes('尚无备份') && backupEmpty.includes('「立即创建备份」'));
     assert(!backupEmpty.includes('暂无数据') && !/\d{4}/.test(backupEmpty), 'empty backups do not fabricate a timestamp');
+    vm.runInContext(fn('backupEncryptionModeHTML'), backupUi.sb);
+    const encHtml = backupUi.sb.backupEncryptionModeHTML({ encryption_mode: 'encrypted' });
+    assert(encHtml.includes('新备份模式：已加密') && encHtml.includes('已配置备份加密密钥'));
+    const blockedHtml = backupUi.sb.backupEncryptionModeHTML({ encryption_mode: 'blocked' });
+    assert(blockedHtml.includes('BACKUP_ENCRYPTION_KEY') && blockedHtml.includes('离线保存') && blockedHtml.includes('禁止创建'));
+    const plainHtml = backupUi.sb.backupEncryptionModeHTML({ encryption_mode: 'plaintext' });
+    assert(plainHtml.includes('明文') && plainHtml.includes('风险'));
+    assert.strictEqual(backupUi.sb.backupEncryptionModeHTML({}), '', 'missing encryption_mode does not misreport mode');
+    const withKey = backupUi.sb.backupEncryptionModeHTML({ encryption_mode: 'encrypted', encryption_key: 'secret-passphrase', BACKUP_ENCRYPTION_KEY: 'secret-passphrase' });
+    assert(!withKey.includes('secret-passphrase') && !plainHtml.includes('secret-passphrase'), 'encryption UI never renders key material');
+    Object.assign(backupUi.sb, { formatBytes: String, formatDateFull: String });
+    const rowsHtml = backupUi.sb.backupRowsHTML([
+      { name: 'enc.zip', encrypted: true }, { name: 'plain.zip', encrypted: false }, { name: 'legacy.zip' },
+    ]);
+    assert(rowsHtml.includes('>已加密</span>') && rowsHtml.includes('>明文</span>') && rowsHtml.includes('>未知</span>'));
+    assert(rowsHtml.includes('/api/admin/backups/enc.zip/download') && rowsHtml.includes('data-restore-bk="legacy.zip"') && rowsHtml.includes('data-verify-bk="plain.zip"'),
+      'legacy restore, download, and verify actions remain available');
 
     assert(fn('renderAdminDomains').includes('尚无域名。在上方输入域名并点击「添加域名」。'),
       'empty domain list points to the existing add-domain form');

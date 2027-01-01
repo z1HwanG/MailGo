@@ -23,12 +23,23 @@ func (s *Server) backupSchedule(ctx context.Context) (backup.Schedule, error) {
 	return backup.ScheduleFromSettings(values, fallback), nil
 }
 
-func backupSchedulePayload(schedule backup.Schedule) map[string]any {
+func (s *Server) backupSchedulePayload(schedule backup.Schedule) map[string]any {
 	return map[string]any{
 		"interval_seconds": int64(schedule.Interval / time.Second),
 		"interval":         schedule.Interval.String(),
 		"keep":             schedule.Keep,
+		"encryption_mode":  s.backupEncryptionMode(),
 	}
+}
+
+// backupEncryptionMode reports how new backups are created. It follows the backup
+// service so the admin console and the creation path always agree, and it never
+// exposes key material.
+func (s *Server) backupEncryptionMode() string {
+	if s.backups != nil {
+		return s.backups.EncryptionMode()
+	}
+	return backup.EncryptionMode(s.cfg.BackupEncryptionKey, s.cfg.BackupAllowPlaintext)
 }
 
 func (s *Server) adminGetBackupSettings(w http.ResponseWriter, r *http.Request) {
@@ -39,7 +50,7 @@ func (s *Server) adminGetBackupSettings(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, backupSchedulePayload(schedule))
+	writeJSON(w, http.StatusOK, s.backupSchedulePayload(schedule))
 }
 
 func (s *Server) adminPutBackupSettings(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +90,7 @@ func (s *Server) adminPutBackupSettings(w http.ResponseWriter, r *http.Request) 
 	if s.backups != nil {
 		s.backups.NotifyScheduleChanged()
 	}
-	writeJSON(w, http.StatusOK, backupSchedulePayload(schedule))
+	writeJSON(w, http.StatusOK, s.backupSchedulePayload(schedule))
 }
 
 const inviteCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"

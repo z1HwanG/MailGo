@@ -45,7 +45,7 @@ func TestCreateListVerify(t *testing.T) {
 	mailDir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(mailDir, "alice"), 0o700)
 	_ = os.WriteFile(filepath.Join(mailDir, "alice", "msg.eml"), []byte("Subject: test\r\n\r\nhi"), 0o600)
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true}
 	info, err := svc.Create(context.Background())
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -112,7 +112,7 @@ func TestSchedulerCreatesAndPrunes(t *testing.T) {
 	mailDir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(mailDir, "alice"), 0o700)
 	_ = os.WriteFile(filepath.Join(mailDir, "alice", "msg.eml"), []byte("Subject: test\r\n\r\nhi"), 0o600)
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -163,7 +163,7 @@ func (e *countingExporter) ExportCoreTables(context.Context) (map[string][]map[s
 
 func TestSchedulerAppliesUpdatedSchedule(t *testing.T) {
 	mailDir := t.TempDir()
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &countingExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: &countingExporter{}, AllowPlaintext: true}
 	exporter := svc.Export.(*countingExporter)
 	var mu sync.Mutex
 	schedule := Schedule{Interval: time.Hour, Keep: 5}
@@ -230,7 +230,7 @@ func TestRestoreMaildirStreamsFiles(t *testing.T) {
 	if err := os.WriteFile(msgPath, want, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true}
 	info, err := svc.Create(context.Background())
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -357,7 +357,7 @@ func TestCreateSkipsMaildirTmpAndTransientFiles(t *testing.T) {
 	writeMaildirFile(t, mailDir, "alice@example.com/tmp/partial.eml", "in progress")
 	writeMaildirFile(t, mailDir, ".restore-staging-old/INBOX/cur/msg.eml", "staged")
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/.restore-123", "staged")
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true}
 	info, err := svc.Create(context.Background())
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -404,7 +404,7 @@ func TestCreateCancellationCleansPartialArchive(t *testing.T) {
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/msg.eml", "Subject: cancel\r\n\r\nbody")
 	backupDir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
-	svc := &Service{Dir: backupDir, Maildir: mailDir, Export: cancelingExporter{cancel: cancel}}
+	svc := &Service{Dir: backupDir, Maildir: mailDir, Export: cancelingExporter{cancel: cancel}, AllowPlaintext: true}
 	if _, err := svc.Create(ctx); err == nil || !strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("canceled create error = %v, want context canceled", err)
 	}
@@ -450,7 +450,7 @@ func TestCreateSerializesConcurrentBackupsWithUniqueNames(t *testing.T) {
 	mailDir := t.TempDir()
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/msg.eml", "Subject: parallel\r\n\r\nbody")
 	exporter := &overlapExporter{}
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: exporter}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: exporter, AllowPlaintext: true}
 
 	const workers = 4
 	var wg sync.WaitGroup
@@ -553,7 +553,7 @@ func TestStageRestoreLeavesLiveMaildirUntouchedUntilCommit(t *testing.T) {
 	mailDir := t.TempDir()
 	msgRel := "alice@example.com/INBOX/cur/msg.eml"
 	writeMaildirFile(t, mailDir, msgRel, "Subject: old\r\n\r\n0000")
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true}
 	info, err := svc.Create(context.Background())
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -663,7 +663,7 @@ func TestRestoreMaildirCommitFailureCanRetry(t *testing.T) {
 
 func TestCreateFailsWhenMaildirRootMissing(t *testing.T) {
 	backupDir := t.TempDir()
-	svc := &Service{Dir: backupDir, Maildir: filepath.Join(t.TempDir(), "missing"), Export: fakeExporter{}}
+	svc := &Service{Dir: backupDir, Maildir: filepath.Join(t.TempDir(), "missing"), Export: fakeExporter{}, AllowPlaintext: true}
 	if _, err := svc.Create(context.Background()); err == nil {
 		t.Fatal("create should fail when the Maildir root is missing")
 	}
@@ -679,7 +679,7 @@ func TestVerifyRejectsMissingAndUnexpectedEntries(t *testing.T) {
 	if err := os.WriteFile(msgPath, []byte("Subject: verify\r\n\r\nbody"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true}
 	original, err := svc.Create(context.Background())
 	if err != nil {
 		t.Fatalf("create: %v", err)

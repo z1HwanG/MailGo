@@ -195,7 +195,10 @@ func TestLegacyPlaintextArchiveStillWorksWithEncryptionKeyConfigured(t *testing.
 	mailDir := t.TempDir()
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/legacy.eml", "Subject: legacy\r\n\r\nplain")
 	backupDir := t.TempDir()
-	legacySvc := &Service{Dir: backupDir, Maildir: mailDir, Export: fakeExporter{}}
+	legacySvc := &Service{Dir: backupDir, Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true}
+	if got := legacySvc.EncryptionMode(); got != EncryptionModePlaintext {
+		t.Fatalf("plaintext mode = %s, want %s", got, EncryptionModePlaintext)
+	}
 	legacy, err := legacySvc.Create(context.Background())
 	if err != nil {
 		t.Fatalf("legacy create: %v", err)
@@ -203,9 +206,26 @@ func TestLegacyPlaintextArchiveStillWorksWithEncryptionKeyConfigured(t *testing.
 	if legacy.Encrypted || !strings.HasSuffix(legacy.Name, ".zip") {
 		t.Fatalf("legacy info = %+v, want plaintext .zip", legacy)
 	}
-	encryptedSvc := &Service{Dir: backupDir, Maildir: mailDir, Export: fakeExporter{}, EncryptionKey: key}
+	encryptedSvc := &Service{Dir: backupDir, Maildir: mailDir, Export: fakeExporter{}, EncryptionKey: key, AllowPlaintext: true}
+	if got := encryptedSvc.EncryptionMode(); got != EncryptionModeEncrypted {
+		t.Fatalf("encrypted mode = %s, want %s", got, EncryptionModeEncrypted)
+	}
 	if _, err := encryptedSvc.Verify(legacy.Name); err != nil {
 		t.Fatalf("verify legacy with key configured: %v", err)
+	}
+	// A host without a key refuses new archives but keeps the legacy one usable.
+	blocked := &Service{Dir: backupDir, Maildir: mailDir, Export: fakeExporter{}}
+	if got := blocked.EncryptionMode(); got != EncryptionModeBlocked {
+		t.Fatalf("blocked mode = %s, want %s", got, EncryptionModeBlocked)
+	}
+	if _, err := blocked.Verify(legacy.Name); err != nil {
+		t.Fatalf("verify legacy while new backups are blocked: %v", err)
+	}
+	if stats, err := blocked.RestoreMaildir(legacy.Name, t.TempDir()); err != nil || stats.FilesRestored != 1 {
+		t.Fatalf("restore legacy while blocked: stats=%+v err=%v", stats, err)
+	}
+	if _, err := blocked.Create(context.Background()); err == nil {
+		t.Fatal("blocked host must refuse a new archive")
 	}
 	if rows, err := encryptedSvc.ReadCoreRows(legacy.Name); err != nil || len(rows) == 0 {
 		t.Fatalf("ReadCoreRows legacy = %v, %v", rows, err)
@@ -342,7 +362,7 @@ func TestRuntimeConfigSnapshotPrivacy(t *testing.T) {
 
 	mailDir := t.TempDir()
 	writeMaildirFile(t, mailDir, "alice@example.com/INBOX/cur/msg.eml", "Subject: snapshot\r\n\r\nbody")
-	plainSvc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}}
+	plainSvc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true}
 	plain, err := plainSvc.Create(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -427,7 +447,7 @@ func TestUploadHookSuccessFailureTimeoutAndEncryptedPath(t *testing.T) {
 
 	t.Run("success with plaintext archive", func(t *testing.T) {
 		svc := &Service{
-			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{},
+			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true,
 			UploadCommand: exe,
 			uploadEnv:     uploadHelperEnv("ok"),
 		}
@@ -467,7 +487,7 @@ func TestUploadHookSuccessFailureTimeoutAndEncryptedPath(t *testing.T) {
 
 	t.Run("failure keeps local archive and sanitizes status", func(t *testing.T) {
 		svc := &Service{
-			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{},
+			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true,
 			UploadCommand: exe,
 			uploadEnv:     uploadHelperEnv("fail"),
 		}
@@ -498,7 +518,7 @@ func TestUploadHookSuccessFailureTimeoutAndEncryptedPath(t *testing.T) {
 
 	t.Run("timeout marks failed without deleting archive", func(t *testing.T) {
 		svc := &Service{
-			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{},
+			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true,
 			UploadCommand: exe,
 			UploadTimeout: 100 * time.Millisecond,
 			uploadEnv:     uploadHelperEnv("sleep"),
@@ -521,7 +541,7 @@ func TestUploadHookSuccessFailureTimeoutAndEncryptedPath(t *testing.T) {
 
 	t.Run("archive removed during upload leaves no orphan sidecar", func(t *testing.T) {
 		svc := &Service{
-			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{},
+			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true,
 			UploadCommand: exe,
 			uploadEnv:     uploadHelperEnv("remove_archive"),
 		}
@@ -536,7 +556,7 @@ func TestUploadHookSuccessFailureTimeoutAndEncryptedPath(t *testing.T) {
 
 	t.Run("missing executable records start failure", func(t *testing.T) {
 		svc := &Service{
-			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{},
+			Dir: t.TempDir(), Maildir: mailDir, Export: fakeExporter{}, AllowPlaintext: true,
 			UploadCommand: filepath.Join(t.TempDir(), "missing-upload-hook"),
 		}
 		info, err := svc.Create(context.Background())
