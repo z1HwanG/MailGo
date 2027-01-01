@@ -46,6 +46,11 @@ type Config struct {
 	BackupUploadTimeout  time.Duration
 	SendLimitPerHour     int
 
+	SMTPMaxConnectionsPerIP  int
+	SMTPConnectionsPerMinute int
+	IMAPMaxConnectionsPerIP  int
+	IMAPConnectionsPerMinute int
+
 	// TLSCertNotAfter is populated from the leaf certificate loaded by main at startup.
 	TLSCertNotAfter         time.Time
 	OpsAlertsEnabled        bool
@@ -62,6 +67,14 @@ func env(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envInt(key string, fallback int) (int, error) {
+	v, err := strconv.Atoi(env(key, strconv.Itoa(fallback)))
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("invalid %s", key)
+	}
+	return v, nil
 }
 
 // Load reads configuration from environment variables and validates required fields.
@@ -97,6 +110,19 @@ func Load() (Config, error) {
 	sendLimit, err := strconv.Atoi(env("SEND_LIMIT_PER_HOUR", "100"))
 	if err != nil || sendLimit < 0 {
 		return Config{}, fmt.Errorf("invalid SEND_LIMIT_PER_HOUR")
+	}
+	var smtpMaxConnections, smtpConnectionsPerMinute, imapMaxConnections, imapConnectionsPerMinute int
+	if smtpMaxConnections, err = envInt("SMTP_MAX_CONNECTIONS_PER_IP", 20); err != nil {
+		return Config{}, err
+	}
+	if smtpConnectionsPerMinute, err = envInt("SMTP_CONNECTIONS_PER_MINUTE", 60); err != nil {
+		return Config{}, err
+	}
+	if imapMaxConnections, err = envInt("IMAP_MAX_CONNECTIONS_PER_IP", 20); err != nil {
+		return Config{}, err
+	}
+	if imapConnectionsPerMinute, err = envInt("IMAP_CONNECTIONS_PER_MINUTE", 60); err != nil {
+		return Config{}, err
 	}
 	queuePendingThreshold, err := strconv.Atoi(env("OPS_ALERT_QUEUE_PENDING", "100"))
 	if err != nil {
@@ -173,6 +199,11 @@ func Load() (Config, error) {
 		OpsAlertCertDays:        certDaysThreshold,
 		OpsAlertBackupFailure:   opsAlertBackupFailure,
 		OpsAlertCooldown:        opsAlertCooldown,
+
+		SMTPMaxConnectionsPerIP:  smtpMaxConnections,
+		SMTPConnectionsPerMinute: smtpConnectionsPerMinute,
+		IMAPMaxConnectionsPerIP:  imapMaxConnections,
+		IMAPConnectionsPerMinute: imapConnectionsPerMinute,
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")

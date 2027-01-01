@@ -193,6 +193,19 @@ release-binary path and `MAILGO_DIR="$PWD" sh ./smoke-check.sh` described above.
 - Verify real inbound and outbound mail with a client you control after DNS propagates.
   Receiving/sending from arbitrary public providers depends on your DNS, IP reputation,
   firewall, and TLS setup and is outside automated CI (see the CI boundary section below).
+- SMTP (25/587) and IMAP (143/993) apply per-source connection limits at TCP accept time:
+  by default 20 concurrent connections and 60 new connections per minute, counted separately
+  for SMTP and IMAP, with ports 25/587 sharing one bucket and 143/993 sharing another. IPv4
+  uses the exact peer address, IPv4-mapped IPv6 is normalized to IPv4, IPv6 is aggregated per
+  /64, and forwarded headers are ignored. Excess connections are rejected with SMTP `421` or
+  IMAP `* BYE` (encrypted over TLS on 993), or closed directly if rejection workers are
+  saturated. Limit state is pruned after an idle minute and hard-capped at 10,000 prefixes;
+  while the table is full, unexpired idle entries still occupy slots and new prefixes are
+  refused until pruning frees space. Tune or disable each limit with
+  `SMTP_MAX_CONNECTIONS_PER_IP`, `SMTP_CONNECTIONS_PER_MINUTE`,
+  `IMAP_MAX_CONNECTIONS_PER_IP`, and `IMAP_CONNECTIONS_PER_MINUTE` (`0` disables). Clients
+  behind one NAT share a bucket, so raise the limits for busy offices or relays; see
+  [docs/features-reference.md](features-reference.md#configuration).
 
 ## Alternative: native binary with systemd
 

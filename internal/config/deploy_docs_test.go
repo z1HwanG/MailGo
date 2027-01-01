@@ -22,11 +22,14 @@ func TestDeployEnvExampleCoversAllRuntimeKeys(t *testing.T) {
 	for _, m := range regexp.MustCompile(`env\("([A-Z0-9_]+)"`).FindAllStringSubmatch(string(configSrc), -1) {
 		want[m[1]] = true
 	}
+	for _, m := range regexp.MustCompile(`envInt\("([A-Z0-9_]+)"`).FindAllStringSubmatch(string(configSrc), -1) {
+		want[m[1]] = true
+	}
 	for _, m := range regexp.MustCompile(`os\.Getenv\("([A-Z0-9_]+)"`).FindAllStringSubmatch(string(mainSrc), -1) {
 		want[m[1]] = true
 	}
-	if len(want) != 38 {
-		t.Fatalf("runtime env key count = %d, want 38", len(want))
+	if len(want) != 42 {
+		t.Fatalf("runtime env key count = %d, want 42", len(want))
 	}
 	examplePath := filepath.Join("..", "..", "deploy", ".env.example")
 	raw, err := os.ReadFile(examplePath)

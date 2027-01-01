@@ -178,6 +178,7 @@ docker ps --filter name=mailgo
   通知渠道，不使用
   邮箱，不输出用户名、密码、绝对路径、原始错误或 Webhook URL。备份状态保存在
   `$BACKUP_DIR/.mailgo-backup-status.json` 小文件中，跨重启保留，不会被当作归档/恢复文件。
+- 入站连接限流：SMTP（25/587）与 IMAP（143/993）在建立 TCP 连接时按来源地址限流，默认每来源最多 20 个并发连接、每分钟 60 个新连接（SMTP 与 IMAP 分开计数，25/587 共享一个桶、143/993 共享另一个桶；IPv4 按地址、IPv4-mapped IPv6 归一为 IPv4、IPv6 聚合为 /64，不读取转发头）。超限时通常返回 SMTP `421` 或 IMAP `* BYE`（993 在 TLS 握手后发送），拒绝处理并发池耗尽时直接关闭连接；限流状态空闲一分钟后清理并硬性上限 10,000 个前缀，表满时未过期的空闲条目仍占位、新前缀在清理腾出空间前会被暂时拒绝。可用 `SMTP_MAX_CONNECTIONS_PER_IP`、`SMTP_CONNECTIONS_PER_MINUTE`、`IMAP_MAX_CONNECTIONS_PER_IP`、`IMAP_CONNECTIONS_PER_MINUTE` 调整或设为 `0` 禁用。NAT 后的多个客户端共享同一来源桶，繁忙办公网或中继请按需上调；详见英文 [docs/features-reference.md](../features-reference.md#configuration)。
 - 当前不支持原生 Webmail HTTPS 监听、IMAP RENAME、POP3、SMTP/IMAP OAuth2、内建 S3 上传客户端、
   远程 DSN、自动 DNS 写入。详见英文能力矩阵。
 
