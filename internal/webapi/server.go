@@ -154,13 +154,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/queue/{id}/retry", s.admin(s.adminRetryQueue))
 	mux.HandleFunc("DELETE /api/admin/queue/{id}", s.admin(s.adminDeleteQueue))
 	mux.HandleFunc("GET /api/admin/backups", s.admin(s.adminListBackups))
-	mux.HandleFunc("POST /api/admin/backups", s.admin(s.adminCreateBackup))
+	mux.HandleFunc("POST /api/admin/backups", s.admin(withBackupDeadlines(s.adminCreateBackup)))
 	mux.HandleFunc("GET /api/admin/backup-settings", s.admin(s.adminGetBackupSettings))
 	mux.HandleFunc("PUT /api/admin/backup-settings", s.admin(s.adminPutBackupSettings))
 	mux.HandleFunc("DELETE /api/admin/backups/{name}", s.admin(s.adminDeleteBackup))
-	mux.HandleFunc("POST /api/admin/backups/{name}/verify", s.admin(s.adminVerifyBackup))
-	mux.HandleFunc("POST /api/admin/backups/{name}/restore", s.admin(s.adminRestore))
-	mux.HandleFunc("GET /api/admin/backups/{name}/download", s.admin(s.adminDownloadBackup))
+	mux.HandleFunc("POST /api/admin/backups/{name}/verify", s.admin(withBackupDeadlines(s.adminVerifyBackup)))
+	mux.HandleFunc("POST /api/admin/backups/{name}/restore", s.admin(withBackupDeadlines(s.adminRestore)))
+	mux.HandleFunc("GET /api/admin/backups/{name}/download", s.admin(withStreamDeadlines(s.adminDownloadBackup)))
 
 	sub, _ := fs.Sub(staticFS, "static")
 	fileServer := http.FileServer(http.FS(sub))
@@ -1240,6 +1240,7 @@ func (s *Server) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	w = applyStreamDeadlines(w, r)
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	index, _ := strconv.Atoi(r.PathValue("index"))
 	if id <= 0 || index < 0 {
@@ -1668,6 +1669,7 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	applyUploadDeadlines(w, r)
 	in, attachments, err := s.parseSendForm(w, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1745,6 +1747,7 @@ func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	applyUploadDeadlines(w, r)
 	in, attachments, err := s.parseComposeForm(w, r, false)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
