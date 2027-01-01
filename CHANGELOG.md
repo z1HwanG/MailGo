@@ -6,6 +6,7 @@ GitHub Actions publishes release notes from the matching version section below a
 ## [Unreleased]
 
 ### Security
+- **Webmail and admin CSP**: added a `Content-Security-Policy` response header that blocks inline scripts and eval, while allowing same-origin assets, the inline styles used by the existing UI and the sandboxed message view, and the message view's opt-in remote images.
 - **Digest-pinned Docker base images**: pinned `golang:1.26-alpine` and `alpine:3.21` in `Dockerfile` and `deploy/Dockerfile.runtime` to their official multi-architecture index digests (`linux/amd64` and `linux/arm64`), retaining the readable tags and documenting manual refresh steps without changing build behavior.
 - **Pinned GitHub Actions**: pinned the GitHub Actions used by `.github/workflows/build.yml` to immutable 40-character commit SHAs (`actions/checkout` v7.0.1, `actions/setup-go` v7.1.0, and `actions/upload-artifact` v7.0.2) with exact SemVer comments for Dependabot updates and no workflow behavior changes.
 
