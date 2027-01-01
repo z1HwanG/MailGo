@@ -58,7 +58,6 @@ var runtimeSnapshotNonSecretKeys = []string{
 // runtimeSnapshotSecretKeys are only included when the archive itself is encrypted.
 var runtimeSnapshotSecretKeys = []string{
 	"DATABASE_URL",
-	"REDIS_URL",
 	"ADMIN_TOKEN",
 	"RELAY_PASSWORD",
 	"BOOTSTRAP_ADMIN_PASSWORD",
