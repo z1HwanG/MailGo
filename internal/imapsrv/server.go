@@ -17,6 +17,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/emersion/go-sasl"
 	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/connlimit"
 	"github.com/z1HwanG/MailGo/internal/maildir"
 	"github.com/z1HwanG/MailGo/internal/mailstore"
 	"github.com/z1HwanG/MailGo/internal/store"
@@ -29,11 +30,14 @@ type Server struct {
 	mail     *maildir.Store
 	messages *mailstore.Service
 	tlsCfg   *tls.Config
+	limiter  *connlimit.Limiter
 }
 
 // New constructs an IMAP server instance.
 func New(cfg config.Config, db *store.DB, mail *maildir.Store, tlsCfg *tls.Config) *Server {
-	return &Server{cfg: cfg, db: db, mail: mail, messages: mailstore.New(db, mail), tlsCfg: tlsCfg}
+	s := &Server{cfg: cfg, db: db, mail: mail, messages: mailstore.New(db, mail), tlsCfg: tlsCfg}
+	s.limiter = connlimit.New(cfg.IMAPMaxConnectionsPerIP, cfg.IMAPConnectionsPerMinute)
+	return s
 }
 
 // Start launches plaintext/STARTTLS and optional implicit TLS listeners.
@@ -42,15 +46,37 @@ func (s *Server) Start() {
 	if err != nil {
 		log.Printf("imap listen %s failed: %v", s.cfg.IMAPAddr, err)
 	} else {
-		go s.serve(ln, false)
+		go s.serve(s.limitListener(ln, false), false)
 	}
 	if s.tlsCfg != nil && s.cfg.IMAPSAddr != "" {
 		tln, err := net.Listen("tcp", s.cfg.IMAPSAddr)
 		if err != nil {
 			log.Printf("imaps listen %s failed: %v", s.cfg.IMAPSAddr, err)
 		} else {
-			go s.serve(tls.NewListener(tln, s.tlsCfg), true)
+			go s.serve(tls.NewListener(s.limitListener(tln, true), s.tlsCfg), true)
 		}
+	}
+}
+
+func (s *Server) limitListener(ln net.Listener, implicitTLS bool) net.Listener {
+	if implicitTLS {
+		return connlimit.NewListener(ln, s.limiter, s.rejectIMAPS)
+	}
+	return connlimit.NewListener(ln, s.limiter, rejectIMAP)
+}
+
+func rejectIMAP(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetWriteDeadline(time.Now().Add(connlimit.RejectTimeout))
+	_, _ = io.WriteString(conn, "* BYE [UNAVAILABLE] Too many connections, try again later\r\n")
+}
+
+func (s *Server) rejectIMAPS(conn net.Conn) {
+	tc := tls.Server(conn, s.tlsCfg)
+	defer tc.Close()
+	_ = tc.SetDeadline(time.Now().Add(connlimit.RejectTimeout))
+	if err := tc.Handshake(); err == nil {
+		_, _ = io.WriteString(tc, "* BYE [UNAVAILABLE] Too many connections, try again later\r\n")
 	}
 }
 

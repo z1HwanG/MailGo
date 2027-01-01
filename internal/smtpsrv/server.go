@@ -17,6 +17,7 @@ import (
 	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
 	"github.com/z1HwanG/MailGo/internal/config"
+	"github.com/z1HwanG/MailGo/internal/connlimit"
 	"github.com/z1HwanG/MailGo/internal/dkim"
 	"github.com/z1HwanG/MailGo/internal/mailauth"
 	"github.com/z1HwanG/MailGo/internal/maildir"
@@ -54,13 +55,16 @@ type Server struct {
 	tlsCfg   *tls.Config
 	dkim     *dkim.Manager
 	notifier *notify.Notifier
+	limiter  *connlimit.Limiter
 }
 
 // New creates the SMTP backend wrapper.
 func New(cfg config.Config, db *store.DB, mail *maildir.Store, tlsCfg *tls.Config, signer *dkim.Manager) *Server {
 	spool := filepath.Join(cfg.DataDir, "spool")
 	_ = os.MkdirAll(spool, 0o700)
-	return &Server{cfg: cfg, db: db, mail: mail, spoolDir: spool, tlsCfg: tlsCfg, dkim: signer, notifier: notify.New(db)}
+	s := &Server{cfg: cfg, db: db, mail: mail, spoolDir: spool, tlsCfg: tlsCfg, dkim: signer, notifier: notify.New(db)}
+	s.limiter = connlimit.New(cfg.SMTPMaxConnectionsPerIP, cfg.SMTPConnectionsPerMinute)
+	return s
 }
 
 // Start launches both listeners in background goroutines.
@@ -77,9 +81,19 @@ func (s *Server) listen(addr string, submission bool) {
 	}
 	srv := s.newSMTPServer(submission)
 	log.Printf("smtp listening on %s (submission=%v)", addr, submission)
-	if err := srv.Serve(ln); err != nil {
+	if err := srv.Serve(s.limitListener(ln)); err != nil {
 		log.Printf("smtp serve %s stopped: %v", addr, err)
 	}
+}
+
+func (s *Server) limitListener(ln net.Listener) net.Listener {
+	return connlimit.NewListener(ln, s.limiter, rejectSMTP)
+}
+
+func rejectSMTP(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetWriteDeadline(time.Now().Add(connlimit.RejectTimeout))
+	_, _ = io.WriteString(conn, "421 Service not available, too many connections, try again later\r\n")
 }
 
 func (s *Server) newSMTPServer(submission bool) *smtp.Server {

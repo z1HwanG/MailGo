@@ -127,6 +127,37 @@ func TestLoadSendLimitPerHour(t *testing.T) {
 	}
 }
 
+func TestLoadInboundConnectionLimits(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
+	t.Setenv("ADMIN_TOKEN", "tok")
+	for _, key := range []string{"SMTP_MAX_CONNECTIONS_PER_IP", "SMTP_CONNECTIONS_PER_MINUTE", "IMAP_MAX_CONNECTIONS_PER_IP", "IMAP_CONNECTIONS_PER_MINUTE"} {
+		t.Setenv(key, "")
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SMTPMaxConnectionsPerIP != 20 || cfg.SMTPConnectionsPerMinute != 60 || cfg.IMAPMaxConnectionsPerIP != 20 || cfg.IMAPConnectionsPerMinute != 60 {
+		t.Fatalf("default connection limits = %d/%d SMTP, %d/%d IMAP", cfg.SMTPMaxConnectionsPerIP, cfg.SMTPConnectionsPerMinute, cfg.IMAPMaxConnectionsPerIP, cfg.IMAPConnectionsPerMinute)
+	}
+	t.Setenv("SMTP_MAX_CONNECTIONS_PER_IP", "0")
+	t.Setenv("SMTP_CONNECTIONS_PER_MINUTE", "5")
+	t.Setenv("IMAP_MAX_CONNECTIONS_PER_IP", "7")
+	t.Setenv("IMAP_CONNECTIONS_PER_MINUTE", "0")
+	if cfg, err = Load(); err != nil || cfg.SMTPMaxConnectionsPerIP != 0 || cfg.SMTPConnectionsPerMinute != 5 || cfg.IMAPMaxConnectionsPerIP != 7 || cfg.IMAPConnectionsPerMinute != 0 {
+		t.Fatalf("custom connection limits = %d/%d SMTP, %d/%d IMAP err=%v", cfg.SMTPMaxConnectionsPerIP, cfg.SMTPConnectionsPerMinute, cfg.IMAPMaxConnectionsPerIP, cfg.IMAPConnectionsPerMinute, err)
+	}
+	for _, key := range []string{"SMTP_MAX_CONNECTIONS_PER_IP", "SMTP_CONNECTIONS_PER_MINUTE", "IMAP_MAX_CONNECTIONS_PER_IP", "IMAP_CONNECTIONS_PER_MINUTE"} {
+		for _, bad := range []string{"-1", "x"} {
+			t.Setenv(key, bad)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("Load should reject %s=%q", key, bad)
+			}
+		}
+		t.Setenv(key, "")
+	}
+}
+
 func TestLoadRejectsInvalidAllowIP(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
 	t.Setenv("ADMIN_TOKEN", "tok")
