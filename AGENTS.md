@@ -26,7 +26,7 @@ Human contributor guidance lives in `CONTRIBUTING.md`; the full agent workflow i
 ## Pre-Release Documentation Audit
 
 - Before any release is tagged, audit and update all project documentation as part of the release-prep PR (or the final feature PR when it is the only pending change) so the documentation matches the release at the tagged commit.
-- At minimum review `README.md`, `docs/deployment.md`, `docs/zh-CN/deployment.md`, deployment examples under `deploy/` (`deploy/.env.example`, `deploy/docker-compose.yml`, `deploy/update.sh`, `deploy/smoke-check.sh`), and update `CONTRIBUTING.md` / `AGENTS.md` whenever workflow, configuration, or commands changed.
+- At minimum review `README.md`, `docs/release.md`, `docs/deployment.md`, `docs/zh-CN/deployment.md`, deployment examples under `deploy/` (`deploy/.env.example`, `deploy/docker-compose.yml`, `deploy/update.sh`, `deploy/smoke-check.sh`), and update `CONTRIBUTING.md` / `AGENTS.md` whenever workflow, configuration, or commands changed.
 - Do not tag a release while documentation still describes older behavior, configuration, or commands; the audit is part of the release confirmation chain like finalizing `CHANGELOG.md`.
 
 ## Local Checks
@@ -74,19 +74,7 @@ Node.js is not required for the local L1 gate. When Node.js is available locally
 - `origin` -> `https://github.com/z1HwanG/MailGo.git` — **only place for Issues, Milestones, Labels, PRs and Releases.** Topic branches are pushed only to `origin`.
 - `gitea` -> a private Gitea mirror (URL and account kept in local private notes, not in this public repository) — receives `main` and tags after they are merged on GitHub. Never open separate PRs on Gitea (GitHub PRs do not trigger Gitea `pull_request` runs). Do not enable Gitea's periodic mirror pull on top of manual push; manual push keeps Gitea Action triggers predictable.
 
-Sync `main` and tags to Gitea after merging on GitHub:
-
-```powershell
-git checkout main
-git pull origin main
-git push gitea main
-# or, if a local proxy interferes with the private mirror:
-git -c http.proxy= -c https.proxy= push gitea main
-```
-
-Gitea HTTPS push goes through the server's reverse-proxy WAF. Its URL blacklist must not block Git smart HTTP endpoints (`*.git/info/refs`, `*.git/git-upload-pack`, `*.git/git-receive-pack`). Keep server-specific WAF rules, host IPs and paths in local private notes rather than in this public repository.
-
-SSH to the production server via the alias recorded in local private notes (written as `<prod>` below); if local DNS for the server domain fails, resolve the host IP through DoH and pass it with `ssh -o HostName=<resolved-ip> <prod> ...`.
+The sync commands and placeholder-only WAF/SSH notes live in [docs/release.md](docs/release.md#dual-remote-synchronization). Keep server-specific WAF rules, host IPs, paths, and SSH aliases in local private notes.
 
 ## CI Workflows & Three Quality Gates
 
@@ -149,52 +137,6 @@ This repository is public. Never commit tokens, passwords, `.env` contents, priv
 - The tag release job validates the SemVer tag and reads the matching `CHANGELOG.md` section for the release notes; a missing section fails the release instead of publishing notes without a changelog entry.
 - Never rewrite an existing tag or release to fix changelog text; fix forward in the next release.
 
-## Release & Deployment Chain (PR Merge Confirmation Gate — No One-Click Script)
+## Release & Deployment Chain
 
-### Normal feature release
-
-1. Open GitHub Issue, add to Milestone (e.g. `v0.0.2`), apply labels (`feat`/`fix`, optional `risk:db`/`risk:protocol`).
-2. Branch and verify locally (L1):
-   `git checkout main && git pull origin main`
-   `git checkout -b feat/42-short-desc`
-   ... edit ...
-   `gofmt -l .` / `go vet ./...` / `go test -count=1 ./...` / `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/server` / `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/server` / `git diff --check`
-3. Commit and push topic branch to GitHub, open PR (use `gh` if installed, or GitHub web UI / API):
-   `git push -u origin feat/42-short-desc`
-   PR body includes `Closes #42` and fills the template checklist.
-4. Wait for GitHub `test` and `build` checks to pass. Do **not** merge. Report the PR URL, CI result, target version, and release impact, then request explicit user confirmation to merge.
-5. After the user explicitly confirms the merge, Squash Merge the PR on GitHub; the topic branch is auto-deleted. Sync `main` to Gitea and pass L3. Do not create a Tag, Release, or deployment yet:
-   `git checkout main && git pull origin main && git push gitea main`
-   Confirm Gitea Actions run for this SHA succeeds on the Gitea runner. Only after this L3 pass may the next Issue/branch/PR begin (WIP=1).
-6. Stop and request a separate explicit confirmation to publish and deploy the next release. If the user already gave a combined instruction such as `merge and release` or `merge and deploy`, continue without asking again.
-7. After release confirmation, finalize `CHANGELOG.md` as described in the Changelog Policy and complete the pre-release documentation audit described above, create and merge the release-prep PR under that confirmation, then tag and push the immutable release (`-` suffix like `-rc.1` creates a GitHub prerelease):
-   `git tag -a v0.0.2 -m "Release v0.0.2"`
-   `git push origin v0.0.2`
-   `git push gitea v0.0.2`
-8. Wait for GitHub Actions `build` on tag `v0.0.2` to succeed and create the GitHub Release with `mail-server-linux-amd64`, `mail-server-linux-arm64`, and `checksums.txt`.
-9. Without asking again after release confirmation, deploy that specific version on the production server (run explicitly over SSH), unless the user explicitly requested merge-only or no deployment:
-   `ssh <prod> "<app-dir>/update.sh v0.0.2"`
-   Then run smoke check:
-   `ssh <prod> "<app-dir>/smoke-check.sh"`
-10. Also do a real end-to-end check: send/receive one test email and confirm it lands in Inbox / Sent and outbound queue drains.
-
-### Server layout and `update.sh` behavior
-
-- Production app directory on the server (written as `<app-dir>` below; exact path in local private notes).
-- Multi-version storage:
-  - `releases/<tag>/mail-server-linux-$ARCH` + `checksums.txt` (cached verified downloads for the host architecture: `x86_64`/`amd64` -> `amd64`, `aarch64`/`arm64` -> `arm64`; keeps last 5 tags by default via `MAILGO_KEEP_RELEASES`, always keeps active and previous tag).
-  - `current-release`: text file recording the currently active tag.
-  - `mail-server-linux-amd64`: legacy active filename atomically replaced for `Dockerfile.runtime` compatibility (`Dockerfile.runtime` does `COPY mail-server-linux-amd64 ...`); its binary content matches the host architecture (`amd64` or `arm64`). `docker-compose.yml` on the server contains server-specific config (panel network, cert volume, env vars) and is **never** overwritten by `update.sh`.
-  - `releases/pre-tags/mail-server-linux-amd64`: automatic one-time backup of the pre-versioning binary on the first new-script run (legacy snapshot filename on every host architecture, with `checksums.txt` computed over that filename).
-- `./update.sh` detects the host architecture via `uname -m` (fails clearly for unsupported architectures), downloads and verifies the matching `mail-server-linux-$ARCH` release asset from `checksums.txt` using the exact asset name, and caches it under `releases/<tag>/mail-server-linux-$ARCH`. Existing amd64 caches (`releases/<tag>/mail-server-linux-amd64`) and pre-tags snapshots stay compatible.
-- `./update.sh` (no args) queries GitHub `/releases/latest` API (which automatically returns the latest **stable** release, skipping `-rc` prereleases).
-- `./update.sh vX.Y.Z` deploys a specific tag. `./update.sh status` shows current and local versions and still prints the active binary SHA-256.
-- `MAILGO_AUTO_ROLLBACK=1` (off by default): if health checks fail within ~50s, automatically re-deploys the previous release from `releases/` using the arch-specific cached binary for tagged releases or the legacy `pre-tags` snapshot path. Otherwise prints the exact manual rollback command.
-
-### Rollback procedure
-
-1. Check if the problematic version changed DB schema (`risk:db`). If expand-only, binary rollback is safe:
-   `ssh <prod> "<app-dir>/update.sh v0.0.1"` (use `./update.sh status` to list local versions under `releases/`).
-   To restore the pre-versioning binary snapshot taken before the first tagged release: `ssh <prod> "<app-dir>/update.sh pre-tags"`.
-2. Re-run `smoke-check.sh`.
-3. Fix forward on `main` (or `hotfix/*` branched from the last good tag, then merged back into `main`) and release a new patch version `vX.Y.(Z+1)` — never overwrite an old tag.
+The detailed release/deployment chain, server layout, `update.sh` behavior, smoke/E2E checks, and rollback procedure live in [docs/release.md](docs/release.md). The chain is intentionally manual and does not change the rules above: merge confirmation authorizes only Squash Merge, Gitea `main` synchronization, and L3 CI; release/deployment requires a separate explicit confirmation; never modify or re-push an existing tag; stop at the requested boundary; do not start local servers or browser previews. Keep server-specific values in local private notes and use placeholders in public content.
