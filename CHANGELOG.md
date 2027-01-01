@@ -13,6 +13,7 @@ GitHub Actions publishes release notes from the matching version section below a
 - **Linux arm64 build and deployment support**: GitHub Actions and Gitea workflows now cross-compile both `linux/amd64` and `linux/arm64` static binaries with the same version ldflags, per-commit artifacts and immutable GitHub Releases publish both `mail-server-linux-amd64` and `mail-server-linux-arm64` with `checksums.txt`, and `update.sh` detects the host architecture (`x86_64`/`amd64` or `aarch64`/`arm64`), downloads and verifies the matching asset, and caches it per architecture while preserving the legacy active filename for `Dockerfile.runtime` and legacy `pre-tags` rollback snapshots.
 
 ### Fixed
+- **Root Dockerfile user creation**: renamed the runtime account created by `Dockerfile` from `mail` to `mailgo` to avoid colliding with Alpine's built-in `mail` user, while preserving numeric UID/GID `10001:10001`, non-root execution, and the existing entrypoint.
 - **Mobile admin layout**: the admin console now uses the dynamic viewport height and shrinkable flex sizing on mobile so the content area scrolls instead of being clipped, and the admin tab strip renders below the page title/actions header on small screens.
 
 ### Removed

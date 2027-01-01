@@ -6,7 +6,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/mail-server ./cmd/server
 
 FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
-RUN apk add --no-cache ca-certificates tzdata && adduser -D -u 10001 mail
+RUN apk add --no-cache ca-certificates tzdata && adduser -D -u 10001 mailgo
 USER 10001:10001
 COPY --from=build /out/mail-server /usr/local/bin/mail-server
 EXPOSE 25 587 8080

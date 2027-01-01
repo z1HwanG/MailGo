@@ -90,7 +90,7 @@ PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compo
 ### 用根目录 Dockerfile 从源码构建（独立路径）
 
 随附 `deploy/docker-compose.yml` 不引用根目录 `Dockerfile`，`docker compose up --build` 不会从源码
-编译。根 `Dockerfile` 是多阶段 Go 源码构建，镜像以非 root 的 `mail` 用户（UID/GID
+编译。根 `Dockerfile` 是多阶段 Go 源码构建，镜像以非 root 的 `mailgo` 用户（UID/GID
 `10001:10001`）运行，元数据只声明 25/587/8080（进程仍监听 `.env` 中的端口）。请从源码仓库目录
 手动构建并运行（按实际路径、端口调整；`.env` 中的数据库主机同样必须是容器可达地址）。以下示例
 对应 `.env.example` 默认数据路径 `DATA_DIR=/data`、`MAILDIR_ROOT=/data/maildir`、
