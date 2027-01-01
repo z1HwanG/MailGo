@@ -57,7 +57,7 @@ The release chain is intentionally manual; there is no one-click release script.
 
    ```bash
    ssh '<prod>' "'<app-dir>/update.sh' v0.0.2"
-   ssh '<prod>' "'<app-dir>/smoke-check.sh'"
+   ssh '<prod>' "sh '<app-dir>/smoke-check.sh'"
    ```
 
 11. Run a real end-to-end check: send and receive one test email and confirm it lands in Inbox / Sent and the outbound queue drains.
@@ -109,5 +109,5 @@ For operator-facing deployment layout, dependency, and smoke-check details, see 
    ssh '<prod>' "'<app-dir>/update.sh' pre-tags"
    ```
 
-2. Re-run `smoke-check.sh` on the server (`ssh '<prod>' "'<app-dir>/smoke-check.sh'"`).
+2. Re-run `smoke-check.sh` on the server (`ssh '<prod>' "sh '<app-dir>/smoke-check.sh'"`).
 3. Fix forward on `main` (or a `hotfix/*` branch from the last good tag, then merged back into `main`) and release a new patch version `vX.Y.(Z+1)` — never overwrite an old tag or release.

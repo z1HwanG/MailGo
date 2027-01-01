@@ -13,6 +13,8 @@ GitHub Actions publishes release notes from the matching version section below a
 - **Linux arm64 build and deployment support**: GitHub Actions and Gitea workflows now cross-compile both `linux/amd64` and `linux/arm64` static binaries with the same version ldflags, per-commit artifacts and immutable GitHub Releases publish both `mail-server-linux-amd64` and `mail-server-linux-arm64` with `checksums.txt`, and `update.sh` detects the host architecture (`x86_64`/`amd64` or `aarch64`/`arm64`), downloads and verifies the matching asset, and caches it per architecture while preserving the legacy active filename for `Dockerfile.runtime` and legacy `pre-tags` rollback snapshots.
 
 ### Changed
+- **README as a short entry point**: rewrote the README to focus on positioning, supported scope, deployment prerequisites, a source-backed comparison with mailcow, Stalwart, and maddy, and quick-start links, while moving detailed feature behavior, configuration, API, metrics, and recovery details to the new `docs/features-reference.md`.
+- **Clean-checkout smoke check command**: updated documented `smoke-check.sh` invocations to use `sh`, avoiding permission errors on checkouts where the tracked script is not executable.
 - **Release and deployment documentation split**: moved the detailed release/deployment chain, server layout, `update.sh` behavior, and rollback procedure from `AGENTS.md` into the canonical English `docs/release.md`, while keeping policy rules and quality gates in `AGENTS.md` and updating contributor, README, deployment, and pre-release audit cross-references without changing release policy.
 
 ### Fixed
