@@ -145,7 +145,7 @@ func runServer() {
 			log.Printf("bootstrap admin: skipped (set both BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD)")
 		}
 	}
-	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: webHandler, ReadHeaderTimeout: 10 * time.Second}
+	httpSrv := webapi.NewHTTPServer(cfg.HTTPAddr, webHandler)
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
