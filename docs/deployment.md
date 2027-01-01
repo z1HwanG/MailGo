@@ -17,7 +17,7 @@ examples, and recovery steps live in [docs/features-reference.md](features-refer
 | Accounts / domains | Admin-created accounts and domains, optional self-registration with invite/approval/cap/rate limits, per-domain DKIM keys, DNS guidance and live DNS checks | Automatic registrar/DNS record creation |
 | Outbound mail | PostgreSQL-persistent queue, direct MX delivery with STARTTLS or relay via STARTTLS + PLAIN auth, retries/backoff, manual retry/delete | Built-in high-availability clustering |
 | Delivery failures | At most one local `multipart/report` DSN to the local envelope sender's INBOX, stored/indexed like local mail | Remote DSN generation or forwarding; historical queue jobs are not backfilled |
-| Backups / restore | Scheduled/manual archives, optional encrypted `.zip.enc`, offsite upload hook, verify/stage/restore with Maildir reindex, bare-metal encrypted archive recovery | Native S3/object-storage client (use `BACKUP_UPLOAD_COMMAND`); automatic backup of queue/spool, external TLS/DKIM key files, or the upload hook executable |
+| Backups / restore | Scheduled/manual archives, encrypted-by-default `.zip.enc` (explicit plaintext opt-in), offsite upload hook, verify/stage/restore with Maildir reindex, bare-metal encrypted archive recovery | Native S3/object-storage client (use `BACKUP_UPLOAD_COMMAND`); automatic backup of queue/spool, external TLS/DKIM key files, or the upload hook executable |
 | Monitoring | Admin-protected Prometheus `GET /metrics` (queue, disk, loaded leaf certificate, backup/upload states); opt-in cooldown-limited alerts through enabled notify channels | Unauthenticated public metrics; built-in Prometheus/Grafana or metrics UI panel; email-specific alert channel; alert state/cooldown is per process (in memory) |
 | Platforms | Linux x86_64/amd64 and aarch64/arm64 are supported deployment targets with prebuilt release binaries (`mail-server-linux-amd64`, `mail-server-linux-arm64`) and real disk metrics via `statfs`; `update.sh` selects the host architecture automatically. Windows builds use `GetDiskFreeSpaceExW` | Disk metrics report explicit collection failure on other architectures/operating systems; unsupported host architectures fail clearly in `update.sh`; external mail client/platform compatibility is not exhaustively certified |
 
@@ -88,9 +88,11 @@ container.
    only for initial local testing, never for public exposure. MailGO loads certificates at
    process startup, so restart/redeploy the process after renewing a certificate.
 7. For backups, set a random `BACKUP_ENCRYPTION_KEY` (at least 16 bytes, ideally
-   `openssl rand -hex 32`) and store it offline, separate from the archive directory. Optional
-   `BACKUP_UPLOAD_COMMAND` must be an absolute executable path visible inside the container;
-   mount the upload helper and configure its path if using the offsite hook with Compose.
+   `openssl rand -hex 32`) and store it offline, separate from the archive directory. Without
+   that key, MailGO refuses to create new backups; only set `BACKUP_ALLOW_PLAINTEXT=true` if you
+   explicitly accept plaintext archives that contain password hashes and DKIM private keys in the
+   clear. Optional `BACKUP_UPLOAD_COMMAND` must be an absolute executable path visible inside the
+   container; mount the upload helper and configure its path if using the offsite hook with Compose.
 8. Optional first-start bootstrap: on a brand-new empty database, set both
    `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` once to create the initial admin
    account and INBOX. Remove both variables from `.env` after first login; the bootstrap
@@ -273,11 +275,20 @@ Run the same Linux binary directly when you do not want Compose:
   archives contain Maildir files, core database rows, message flags, and a non-secret runtime
   configuration snapshot. External TLS/DKIM key files, `.env`, upload hook executable, and
   outbound queue/spool are **not** archived; back them up separately.
-- Enable `BACKUP_ENCRYPTION_KEY` in production and keep the key offline/separate. Verify each
-  archive with the admin Verify action (or API) and periodically test restore into a clean
-  target; restore reindexes only restored files and keeps legacy plaintext ZIP archives
-  restorable. Backup state sidecars (`.upload.json` and `.mailgo-backup-status.json`) are
-  operational metadata, not backups.
+- Set `BACKUP_ENCRYPTION_KEY` in production and keep the key offline/separate. MailGO refuses to
+  create new backups while no key is configured, so an upgrade stops manual and scheduled
+  backups until the key is set; startup, existing archives, and restore keep working. Set
+  `BACKUP_ALLOW_PLAINTEXT=true` only for an explicit, accepted plaintext fallback, because those
+  archives contain password hashes and DKIM private keys in the clear. The admin Backup & Restore
+  view reports the effective mode (`encrypted`, `plaintext`, or `blocked`). Verify each archive
+  with the admin Verify action (or API) and periodically test restore into a clean target; restore
+  reindexes only restored files and keeps legacy plaintext ZIP archives restorable, and encrypted
+  archives are read with the key they were created with. Backup state sidecars (`.upload.json` and
+  `.mailgo-backup-status.json`) are operational metadata, not backups.
+- DKIM private keys are stored in PostgreSQL, so protect them at rest: give the database role only
+  the privileges MailGO actually uses, restrict database and volume access to the MailGO process
+  and its administrators, encrypt the database and backup volumes at the disk level, and treat the
+  key as a signing credential that must be rotated after a suspected exposure.
 - Offsite upload uses `BACKUP_UPLOAD_COMMAND` with a restricted environment and bounded
   timeout; use a separately installed helper script/binary, inspect upload state in the admin
   UI or `/metrics`, and never put credentials in the archive or command line.
@@ -351,9 +362,12 @@ or production host with your real domain and clients before relying on mail deli
       reverse proxy; Webmail/admin HTTP is behind HTTPS and not exposed publicly in plaintext.
 - [ ] Persistent volumes for Maildir, backups, and spool are mounted with correct ownership
       and enough free space; disk usage/queue/certificate metrics are monitored.
-- [ ] `BACKUP_ENCRYPTION_KEY` stored offline; backup schedule/retention verified; at least one
-      manual backup, verify, and restore drill completed; offsite upload state/alerting tested
-      if enabled.
+- [ ] `BACKUP_ENCRYPTION_KEY` stored offline and separate from the archives; backup schedule and
+      retention verified; at least one manual backup, verify, and restore drill completed; offsite
+      upload state/alerting tested if enabled.
+- [ ] PostgreSQL access restricted to the MailGO process and its administrators, the database and
+      backup volumes encrypted at the disk level, and DKIM private keys rotated after any suspected
+      exposure.
 - [ ] Monitoring scrapes `GET /metrics` with admin auth; optionally enable
       `OPS_ALERTS_ENABLED=true`, configure an enabled notification channel, and verify
       thresholds/cooldown/recovery behavior without exposing secrets in messages.

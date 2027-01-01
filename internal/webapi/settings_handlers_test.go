@@ -5,7 +5,39 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/z1HwanG/MailGo/internal/backup"
 )
+
+func TestBackupSettingsReportEncryptionMode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		svc  *backup.Service
+		want string
+	}{
+		{"encrypted", &backup.Service{EncryptionKey: "backup encryption key value"}, backup.EncryptionModeEncrypted},
+		{"plaintext", &backup.Service{AllowPlaintext: true}, backup.EncryptionModePlaintext},
+		{"blocked", &backup.Service{}, backup.EncryptionModeBlocked},
+	} {
+		payload := (&Server{backups: tc.svc}).backupSchedulePayload(backup.Schedule{Interval: time.Hour, Keep: 3})
+		if got, _ := payload["encryption_mode"].(string); got != tc.want {
+			t.Fatalf("%s: encryption_mode = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAdminCreateBackupRefusesWithoutEncryptionKey(t *testing.T) {
+	s := &Server{backups: &backup.Service{Dir: t.TempDir(), Maildir: t.TempDir(), Export: opsStaticExporter{}}}
+	rec := httptest.NewRecorder()
+	s.adminCreateBackup(rec, httptest.NewRequest(http.MethodPost, "/api/admin/backups", nil))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "BACKUP_ENCRYPTION_KEY") {
+		t.Fatalf("response %q must explain how to configure the key", rec.Body.String())
+	}
+}
 
 func TestBackupSettingsRejectsMissingFields(t *testing.T) {
 	cases := []string{

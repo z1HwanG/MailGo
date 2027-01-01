@@ -2247,6 +2247,10 @@ func (s *Server) adminListBackups(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminCreateBackup(w http.ResponseWriter, r *http.Request) {
 	info, err := s.backups.Create(r.Context())
 	if err != nil {
+		if errors.Is(err, backup.ErrBackupEncryptionKeyMissing) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, errors.New("备份失败: "+err.Error()))
 		return
 	}

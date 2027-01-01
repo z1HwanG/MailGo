@@ -3782,6 +3782,20 @@ function backupIntervalParts(seconds) {
   return { value: total, unit: 1 };
 }
 
+function backupEncryptionModeHTML(settings) {
+  const mode = settings && settings.encryption_mode;
+  if (mode === 'encrypted') {
+    return '<p class="backup-policy-hint"><span class="tag green">新备份模式：已加密</span> 已配置备份加密密钥。</p>';
+  }
+  if (mode === 'blocked') {
+    return '<p class="backup-policy-hint"><span class="tag amber">新备份模式：禁止创建</span> <span class="danger-text">未设置 BACKUP_ENCRYPTION_KEY，默认禁止创建新备份；请配置该密钥并离线保存密钥副本。</span></p>';
+  }
+  if (mode === 'plaintext') {
+    return '<p class="backup-policy-hint"><span class="tag amber">新备份模式：明文（未加密）</span> <span class="danger-text">管理员已明确选择明文备份，归档将包含密码哈希与 DKIM 私钥，存在泄露风险。</span></p>';
+  }
+  return '';
+}
+
 function backupSettingsEditorHTML(settings, ids) {
   const parts = backupIntervalParts(settings && settings.interval_seconds);
   const keep = Math.max(0, Math.floor(Number(settings && settings.keep) || 0));
@@ -3804,6 +3818,7 @@ function backupSettingsEditorHTML(settings, ids) {
       <button type="button" id="${ids.save}" class="btn primary sm" data-backup-save>保存</button>
     </div>
     <p class="backup-policy-hint muted small">间隔填 0 可关闭自动备份，保留份数填 0 可保留全部备份。</p>
+    ${backupEncryptionModeHTML(settings)}
   </div>`;
 }
 
@@ -3908,18 +3923,23 @@ function bindBackupSettingsEditor(root, settings, ctx) {
   };
 }
 
-function backupRowsHTML(backups) {
-  return backups.map((b) => `<tr>
+function backupRowsHTML(backups, blocked = false) {
+  return backups.map((b) => {
+    const enc = b.encrypted === true ? '<span class="tag green">已加密</span>'
+      : b.encrypted === false ? '<span class="tag amber">明文</span>' : '<span class="muted">未知</span>';
+    return `<tr>
     <td><strong>${esc(b.name)}</strong></td>
     <td>${formatBytes(b.size_bytes)}</td>
     <td>${formatDateFull(b.created_at)}</td>
+    <td>${enc}</td>
     <td style="text-align:right;white-space:nowrap">
       <a class="btn ghost sm" href="/api/admin/backups/${encodeURIComponent(b.name)}/download" download>下载</a>
       <button class="btn ghost sm" data-verify-bk="${esc(b.name)}">校验</button>
       <button class="btn subtle sm" data-restore-bk="${esc(b.name)}">恢复</button>
       <button class="btn danger sm" data-del-bk="${esc(b.name)}">删除</button>
     </td>
-  </tr>`).join('') || '<tr><td colspan="4" class="muted">尚无备份。点击「立即创建备份」创建第一份备份。</td></tr>';
+  </tr>`;
+  }).join('') || `<tr><td colspan="5" class="muted">${blocked ? '尚未设置 BACKUP_ENCRYPTION_KEY，请先配置密钥并离线保存后再创建备份。' : '尚无备份。点击「立即创建备份」创建第一份备份。'}</td></tr>`;
 }
 
 async function renderAdminBackups(ctx = currentAdminRun) {
@@ -3932,6 +3952,7 @@ async function renderAdminBackups(ctx = currentAdminRun) {
       api('/api/admin/backup-settings'),
     ]);
     if (!adminRunIsCurrent(ctx)) return;
+    const blocked = !!(backupSettings && backupSettings.encryption_mode === 'blocked');
     $('adminContent').innerHTML = `
       <div class="card">
         <div class="card-head">
@@ -3947,13 +3968,14 @@ async function renderAdminBackups(ctx = currentAdminRun) {
       <div class="card">
         <div class="card-head">
           <div><h3>数据备份与恢复</h3><p class="muted small" style="margin:4px 0 0">备份包含完整 Maildir 邮件文件与账户/域名配置，带 SHA-256 完整性清单。</p></div>
-          <button id="admBackupNowBtn" class="btn primary">立即创建备份</button>
+          <button id="admBackupNowBtn" class="btn primary"${blocked ? ' disabled' : ''}>立即创建备份</button>
         </div>
         <div class="table-wrap"><table class="data-table keep-table">
-          <thead><tr><th>备份文件</th><th>大小</th><th>创建时间</th><th style="text-align:right">操作</th></tr></thead>
-          <tbody id="backupListBody">${backupRowsHTML(backups)}</tbody>
+          <thead><tr><th>备份文件</th><th>大小</th><th>创建时间</th><th>加密状态</th><th style="text-align:right">操作</th></tr></thead>
+          <tbody id="backupListBody">${backupRowsHTML(backups, blocked)}</tbody>
         </table></div>
       </div>`;
+    $('admBackupNowBtn').disabled = blocked;
     const bindBackupRowActions = () => {
       const body = $('backupListBody');
       if (!body) return;
@@ -3991,14 +4013,14 @@ async function renderAdminBackups(ctx = currentAdminRun) {
       if (!adminRunIsCurrent(ctx)) return;
       const body = $('backupListBody');
       if (body) {
-        body.innerHTML = backupRowsHTML(Array.isArray(list) ? list : []);
+        body.innerHTML = backupRowsHTML(Array.isArray(list) ? list : [], blocked);
         bindBackupRowActions();
       }
       if (typeof applyAdminTableLabels === 'function') applyAdminTableLabels($('adminContent'));
     };
     $('admBackupNowBtn').onclick = (e) => {
       const btn = e && e.currentTarget ? e.currentTarget : $('admBackupNowBtn');
-      if ((btn.__asyncState && btn.__asyncState.busy) || hasAdminPending('backupCreate')) return;
+      if (blocked || (btn.__asyncState && btn.__asyncState.busy) || hasAdminPending('backupCreate')) return;
       const task = runAsyncAction(btn, {
         idleText: '立即创建备份',
         pendingText: '正在备份…',

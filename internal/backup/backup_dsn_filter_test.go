@@ -53,7 +53,7 @@ func TestCreateFiltersUnindexedDedicatedDsnFilesOnly(t *testing.T) {
 			return false, nil
 		}
 	}}
-	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: checker}
+	svc := &Service{Dir: t.TempDir(), Maildir: mailDir, Export: checker, AllowPlaintext: true}
 	info, err := svc.Create(context.Background())
 	if err != nil {
 		t.Fatalf("create backup: %v", err)
@@ -110,7 +110,7 @@ func TestCreateFailsExplicitlyOnIndexCheckErrorOrMissingChecker(t *testing.T) {
 			mailDir := t.TempDir()
 			writeBackupTestFile(t, mailDir, "alice@example.com/new/"+dsn, "Subject: pending\r\n\r\nbody")
 			backupDir := t.TempDir()
-			svc := &Service{Dir: backupDir, Maildir: mailDir, Export: tc.export}
+			svc := &Service{Dir: backupDir, Maildir: mailDir, Export: tc.export, AllowPlaintext: true}
 			if _, err := svc.Create(context.Background()); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("Create error = %v, want containing %q", err, tc.wantErr)
 			}

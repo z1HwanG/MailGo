@@ -196,7 +196,7 @@ func TestBackupDownloadKeepsContentAndRenewsWriteDeadline(t *testing.T) {
 func TestBackupRoutesUseWideWriteBudget(t *testing.T) {
 	backupDir := t.TempDir()
 	mailDir := t.TempDir()
-	handler := timeoutTestServer(&backup.Service{Dir: backupDir, Maildir: mailDir, Export: timeoutTestExporter{}}).Handler()
+	handler := timeoutTestServer(&backup.Service{Dir: backupDir, Maildir: mailDir, Export: timeoutTestExporter{}, AllowPlaintext: true}).Handler()
 	for _, path := range []string{
 		"/api/admin/backups",
 		"/api/admin/backups/missing/verify",

@@ -108,6 +108,7 @@ func runServer() {
 		UploadCommand: cfg.BackupUploadCommand,
 		UploadTimeout: cfg.BackupUploadTimeout,
 	}
+	backups.AllowPlaintext = cfg.BackupAllowPlaintext
 	backupProvider := func(ctx context.Context) (backup.Schedule, error) {
 		values, err := db.GetSettings(ctx)
 		if err != nil {

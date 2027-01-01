@@ -86,9 +86,11 @@ type Service struct {
 	Export  Exporter
 
 	EncryptionKey string
-	UploadCommand string
-	UploadTimeout time.Duration
-	uploadEnv     []string
+	// AllowPlaintext permits creating plaintext archives while no encryption key is set.
+	AllowPlaintext bool
+	UploadCommand  string
+	UploadTimeout  time.Duration
+	uploadEnv      []string
 
 	wakeMu      sync.Mutex
 	wake        chan struct{}
@@ -101,6 +103,31 @@ type Service struct {
 type Schedule struct {
 	Interval time.Duration
 	Keep     int
+}
+
+// Encryption modes reported for new backup creation.
+const (
+	EncryptionModeEncrypted = "encrypted" // a configured key encrypts new backups
+	EncryptionModePlaintext = "plaintext" // plaintext archives explicitly allowed
+	EncryptionModeBlocked   = "blocked"   // new backups refused until a key is configured
+)
+
+// EncryptionMode reports how new backups are created. A configured key always wins,
+// so an enabled plaintext choice never weakens encryption.
+func EncryptionMode(key string, allowPlaintext bool) string {
+	switch {
+	case key != "":
+		return EncryptionModeEncrypted
+	case allowPlaintext:
+		return EncryptionModePlaintext
+	default:
+		return EncryptionModeBlocked
+	}
+}
+
+// EncryptionMode reports how this service creates new backups.
+func (s *Service) EncryptionMode() string {
+	return EncryptionMode(s.EncryptionKey, s.AllowPlaintext)
 }
 
 // Persisted schedule setting keys.
@@ -182,6 +209,11 @@ func (s *Service) create(ctx context.Context, trigger string) (info Info, err er
 	}()
 	if err := ctx.Err(); err != nil {
 		return Info{}, err
+	}
+	// Refuse an unencrypted archive before any temporary file, export, upload, or
+	// pruning happens. The failure is recorded like any other failed backup run.
+	if s.EncryptionKey == "" && !s.AllowPlaintext {
+		return Info{}, fmt.Errorf("%w: set BACKUP_ENCRYPTION_KEY to at least 16 bytes and keep an offline copy of the key, or set BACKUP_ALLOW_PLAINTEXT=true to explicitly allow plaintext archives", ErrBackupEncryptionKeyMissing)
 	}
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return Info{}, err
