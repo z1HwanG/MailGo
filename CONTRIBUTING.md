@@ -30,6 +30,22 @@ Node.js is not required for local L1. When Node.js is available locally, `node -
 
 GitHub Actions runs the Go suite with the race detector (`go test -race -count=1 ./...`), while Gitea Actions runs the non-race suite with `-count=1` and cross-compiles the Linux amd64 and arm64 binaries. GitHub Actions `test` is the authoritative runner for both Node checks (`node --check internal/webapi/static/app.js` and `node internal/webapi/tests/app.test.js`); the Gitea workflow does not run Node.
 
+## Docker Base Image Digests
+
+`Dockerfile` and `deploy/Dockerfile.runtime` keep the official base image tags and pin each
+`FROM` line to the multi-architecture index digest for `linux/amd64` and `linux/arm64`. To
+refresh a pin, inspect the official tag, verify both platforms are listed in the index, and
+replace the `@sha256:...` suffix in every matching `FROM` line:
+
+```bash
+docker buildx imagetools inspect golang:1.26-alpine
+docker buildx imagetools inspect alpine:3.21
+```
+
+Use the top-level `Digest` value from each index, update both `alpine:3.21` pins together, and
+rebuild both Dockerfiles to verify the change. The `linux/amd64` and `linux/arm64` entries must
+remain present in the inspected index.
+
 ## Changelog
 
 Add user-visible changes under `## [Unreleased]` in `CHANGELOG.md`. The release job reads the tag's matching changelog section for GitHub Release notes.
