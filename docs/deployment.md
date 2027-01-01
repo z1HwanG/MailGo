@@ -121,7 +121,7 @@ proxy and forward to it instead of exposing plain HTTP publicly.
 ### Building from source with the root Dockerfile (separate path)
 
 The root `Dockerfile` is a multi-stage Go build intended for source checkouts and is not
-referenced by `deploy/docker-compose.yml`. It runs as non-root `mail` (UID/GID
+referenced by `deploy/docker-compose.yml`. It runs as non-root `mailgo` (UID/GID
 `10001:10001`) and its image metadata exposes only 25/587/8080, while the process still
 listens on the configured ports. Build and run it manually from the repository checkout
 (adjust host paths, ports, and `.env` database host for container reachability). The example
