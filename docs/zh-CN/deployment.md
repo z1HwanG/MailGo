@@ -1,7 +1,7 @@
 # MailGO 新手部署指南（中文补充）
 
 > 本文是面向新手的非权威中文补充说明。**权威英文文档**为
-> [docs/deployment.md](../deployment.md)，项目英文总览为 [README.md](../../README.md)。
+> [docs/deployment.md](../deployment.md)，项目英文总览为 [README.md](../../README.md)，详细功能、配置与 API 见英文 [docs/features-reference.md](../features-reference.md)。
 > 如中英文内容不一致，以英文权威文档为准；本文仅补充部署流程、注意事项和排错入口。
 
 ## 1. 先了解支持与不支持的能力
@@ -78,7 +78,7 @@ PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compo
    cd deploy
    docker compose up -d --build
    curl -fsS http://127.0.0.1:18080/healthz    # 应返回 ok
-   MAILGO_DIR="$PWD" ./smoke-check.sh      # 只读检查本目录部署的健康、容器、端口与近期日志
+   MAILGO_DIR="$PWD" sh ./smoke-check.sh      # 只读检查本目录部署的健康、容器、端口与近期日志
    ```
    `smoke-check.sh` 默认 `MAILGO_DIR` 为脚本所在目录；在其他部署目录运行必须像上面
    一样显式传 `MAILGO_DIR="$PWD"`（`update.sh` 在非自身目录调用同理），这样版本/日志检查才会指向
@@ -136,7 +136,7 @@ docker ps --filter name=mailgo
 ```
 
 带版本切换的 `update.sh` + `deploy/docker-compose.yml` 流程仍使用上文的预编译 release 二进制与
-`MAILGO_DIR="$PWD" ./smoke-check.sh`。
+`MAILGO_DIR="$PWD" sh ./smoke-check.sh`。
 
 ## 3. 不用 Docker 时：原生二进制 + systemd
 
@@ -185,7 +185,7 @@ docker ps --filter name=mailgo
   `BACKUP_ENCRYPTION_KEY` 并离线保存密钥。定期做一次“备份 → 校验 → 恢复到干净目标”演练；
   旧版本未加密 ZIP 归档仍可恢复。
 - 归档不包含外部 TLS 证书/私钥、`.env`、上传脚本本身以及发件队列/spool，请另行备份这些外部文件；
-  恢复后重新配置 `.env` 并检查队列/备份/监控。加密归档的离线裸机恢复步骤见英文 README。
+  恢复后重新配置 `.env` 并检查队列/备份/监控。加密归档的离线裸机恢复步骤见英文 [docs/features-reference.md](../features-reference.md#bare-metal-recovery-from-an-encrypted-archive-linux-binary)。
 - 版本化 Docker 部署使用 `deploy/update.sh`：通过 `uname -m` 检测宿主机架构
   （`x86_64`/`amd64` -> `amd64`，`aarch64`/`arm64` -> `arm64`，不支持的架构会明确报错），
   从 GitHub Release 下载匹配的 `mail-server-linux-$ARCH` 与 `checksums.txt`，按精确文件名校验
@@ -195,7 +195,7 @@ docker ps --filter name=mailgo
   文件名。`./update.sh vX.Y.Z` 指定版本，`./update.sh status` 查看本地版本及活动二进制 SHA-256，
   `./update.sh pre-tags` 恢复升级前快照；`MAILGO_AUTO_ROLLBACK=1` 健康检查失败时按当前架构缓存
   的对应版本（或遗留 `pre-tags` 路径）自动回滚；已有 amd64 缓存和 `pre-tags` 快照继续兼容。
-  请在部署目录执行脚本，部署/回滚后用只读 `MAILGO_DIR="$PWD" ./smoke-check.sh` 检查（不在部署
+  请在部署目录执行脚本，部署/回滚后用只读 `MAILGO_DIR="$PWD" sh ./smoke-check.sh` 检查（不在部署
   目录调用时需显式设 `MAILGO_DIR`）。脚本与示例命令依赖 `docker` + Compose v2、`curl`、
   `python3`、`openssl`、GNU coreutils（`sha256sum`、`od`、`tr`、`sort -V`、`tail`、`mktemp`、
   `cp`、`mv`、`rm`、`mkdir`、`chmod`）、`grep`、`sed` 及 POSIX `sh` 常用命令（`dirname`、

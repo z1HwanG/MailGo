@@ -2,9 +2,9 @@
 
 This is the canonical English deployment guide for MailGO. A beginner-oriented Chinese
 supplemental guide is available at [docs/zh-CN/deployment.md](zh-CN/deployment.md); if the
-two disagree, this English document wins. Project overview and feature behavior live in
-[README.md](../README.md), and the full environment variable reference is in the README
-configuration table.
+two disagree, this English document wins. Project overview lives in
+[README.md](../README.md). Architecture details, the full environment variable reference, API
+examples, and recovery steps live in [docs/features-reference.md](features-reference.md).
 
 ## Supported and unsupported capabilities
 
@@ -103,7 +103,7 @@ cd deploy
 docker compose up -d --build
 curl -fsS http://127.0.0.1:18080/healthz
 # Expected body: ok
-MAILGO_DIR="$PWD" ./smoke-check.sh   # read-only health/container/port/log check for this directory
+MAILGO_DIR="$PWD" sh ./smoke-check.sh   # read-only health/container/port/log check for this directory
 ```
 
 `smoke-check.sh` defaults `MAILGO_DIR` to its own script directory; when running it from
@@ -177,7 +177,7 @@ docker ps --filter name=mailgo
 ```
 
 The versioned `update.sh` + `deploy/docker-compose.yml` workflow keeps using the prebuilt
-release-binary path and `MAILGO_DIR="$PWD" ./smoke-check.sh` described above.
+release-binary path and `MAILGO_DIR="$PWD" sh ./smoke-check.sh` described above.
 
 ### 3. DNS and network requirements for real Internet mail
 
@@ -255,8 +255,8 @@ Run the same Linux binary directly when you do not want Compose:
   network or explicit allowlist; do not publish Webmail/admin plain HTTP to the Internet.
 - `GET /healthz` is unauthenticated and returns `ok` for liveness. Prometheus
   `GET /metrics` uses the same admin authentication and IP/proxy rules; scrape it with
-  `Authorization: Bearer <ADMIN_TOKEN>` over a protected management network. See the README
-  operational metrics section for metric names, thresholds, default-disabled alerts
+  `Authorization: Bearer <ADMIN_TOKEN>` over a protected management network. See the
+  [feature reference](features-reference.md#operational-metrics-and-alerts) for metric names, thresholds, default-disabled alerts
   (`OPS_ALERTS_ENABLED=false`), cooldown/recovery semantics, and platform limits.
 - Alert configuration semantics: `OPS_ALERTS_ENABLED` and `OPS_ALERT_BACKUP_FAILURE` are
   booleans (`true`/`false`; defaults `false`/`true`). Numeric threshold variables
@@ -282,7 +282,8 @@ Run the same Linux binary directly when you do not want Compose:
   timeout; use a separately installed helper script/binary, inspect upload state in the admin
   UI or `/metrics`, and never put credentials in the archive or command line.
 - Bare-metal recovery from an encrypted archive (offline `backup-extract-config`, fresh
-  PostgreSQL, archive restore) is documented step by step in the main README. After restoring,
+  PostgreSQL, archive restore) is documented step by step in
+  [docs/features-reference.md](features-reference.md#bare-metal-recovery-from-an-encrypted-archive-linux-binary). After restoring,
   recreate `.env`, reapply `ADMIN_ALLOW_IPS`/proxy settings as needed, verify `/healthz`,
   check queue/backups/monitoring, and send a real test message.
 
@@ -303,7 +304,7 @@ immutable version; `./update.sh status` shows local versions and the active bina
 when health checks fail, using the arch-specific cached binary for tagged releases or the legacy
 `pre-tags` path. Existing amd64 cached releases (`releases/<tag>/mail-server-linux-amd64`) and
 pre-tags snapshots remain compatible. Run the read-only smoke check from the deployment
-directory with `MAILGO_DIR="$PWD" ./smoke-check.sh` (or pass `MAILGO_DIR=/path/to/deploy`)
+directory with `MAILGO_DIR="$PWD" sh ./smoke-check.sh` (or pass `MAILGO_DIR=/path/to/deploy`)
 after any deploy or rollback, and run `update.sh` from its own deployment directory or set
 `MAILGO_DIR` explicitly. `update.sh` depends on `curl`, `python3`, `sha256sum`, `od`, GNU
 `sort -V`, `sed`, `grep`, `tail`, `mktemp`, `mkdir`, `chmod`, `tr`, `uname`, and Docker Compose v2
@@ -313,7 +314,7 @@ keep TLS mounts, network, and environment customization there.
 
 For a release upgrade or rollback: confirm PostgreSQL schema changes are expand-only for
 the target version, take/verify a backup before major changes, deploy the target tag, run
-`MAILGO_DIR="$PWD" ./smoke-check.sh`, and fix forward with a new patch tag if needed. Never
+`MAILGO_DIR="$PWD" sh ./smoke-check.sh`, and fix forward with a new patch tag if needed. Never
 rewrite an existing tag or release.
 
 ## Continuous integration boundary
