@@ -14,7 +14,6 @@ func TestRuntimeSnapshotWhitelistAndSecretGating(t *testing.T) {
 	t.Setenv("ADMIN_TOKEN", "admin-secret-token")
 	t.Setenv("RELAY_PASSWORD", "relay-secret")
 	t.Setenv("BOOTSTRAP_ADMIN_PASSWORD", "bootstrap-secret")
-	t.Setenv("REDIS_URL", "redis://:redis-pass@redis:6379/0")
 	t.Setenv("UNLISTED_SECRET", "unlisted-secret-value")
 	t.Setenv("MAILGO_TEST_DATABASE_URL", "test-db-secret")
 
@@ -27,7 +26,7 @@ func TestRuntimeSnapshotWhitelistAndSecretGating(t *testing.T) {
 	}
 	for _, excluded := range []string{
 		"DATABASE_URL", "ADMIN_TOKEN", "RELAY_PASSWORD", "BOOTSTRAP_ADMIN_PASSWORD",
-		"REDIS_URL", "BACKUP_ENCRYPTION_KEY", "UNLISTED_SECRET", "MAILGO_TEST_DATABASE_URL",
+		"BACKUP_ENCRYPTION_KEY", "UNLISTED_SECRET", "MAILGO_TEST_DATABASE_URL",
 	} {
 		if _, ok := plain.Values[excluded]; ok {
 			t.Fatalf("plain snapshot included %s", excluded)
@@ -47,7 +46,7 @@ func TestRuntimeSnapshotWhitelistAndSecretGating(t *testing.T) {
 	if !encrypted.SecretsIncluded {
 		t.Fatal("encrypted snapshot should mark secrets included")
 	}
-	for _, secretKey := range []string{"DATABASE_URL", "ADMIN_TOKEN", "RELAY_PASSWORD", "BOOTSTRAP_ADMIN_PASSWORD", "REDIS_URL"} {
+	for _, secretKey := range []string{"DATABASE_URL", "ADMIN_TOKEN", "RELAY_PASSWORD", "BOOTSTRAP_ADMIN_PASSWORD"} {
 		if encrypted.Values[secretKey] == "" {
 			t.Fatalf("encrypted snapshot missing %s", secretKey)
 		}

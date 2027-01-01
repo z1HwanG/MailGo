@@ -11,6 +11,9 @@ GitHub Actions publishes release notes from the matching version section below a
 ### Fixed
 - **Mobile admin layout**: the admin console now uses the dynamic viewport height and shrinkable flex sizing on mobile so the content area scrolls instead of being clipped, and the admin tab strip renders below the page title/actions header on small screens.
 
+### Removed
+- **Unused admin package and Redis setting**: removed the unreferenced `internal/adminapi` package and the unused `REDIS_URL` configuration setting and runtime snapshot entry, with no runtime behavior change.
+
 ## [0.0.11] - 2026-12-30
 
 ### Security

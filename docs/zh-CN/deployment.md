@@ -13,7 +13,7 @@
 | IMAP | 143（配置证书后 STARTTLS）与 993（隐式 TLS）：LOGIN/AUTH PLAIN、SELECT/LIST/STATUS/APPEND/FETCH/STORE/SEARCH/EXPUNGE/COPY/MOVE/IDLE | **不支持 IMAP RENAME**；仅 PLAIN 认证；**不提供 POP3** |
 | Webmail/管理 HTTP | `HTTP_ADDR` 上的 Webmail、管理 API、Cookie 会话、CSRF、`GET /healthz` | 没有监听 HTTPS 的原生 HTTP TLS 入口，必须由反向代理终止 HTTPS |
 | 账号与域名 | 管理员建账号/域名、可选邀请/审核/人数上限/限流自助注册、按域 DKIM、DNS 指引与实时检查 | 不会自动调用 DNS 服务商创建记录 |
-| 外发队列 | PostgreSQL 持久化队列、直连 MX STARTTLS 或中继 STARTTLS+PLAIN、退避重试、手动重试/删除 | 没有内建高可用集群；`REDIS_URL` 仅读取，未使用 Redis 缓存/协调 |
+| 外发队列 | PostgreSQL 持久化队列、直连 MX STARTTLS 或中继 STARTTLS+PLAIN、退避重试、手动重试/删除 | 没有内建高可用集群 |
 | 退信通知 | 最终失败/部分失败任务向本地发件人 INBOX 写至多一封本地 DSN | 不向外部发件人发送远程 DSN；不回填历史任务 |
 | 备份/恢复 | 定时/手动归档、可选加密 `.zip.enc`、异地命令钩子、校验/恢复/重新索引、离线加密恢复 | 没有内建 S3 客户端（请用 `BACKUP_UPLOAD_COMMAND`）；不包含队列/spool、外部证书/DKIM 私钥文件、上传脚本 |
 | 监控 | 受管理员认证保护的 Prometheus `GET /metrics`（队列、磁盘、已加载叶证书、备份/上传状态）、可选冷却告警 | 不提供公开匿名 metrics；无内建 Grafana/面板；无邮件专用告警通道；告警冷却状态为进程内内存状态 |
@@ -177,7 +177,7 @@ docker ps --filter name=mailgo
   邮箱，不输出用户名、密码、绝对路径、原始错误或 Webhook URL。备份状态保存在
   `$BACKUP_DIR/.mailgo-backup-status.json` 小文件中，跨重启保留，不会被当作归档/恢复文件。
 - 当前不支持原生 Webmail HTTPS 监听、IMAP RENAME、POP3、SMTP/IMAP OAuth2、内建 S3 上传客户端、
-  远程 DSN、自动 DNS 写入，`REDIS_URL` 当前不生效。详见英文能力矩阵。
+  远程 DSN、自动 DNS 写入。详见英文能力矩阵。
 
 ## 5. 备份、升级与回滚
 

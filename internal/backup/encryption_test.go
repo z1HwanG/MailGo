@@ -333,7 +333,6 @@ func TestRuntimeConfigSnapshotPrivacy(t *testing.T) {
 	t.Setenv("MAIL_HOSTNAME", "mail.example.test")
 	t.Setenv("BACKUP_UPLOAD_TIMEOUT", "7m")
 	t.Setenv("DATABASE_URL", "postgres://user:plaintext-db-pass@db/mailgo")
-	t.Setenv("REDIS_URL", "redis://:plaintext-redis-pass@redis:6379/0")
 	t.Setenv("ADMIN_TOKEN", "plaintext-admin-token")
 	t.Setenv("RELAY_PASSWORD", "plaintext-relay-pass")
 	t.Setenv("BOOTSTRAP_ADMIN_PASSWORD", "plaintext-bootstrap-pass")
@@ -358,7 +357,7 @@ func TestRuntimeConfigSnapshotPrivacy(t *testing.T) {
 	if plainSnap.Values["MAIL_HOSTNAME"] != "mail.example.test" || plainSnap.Values["BACKUP_UPLOAD_TIMEOUT"] != "7m" {
 		t.Fatalf("plaintext snapshot missing non-secret values: %+v", plainSnap.Values)
 	}
-	for _, secretKey := range []string{"DATABASE_URL", "REDIS_URL", "ADMIN_TOKEN", "RELAY_PASSWORD", "BOOTSTRAP_ADMIN_PASSWORD", "BACKUP_ENCRYPTION_KEY", "UNLISTED_SECRET", "MAILGO_TEST_DATABASE_URL"} {
+	for _, secretKey := range []string{"DATABASE_URL", "ADMIN_TOKEN", "RELAY_PASSWORD", "BOOTSTRAP_ADMIN_PASSWORD", "BACKUP_ENCRYPTION_KEY", "UNLISTED_SECRET", "MAILGO_TEST_DATABASE_URL"} {
 		if _, ok := plainSnap.Values[secretKey]; ok {
 			t.Fatalf("plaintext snapshot leaked key %s", secretKey)
 		}
@@ -385,7 +384,7 @@ func TestRuntimeConfigSnapshotPrivacy(t *testing.T) {
 	if !encSnap.SecretsIncluded {
 		t.Fatalf("encrypted snapshot should include secrets: %+v", encSnap)
 	}
-	for _, secretKey := range []string{"DATABASE_URL", "REDIS_URL", "ADMIN_TOKEN", "RELAY_PASSWORD", "BOOTSTRAP_ADMIN_PASSWORD"} {
+	for _, secretKey := range []string{"DATABASE_URL", "ADMIN_TOKEN", "RELAY_PASSWORD", "BOOTSTRAP_ADMIN_PASSWORD"} {
 		if encSnap.Values[secretKey] == "" {
 			t.Fatalf("encrypted snapshot missing secret key %s", secretKey)
 		}

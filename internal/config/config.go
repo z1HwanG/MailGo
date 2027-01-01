@@ -19,7 +19,6 @@ type Config struct {
 	MaildirRoot         string
 	BackupDir           string
 	DatabaseURL         string
-	RedisURL            string
 	HTTPAddr            string
 	SMTPAddr            string
 	SubmissionAddr      string
@@ -136,7 +135,6 @@ func Load() (Config, error) {
 		MaildirRoot:             env("MAILDIR_ROOT", "/data/maildir"),
 		BackupDir:               env("BACKUP_DIR", "/data/backups"),
 		DatabaseURL:             env("DATABASE_URL", ""),
-		RedisURL:                env("REDIS_URL", ""),
 		HTTPAddr:                env("HTTP_ADDR", ":8080"),
 		SMTPAddr:                env("SMTP_ADDR", ":25"),
 		SubmissionAddr:          env("SUBMISSION_ADDR", ":587"),
