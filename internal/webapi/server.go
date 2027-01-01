@@ -93,6 +93,13 @@ func New(cfg config.Config, db *store.DB, mail *maildir.Store, backups *backup.S
 	return s
 }
 
+// contentSecurityPolicy is the response-level baseline for the embedded Webmail and admin UI.
+// style-src keeps the inline styles used by the existing UI and the sandboxed srcdoc mail view.
+// data: covers fonts and images embedded in mail. img-src also allows HTTPS and HTTP because the
+// srcdoc frame inherits this policy and intersects it with the per-message meta policy, so these
+// sources are required for the opt-in remote-image path. Inline scripts and eval are not allowed.
+const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+
 // Handler wires all HTTP routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -167,7 +174,15 @@ func (s *Server) Handler() http.Handler {
 		}
 		fileServer.ServeHTTP(w, r)
 	}))
-	return s.csrfProtect(mux)
+	return s.securityHeaders(s.csrfProtect(mux))
+}
+
+// securityHeaders applies the response-level Webmail/admin CSP to every handler.
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) cachedMessageView(email string, m store.MessageMeta) (parsedMessage, error) {
