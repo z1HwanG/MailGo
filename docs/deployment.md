@@ -288,7 +288,7 @@ Run the same Linux binary directly when you do not want Compose:
 
 ## Upgrade and rollback with `update.sh`
 
-On the versioned Docker deployment layout (see README "Server update and rollback" and
+On the versioned Docker deployment layout (see [docs/release.md](release.md) and
 `deploy/update.sh`), `./update.sh` detects the host architecture with `uname -m`
 (`x86_64`/`amd64` -> `amd64`, `aarch64`/`arm64` -> `arm64`; unsupported architectures fail
 clearly), downloads the matching `mail-server-linux-$ARCH` release asset and `checksums.txt`,

@@ -203,6 +203,8 @@ docker ps --filter name=mailgo
   `psql`/`createdb`。升级/回滚前确认数据库变更为向后兼容的扩展式变更并先做备份。
   脚本不会覆盖生产环境定制的 `docker-compose.yml`。
 
+完整发布链、服务器布局与回滚维护说明见英文 [docs/release.md](../release.md)。
+
 ## 6. CI 与真实生产/客户端边界
 
 GitHub Actions 的 `build` 与 tag `release` 任务会交叉编译 `linux/amd64` 与 `linux/arm64` 静态

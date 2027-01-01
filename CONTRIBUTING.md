@@ -2,7 +2,7 @@
 
 ## Before You Start
 
-- Read `AGENTS.md` for the full branch, CI, release, and security workflow.
+- Read [AGENTS.md](AGENTS.md) for branch, CI, and security rules, and [docs/release.md](docs/release.md) for detailed release/deployment and rollback operations.
 - When inspection, testing, review, or implementation uncovers an actionable problem, open a GitHub Issue immediately in English and describe the observed behavior, expected result, evidence, and risks.
 - All project documentation and GitHub Issue/PR content are English by default. Chinese documentation is allowed only as an explicitly supplemental translation linked from the canonical English source.
 
@@ -54,7 +54,9 @@ Add user-visible changes under `## [Unreleased]` in `CHANGELOG.md`. The release 
 
 Agents stop after opening a CI-green PR and wait for explicit confirmation before merging. Merge confirmation authorizes only Squash Merge, Gitea `main` synchronization, and L3 checks. Publishing a release and deploying to production require a separate explicit confirmation after one or more PRs are merged. A combined "merge and release" or "merge and deploy" instruction authorizes both chains in one go. Release confirmation covers release-prep changelog work, the mandatory pre-release audit and update of all project documentation, the immutable tag, GitHub Release, production deployment, and smoke verification without another prompt.
 
-Before a release is tagged, the release-prep PR must audit and update all project documentation so it matches the release at the tagged commit: `README.md`, `docs/deployment.md`, `docs/zh-CN/deployment.md`, deployment examples under `deploy/`, and `CONTRIBUTING.md` / `AGENTS.md` whenever workflow, configuration, or commands changed.
+The detailed release/deployment chain, server layout, `update.sh` behavior, and rollback procedure are documented in [docs/release.md](docs/release.md).
+
+Before a release is tagged, the release-prep PR must audit and update all project documentation so it matches the release at the tagged commit: `README.md`, `docs/release.md`, `docs/deployment.md`, `docs/zh-CN/deployment.md`, deployment examples under `deploy/`, and `CONTRIBUTING.md` / `AGENTS.md` whenever workflow, configuration, or commands changed.
 
 ## Security
 

@@ -263,14 +263,14 @@ Admin routes (Bearer token or admin session): `GET /api/admin/stats`; `GET|POST 
 
 ### Releases and CI
 
-MailGO uses trunk-based development: short-lived topic branches, GitHub PRs gated by CI (`test` and `build`), Squash Merge into `main`, a mirror push to Gitea, and immutable `vX.Y.Z` GitHub Releases. The full contributor workflow and quality gates live in [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+MailGO uses trunk-based development: short-lived topic branches, GitHub PRs gated by CI (`test` and `build`), Squash Merge into `main`, a mirror push to Gitea, and immutable `vX.Y.Z` GitHub Releases. The full contributor workflow and quality gates live in [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md); detailed release/deployment operations live in [docs/release.md](docs/release.md).
 
 - Pushing a `v*` tag runs the release job, which validates the SemVer tag, reads the matching section of [CHANGELOG.md](CHANGELOG.md), and publishes an immutable GitHub Release with `mail-server-linux-amd64`, `mail-server-linux-arm64`, and `checksums.txt`. Existing tags and releases are never recreated or overwritten.
 - Pushes to `main` and pull requests run tests and the Linux amd64/arm64 builds and upload a per-commit artifact containing both binaries and `checksums.txt`; they do not publish a release.
 
 ### Server update and rollback
 
-See [docs/deployment.md](docs/deployment.md) (English canonical) or [docs/zh-CN/deployment.md](docs/zh-CN/deployment.md) (中文新手补充) for the full `.env.example`-based deployment checklist and production readiness guidance.
+See [docs/deployment.md](docs/deployment.md) (English canonical) or [docs/zh-CN/deployment.md](docs/zh-CN/deployment.md) (中文新手补充) for the full `.env.example`-based deployment checklist and production readiness guidance; see [docs/release.md](docs/release.md) for the maintainer release chain, server layout, and rollback procedure.
 
 `deploy/update.sh` is the versioned deployment and rollback script for a Docker Compose deployment (`deploy/docker-compose.yml` builds `deploy/Dockerfile.runtime` from the verified prebuilt release binary at the legacy active filename `mail-server-linux-amd64` — its contents match the host architecture and the script does not compile Go source — reads runtime configuration from `.env`, and mounts the Maildir, backups and spool volumes). Run it from the deployment directory:
 
