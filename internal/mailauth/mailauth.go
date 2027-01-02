@@ -102,6 +102,18 @@ func (r Result) Summary() string {
 	return "spf=" + resultValue(r.SPF) + " dkim=" + resultValue(r.DKIM) + " dmarc=" + resultValue(r.DMARC)
 }
 
+// RejectsDMARC reports whether a message with the given envelope sender should
+// be rejected for a DMARC alignment failure under p=reject. Empty envelope
+// senders (bounces/DSNs) are explicitly allowed.
+func (r Result) RejectsDMARC(mailFrom string) bool {
+	sender := strings.TrimSpace(mailFrom)
+	if sender == "" || sender == "<>" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(r.DMARC), "fail") &&
+		strings.EqualFold(strings.TrimSpace(r.DMARCPolicy), "reject")
+}
+
 func resultValue(v string) string {
 	v = strings.ToLower(strings.TrimSpace(v))
 	if v == "" {

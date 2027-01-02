@@ -63,6 +63,24 @@ func TestLoadBackupAllowPlaintext(t *testing.T) {
 	}
 }
 
+func TestLoadDMARCEnforce(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
+	t.Setenv("ADMIN_TOKEN", "tok")
+	t.Setenv("DMARC_ENFORCE", "")
+	cfg, err := Load()
+	if err != nil || cfg.DMARCEnforce {
+		t.Fatalf("DMARC_ENFORCE default = %v err = %v, want false", cfg.DMARCEnforce, err)
+	}
+	t.Setenv("DMARC_ENFORCE", "true")
+	if cfg, err = Load(); err != nil || !cfg.DMARCEnforce {
+		t.Fatalf("DMARC_ENFORCE=true: enabled=%v err=%v", cfg.DMARCEnforce, err)
+	}
+	t.Setenv("DMARC_ENFORCE", "maybe")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DMARC_ENFORCE") {
+		t.Fatal("Load should reject invalid DMARC_ENFORCE")
+	}
+}
+
 func TestLoadAdminTokensAndAllowIPs(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
 	t.Setenv("ADMIN_TOKEN", "old-token, new-token")

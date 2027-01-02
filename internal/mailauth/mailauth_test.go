@@ -78,6 +78,31 @@ func TestSPFAndDMARC(t *testing.T) {
 	}
 }
 
+func TestResultRejectsDMARC(t *testing.T) {
+	tests := []struct {
+		name   string
+		result Result
+		sender string
+		want   bool
+	}{
+		{"reject failure", Result{DMARC: "fail", DMARCPolicy: "reject"}, "alice@example.com", true},
+		{"case insensitive", Result{DMARC: "FAIL", DMARCPolicy: "Reject"}, "alice@example.com", true},
+		{"empty sender", Result{DMARC: "fail", DMARCPolicy: "reject"}, "", false},
+		{"null sender", Result{DMARC: "fail", DMARCPolicy: "reject"}, "<>", false},
+		{"quarantine", Result{DMARC: "fail", DMARCPolicy: "quarantine"}, "alice@example.com", false},
+		{"none policy", Result{DMARC: "fail", DMARCPolicy: "none"}, "alice@example.com", false},
+		{"dmarc pass", Result{DMARC: "pass", DMARCPolicy: "reject"}, "alice@example.com", false},
+		{"temperror", Result{DMARC: "temperror"}, "alice@example.com", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.result.RejectsDMARC(tc.sender); got != tc.want {
+				t.Fatalf("RejectsDMARC(%q) = %v, want %v (result=%+v)", tc.sender, got, tc.want, tc.result)
+			}
+		})
+	}
+}
+
 func TestDKIMVerificationAndTamper(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

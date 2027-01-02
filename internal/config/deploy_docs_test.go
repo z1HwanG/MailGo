@@ -28,8 +28,8 @@ func TestDeployEnvExampleCoversAllRuntimeKeys(t *testing.T) {
 	for _, m := range regexp.MustCompile(`os\.Getenv\("([A-Z0-9_]+)"`).FindAllStringSubmatch(string(mainSrc), -1) {
 		want[m[1]] = true
 	}
-	if len(want) != 42 {
-		t.Fatalf("runtime env key count = %d, want 42", len(want))
+	if len(want) != 43 {
+		t.Fatalf("runtime env key count = %d, want 43", len(want))
 	}
 	examplePath := filepath.Join("..", "..", "deploy", ".env.example")
 	raw, err := os.ReadFile(examplePath)

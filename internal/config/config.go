@@ -60,6 +60,10 @@ type Config struct {
 	OpsAlertCertDays        int
 	OpsAlertBackupFailure   bool
 	OpsAlertCooldown        time.Duration
+
+	// DMARCEnforce rejects inbound SMTP mail with a non-empty envelope sender
+	// when DMARC alignment fails under p=reject.
+	DMARCEnforce bool
 }
 
 func env(key, fallback string) string {
@@ -110,6 +114,10 @@ func Load() (Config, error) {
 	sendLimit, err := strconv.Atoi(env("SEND_LIMIT_PER_HOUR", "100"))
 	if err != nil || sendLimit < 0 {
 		return Config{}, fmt.Errorf("invalid SEND_LIMIT_PER_HOUR")
+	}
+	dmarcEnforce, err := strconv.ParseBool(env("DMARC_ENFORCE", "false"))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid DMARC_ENFORCE")
 	}
 	var smtpMaxConnections, smtpConnectionsPerMinute, imapMaxConnections, imapConnectionsPerMinute int
 	if smtpMaxConnections, err = envInt("SMTP_MAX_CONNECTIONS_PER_IP", 20); err != nil {
@@ -170,6 +178,7 @@ func Load() (Config, error) {
 		HTTPAddr:                env("HTTP_ADDR", ":8080"),
 		SMTPAddr:                env("SMTP_ADDR", ":25"),
 		SubmissionAddr:          env("SUBMISSION_ADDR", ":587"),
+		DMARCEnforce:            dmarcEnforce,
 		IMAPAddr:                env("IMAP_ADDR", ":143"),
 		IMAPSAddr:               env("IMAPS_ADDR", ":993"),
 		TLSCertPath:             env("TLS_CERT_PATH", ""),
