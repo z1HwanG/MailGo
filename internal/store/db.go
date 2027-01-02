@@ -40,6 +40,9 @@ var authAuditLimitsSQL string
 //go:embed migrations/008_outbound_bounces.sql
 var outboundBouncesSQL string
 
+//go:embed migrations/009_web_sessions.sql
+var webSessionsSQL string
+
 // DB provides repositories for accounts, metadata, and the outbound queue.
 type DB struct {
 	Pool *pgxpool.Pool
@@ -90,7 +93,10 @@ func (d *DB) Migrate(ctx context.Context) error {
 	if _, err := d.Pool.Exec(ctx, authAuditLimitsSQL); err != nil {
 		return err
 	}
-	_, err := d.Pool.Exec(ctx, outboundBouncesSQL)
+	if _, err := d.Pool.Exec(ctx, outboundBouncesSQL); err != nil {
+		return err
+	}
+	_, err := d.Pool.Exec(ctx, webSessionsSQL)
 	return err
 }
 
