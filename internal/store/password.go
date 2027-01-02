@@ -1,9 +1,11 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -27,34 +29,63 @@ type argon2Params struct {
 	threads uint8
 }
 
-// legacyArgon2Params are the fixed parameters used by legacy three-part hashes.
-var legacyArgon2Params = argon2Params{memory: 64 * 1024, time: 1, threads: 2}
+var (
+	// currentArgon2Params are used for new PHC hashes and legacy upgrades.
+	currentArgon2Params = argon2Params{memory: 64 * 1024, time: 1, threads: 2}
+	// legacyArgon2Params stay fixed for legacy three-part hashes independent of currentArgon2Params.
+	legacyArgon2Params = argon2Params{memory: 64 * 1024, time: 1, threads: 2}
+)
 
-// HashPassword hashes a password with Argon2id and a random 16-byte salt.
-// It intentionally keeps writing the legacy three-part format in this stage.
+// HashPassword hashes a password with Argon2id and a random 16-byte salt in PHC format.
 func HashPassword(pw string) string {
 	salt := make([]byte, passwordSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		panic("store: generate password salt: " + err.Error())
 	}
-	key := deriveArgon2Key(pw, salt, legacyArgon2Params)
-	return "argon2id$" + base64.RawStdEncoding.EncodeToString(salt) + "$" + base64.RawStdEncoding.EncodeToString(key)
+	return encodePHC(currentArgon2Params, salt, deriveArgon2Key(pw, salt, currentArgon2Params))
 }
 
 func deriveArgon2Key(pw string, salt []byte, p argon2Params) []byte {
 	return argon2.IDKey([]byte(pw), salt, p.time, p.memory, p.threads, passwordKeyLen)
 }
 
+func encodePHC(p argon2Params, salt, key []byte) string {
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version,
+		p.memory, p.time, p.threads,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key))
+}
+
 func verifyPassword(encoded, pw string) bool {
+	ok, _ := verifyPasswordAndUpgrade(encoded, pw)
+	return ok
+}
+
+// verifyPasswordAndUpgrade verifies pw and returns a PHC replacement only for a legacy hash.
+func verifyPasswordAndUpgrade(encoded, pw string) (bool, string) {
 	parsed, ok := parsePasswordHash(encoded)
 	if !ok {
-		return false
+		return false, ""
 	}
 	got := deriveArgon2Key(pw, parsed.salt, parsed.params)
-	return subtle.ConstantTimeCompare(got, parsed.key) == 1
+	if subtle.ConstantTimeCompare(got, parsed.key) != 1 {
+		return false, ""
+	}
+	if !parsed.legacy {
+		return true, ""
+	}
+	if parsed.params == currentArgon2Params {
+		return true, encodePHC(currentArgon2Params, parsed.salt, parsed.key)
+	}
+	salt := make([]byte, passwordSaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return true, ""
+	}
+	return true, encodePHC(currentArgon2Params, salt, deriveArgon2Key(pw, salt, currentArgon2Params))
 }
 
 type parsedPasswordHash struct {
+	legacy bool
 	params argon2Params
 	salt   []byte
 	key    []byte
@@ -83,7 +114,7 @@ func parseLegacyHash(encoded string) (parsedPasswordHash, bool) {
 	if !ok {
 		return parsedPasswordHash{}, false
 	}
-	return parsedPasswordHash{params: legacyArgon2Params, salt: salt, key: key}, true
+	return parsedPasswordHash{legacy: true, params: legacyArgon2Params, salt: salt, key: key}, true
 }
 
 func parsePHC(encoded string) (parsedPasswordHash, bool) {
@@ -172,4 +203,16 @@ func decodePasswordPart(encoded string, wantLen int) ([]byte, bool) {
 		return nil, false
 	}
 	return b, true
+}
+
+// upgradePasswordHash writes a verified upgrade only while the account is active and still
+// has the original hash, so concurrent password changes are never overwritten. Failures are
+// intentionally best-effort and ignored: the valid login is unaffected and a later login
+// retries while the legacy hash remains.
+func (d *DB) upgradePasswordHash(ctx context.Context, email, oldHash, newHash string) {
+	if newHash == "" {
+		return
+	}
+	_, _ = d.Pool.Exec(ctx, `UPDATE users SET password_hash=$3
+		WHERE email=$1 AND password_hash=$2 AND status='active'`, email, oldHash, newHash)
 }
