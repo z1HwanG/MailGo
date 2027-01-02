@@ -85,12 +85,24 @@ func (d *DB) RecentFailedLoginsByAccount(ctx context.Context, email string, wind
 	return n, err
 }
 
-// PruneAuthSecurityData removes expired authentication audit and send-limit rows.
+// PruneAuthSecurityData removes expired authentication audit, send-limit, and Webmail
+// session rows. The server maintenance loop runs it at startup and every 6 hours.
 func (d *DB) PruneAuthSecurityData(ctx context.Context) error {
 	if _, err := d.Pool.Exec(ctx, `DELETE FROM login_attempts WHERE created_at < now() - interval '30 days'`); err != nil {
 		return err
 	}
-	_, err := d.Pool.Exec(ctx, `DELETE FROM send_events WHERE created_at < now() - interval '7 days'`)
+	if _, err := d.Pool.Exec(ctx, `DELETE FROM send_events WHERE created_at < now() - interval '7 days'`); err != nil {
+		return err
+	}
+	if _, err := d.Pool.Exec(ctx, `DELETE FROM web_sessions ws
+		WHERE ws.expires_at <= now()
+		   OR ws.revoked_at IS NOT NULL
+		   OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = ws.user_id AND u.status='active')`); err != nil {
+		return err
+	}
+	_, err := d.Pool.Exec(ctx, `UPDATE web_sessions ws SET selected_user_id=NULL
+		WHERE ws.selected_user_id IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = ws.selected_user_id AND u.status='active')`)
 	return err
 }
 
