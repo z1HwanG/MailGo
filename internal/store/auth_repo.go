@@ -289,14 +289,20 @@ func (d *DB) RegisterUserWithInvite(ctx context.Context, email, password, status
 
 // SetUserStatus changes an account status (active, pending, disabled).
 func (d *DB) SetUserStatus(ctx context.Context, email, status string) error {
-	tag, err := d.Pool.Exec(ctx, `UPDATE users SET status=$2 WHERE email=$1`, strings.ToLower(strings.TrimSpace(email)), status)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return errors.New("用户不存在")
-	}
-	return nil
+	email = strings.ToLower(strings.TrimSpace(email))
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE users SET status=$2 WHERE email=$1`, email, status)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errors.New("用户不存在")
+		}
+		if status != "active" {
+			return revokeWebSessionsByAccountTx(ctx, tx, email)
+		}
+		return nil
+	})
 }
 
 // ListActiveUsers returns active mailbox addresses for the admin mailbox switcher.

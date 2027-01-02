@@ -155,8 +155,8 @@ func (d *DB) RevokeWebSessionsByAccount(ctx context.Context, email string) error
 	})
 }
 
-// revokeWebSessionsByAccountTx is transaction-scoped so later password, permission, or
-// status updates can revoke sessions atomically with the user-row change.
+// revokeWebSessionsByAccountTx is shared by account security mutations so user-row
+// changes and session revocation commit or roll back together.
 func revokeWebSessionsByAccountTx(ctx context.Context, tx pgx.Tx, email string) error {
 	email = normalizeSessionEmail(email)
 	var userID int
