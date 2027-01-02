@@ -18,7 +18,7 @@ examples, and recovery steps live in [docs/features-reference.md](features-refer
 | Outbound mail | PostgreSQL-persistent queue, direct MX delivery with STARTTLS or relay via STARTTLS + PLAIN auth, retries/backoff, manual retry/delete | Built-in high-availability clustering |
 | Delivery failures | At most one local `multipart/report` DSN to the local envelope sender's INBOX, stored/indexed like local mail | Remote DSN generation or forwarding; historical queue jobs are not backfilled |
 | Backups / restore | Scheduled/manual archives, encrypted-by-default `.zip.enc` (explicit plaintext opt-in), offsite upload hook, verify/stage/restore with Maildir reindex, bare-metal encrypted archive recovery | Native S3/object-storage client (use `BACKUP_UPLOAD_COMMAND`); automatic backup of queue/spool, external TLS/DKIM key files, or the upload hook executable |
-| Monitoring | Admin-protected Prometheus `GET /metrics` (queue, disk, loaded leaf certificate, backup/upload states); opt-in cooldown-limited alerts through enabled notify channels | Unauthenticated public metrics; built-in Prometheus/Grafana or metrics UI panel; email-specific alert channel; alert state/cooldown is per process (in memory) |
+| Monitoring | Admin-protected Prometheus `GET /metrics` (queue, disk, currently served leaf certificate, backup/upload states); opt-in cooldown-limited alerts through enabled notify channels | Unauthenticated public metrics; built-in Prometheus/Grafana or metrics UI panel; email-specific alert channel; alert state/cooldown is per process (in memory) |
 | Platforms | Linux x86_64/amd64 and aarch64/arm64 are supported deployment targets with prebuilt release binaries (`mail-server-linux-amd64`, `mail-server-linux-arm64`) and real disk metrics via `statfs`; `update.sh` selects the host architecture automatically. Windows builds use `GetDiskFreeSpaceExW` | Disk metrics report explicit collection failure on other architectures/operating systems; unsupported host architectures fail clearly in `update.sh`; external mail client/platform compatibility is not exhaustively certified |
 
 ## Recommended deployment: Docker Compose with a PostgreSQL service
@@ -80,13 +80,16 @@ container.
    services:
      mail:
        volumes:
-         - ./certificates/fullchain.pem:/etc/mailgo/tls/fullchain.pem:ro
-         - ./certificates/privkey.pem:/etc/mailgo/tls/privkey.pem:ro
+         - ./certificates:/etc/mailgo/tls:ro
    ```
    Set the two TLS paths in `.env` to `/etc/mailgo/tls/fullchain.pem` and
    `/etc/mailgo/tls/privkey.pem`. Leaving them empty starts without STARTTLS/IMAPS and is
-   only for initial local testing, never for public exposure. MailGO loads certificates at
-   process startup, so restart/redeploy the process after renewing a certificate.
+   only for initial local testing, never for public exposure. Mount the dedicated directory
+   rather than individual files so atomic replacements are visible in the container. MailGO
+   reloads a replaced pair for new connections without a restart: new TLS handshakes and
+   `/metrics` or alert snapshot reads check the files at most once every 10 seconds (there is
+   no fixed background polling), keep serving the last valid pair and log a security event if
+   a renewal file is missing, corrupt, or mismatched, and retry on later checks.
 7. For backups, set a random `BACKUP_ENCRYPTION_KEY` (at least 16 bytes, ideally
    `openssl rand -hex 32`) and store it offline, separate from the archive directory. Without
    that key, MailGO refuses to create new backups; only set `BACKUP_ALLOW_PLAINTEXT=true` if you
@@ -164,8 +167,11 @@ subdirectories/mounts accordingly. `certificates/` is `root:10001` mode `0750` a
 `fullchain.pem`/`privkey.pem` are `root:10001` mode `0640`, so the container user can traverse
 the directory and read the files via its primary GID `10001` without world-readable
 permissions. After certificate renewal, copy the updated chain/key into these dedicated files
-with the same ownership/modes and restart the container (`docker restart mailgo`); MailGO loads
-certificates at process startup.
+with the same ownership/modes and replace them atomically (write a temporary file in the same
+directory and rename it into place). The directory mount makes the new files visible in the
+running container; MailGO checks the files on new TLS handshakes and `/metrics` or alert
+snapshot reads (at most once every 10 seconds) and picks them up without a restart, and keeps
+the previous certificate if the replacement is invalid.
 
 This source-built `docker run` path does not use Compose or `update.sh` version switching, and
 `smoke-check.sh` is **not** applicable to it because that script relies on
@@ -365,7 +371,9 @@ or production host with your real domain and clients before relying on mail deli
 
 - [ ] Public DNS (MX/SPF/DKIM/DMARC/PTR) and firewall/port 25 routing verified externally.
 - [ ] TLS certificate/key mounted read-only or installed on host with correct permissions,
-      matching `MAIL_HOSTNAME`; renewal requires process/container restart.
+      matching `MAIL_HOSTNAME`; renewal is picked up by new connections without a restart
+      (atomic replacement and a directory mount for containers; checks run on handshakes and
+      `/metrics` or alert reads at most once every 10 seconds).
 - [ ] PostgreSQL 17 is persistent, backed up, isolated with a dedicated user, strong
       credentials, and TLS/private network; connection pool/load is sized for one MailGO
       instance using local Maildir storage.

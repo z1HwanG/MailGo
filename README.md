@@ -27,7 +27,7 @@ MailGO is a self-hosted mail server in one static Go binary. It combines SMTP in
 The bundled deployment runs a release binary through Docker Compose. It does not start PostgreSQL
 or expose its database port. Provision PostgreSQL 17 privately and separately.
 
-Prerequisites include Linux x86_64/amd64 or aarch64/arm64, Docker Engine with Compose v2, and a private PostgreSQL 17 server reachable from the `mail` container. Public traffic also needs DNS (MX, SPF, DKIM, DMARC, PTR) and outbound/inbound port 25. Terminate HTTP TLS at a reverse proxy, while SMTP and IMAP TLS require mounted certificate and key files.
+Prerequisites include Linux x86_64/amd64 or aarch64/arm64, Docker Engine with Compose v2, and a private PostgreSQL 17 server reachable from the `mail` container. Public traffic also needs DNS (MX, SPF, DKIM, DMARC, PTR) and outbound/inbound port 25. Terminate HTTP TLS at a reverse proxy. SMTP and IMAP TLS use certificate and key files from a dedicated read-only directory; MailGO checks them on new handshakes and on `/metrics` or alert reads (at most once every 10 seconds), so atomically replaced renewals are served on new connections without a restart.
 
 For a new deployment, create the example environment only when `deploy/.env` does not already exist:
 

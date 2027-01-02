@@ -43,10 +43,11 @@ func (s *Server) collectOpsSnapshot(ctx context.Context) opsSnapshot {
 // caller context first, then gives only the PostgreSQL query its own short budget. A
 // queue timeout therefore cannot expire or contaminate local backup status.
 func (s *Server) collectOpsSnapshotWithQueue(ctx context.Context, queueBudget time.Duration, query opsQueueQuery) opsSnapshot {
+	notAfter := s.tlsCertNotAfter()
 	snap := opsSnapshot{
 		Disks:          make(map[string]opsDiskSample, 3),
-		CertConfigured: !s.cfg.TLSCertNotAfter.IsZero(),
-		CertNotAfter:   s.cfg.TLSCertNotAfter,
+		CertConfigured: !notAfter.IsZero(),
+		CertNotAfter:   notAfter,
 	}
 	maildirDir := s.cfg.MaildirRoot
 	if maildirDir == "" && s.mail != nil {
@@ -157,10 +158,10 @@ func renderOpsPrometheus(cfg config.Config, snap opsSnapshot, states map[string]
 		promGauge(&b, "mailgo_disk_free_percent", "Available percentage of total filesystem bytes for the labeled directory.", freePct...)
 	}
 
-	promGauge(&b, "mailgo_tls_cert_configured", "Whether a process-loaded leaf TLS certificate is available.",
+	promGauge(&b, "mailgo_tls_cert_configured", "Whether a served leaf TLS certificate is available.",
 		promSample{value: promBool(snap.CertConfigured)})
 	if snap.CertConfigured {
-		promGauge(&b, "mailgo_tls_cert_not_after_timestamp_seconds", "NotAfter of the process-loaded leaf TLS certificate in Unix seconds.",
+		promGauge(&b, "mailgo_tls_cert_not_after_timestamp_seconds", "NotAfter of the currently served leaf TLS certificate in Unix seconds.",
 			promSample{value: promNum(float64(snap.CertNotAfter.Unix()))})
 	}
 

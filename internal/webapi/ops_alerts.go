@@ -235,7 +235,7 @@ func (r *opsAlertRunner) firingMessage(key string, snap opsSnapshot, now time.Ti
 		body = fmt.Sprintf("A monitored filesystem is below the free-space threshold (lowest_free_percent=%.1f).", lowest)
 	case "certificate":
 		seconds := int64(snap.CertNotAfter.Sub(now).Seconds())
-		body = fmt.Sprintf("The loaded TLS certificate is expired or near expiry (seconds_remaining=%d).", seconds)
+		body = fmt.Sprintf("The served TLS certificate is expired or near expiry (seconds_remaining=%d).", seconds)
 	case "backup":
 		body = "The latest manual or scheduled backup run failed."
 	case "backup_upload":
