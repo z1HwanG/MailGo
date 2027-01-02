@@ -8,7 +8,7 @@
 
 | 功能 | 已支持 | 不支持 / 限制 |
 |---|---|---|
-| SMTP 25 收信 | 仅投递本地收件人，执行 SPF/DKIM/DMARC 验证与标注，可选启用 DMARC `p=reject` 拒绝，不是开放中继 | 未认证客户端中继、自动配置 DNS/PTR |
+| SMTP 25 收信 | 仅投递本地收件人，执行 SPF/DKIM/DMARC 验证与标注，可选启用 DMARC `p=reject` 拒绝与入站 DNSBL 拒绝，不是开放中继 | 未认证客户端中继、自动配置 DNS/PTR |
 | SMTP 587 提交 | 仅 STARTTLS 后的 AUTH PLAIN，发件人须与登录账号一致，本地/远程收件人、Sent 副本、每小时发送限制 | 明文认证、OAuth2/XOAUTH2、自动发送远程 DSN |
 | IMAP | 143（配置证书后 STARTTLS）与 993（隐式 TLS）：LOGIN/AUTH PLAIN、SELECT/LIST/STATUS/APPEND/FETCH/STORE/SEARCH/EXPUNGE/COPY/MOVE/IDLE | **不支持 IMAP RENAME**；仅 PLAIN 认证；**不提供 POP3** |
 | Webmail/管理 HTTP | `HTTP_ADDR` 上的 Webmail、管理 API、PostgreSQL 持久化 Cookie 会话、CSRF、`GET /healthz` | 没有监听 HTTPS 的原生 HTTP TLS 入口，必须由反向代理终止 HTTPS |
@@ -184,6 +184,7 @@ docker ps --filter name=mailgo
   `$BACKUP_DIR/.mailgo-backup-status.json` 小文件中，跨重启保留，不会被当作归档/恢复文件。
 - 入站连接限流：SMTP（25/587）与 IMAP（143/993）在建立 TCP 连接时按来源地址限流，默认每来源最多 20 个并发连接、每分钟 60 个新连接（SMTP 与 IMAP 分开计数，25/587 共享一个桶、143/993 共享另一个桶；IPv4 按地址、IPv4-mapped IPv6 归一为 IPv4、IPv6 聚合为 /64，不读取转发头）。超限时通常返回 SMTP `421` 或 IMAP `* BYE`（993 在 TLS 握手后发送），拒绝处理并发池耗尽时直接关闭连接；限流状态空闲一分钟后清理并硬性上限 10,000 个前缀，表满时未过期的空闲条目仍占位、新前缀在清理腾出空间前会被暂时拒绝。可用 `SMTP_MAX_CONNECTIONS_PER_IP`、`SMTP_CONNECTIONS_PER_MINUTE`、`IMAP_MAX_CONNECTIONS_PER_IP`、`IMAP_CONNECTIONS_PER_MINUTE` 调整或设为 `0` 禁用。NAT 后的多个客户端共享同一来源桶，繁忙办公网或中继请按需上调；详见英文 [docs/features-reference.md](../features-reference.md#configuration)。
 - DMARC 执行策略默认关闭（`DMARC_ENFORCE=false`），入站 SMTP 仍只写入 `Authentication-Results`。仅当显式设为 `true`，对非空 envelope sender、DMARC 对齐失败且发送域发布 `p=reject` 的入站 25 端口邮件返回 SMTP `550` 拒绝；`p=quarantine`、`p=none` 以及空 envelope sender（退信/DSN）继续标注并接收，587 认证提交不受影响。建议先核对 MX/SPF/DKIM/DMARC 并观察真实入站邮件的 `Authentication-Results`，再开启开关并监控日志。
+- 入站 DNSBL 默认关闭（`SMTP_DNSBL_ZONES` 为空）。配置逗号分隔区名后，仅对入站 25 端口在 `MAIL FROM` 阶段按直连客户端 IP 每事务查询一次：IPv4 反向八位组、IPv6 反向全部 32 个 nibble，IPv4-mapped IPv6 归一，跳过 loopback/private/无效/非单播地址；查询名为带尾点的绝对域名，仅信任 `127.0.0.0/8` 且排除 `127.255.255.0/24` 的应答，命中返回带匹配区名的永久 SMTP `550`，NXDOMAIN 视为未列出，查询错误或总超时放行并记录日志，5 秒总时限内继续尝试后续区。开启前先确认出站 DNS、公共 DNSBL 使用条款/查询配额与隐私政策；区名会出现在日志和 SMTP 响应中，不要在区名中包含密钥。详见英文 [docs/deployment.md](../deployment.md#inbound-smtp-dnsbl) 与 [docs/features-reference.md](../features-reference.md#configuration)。
 - 当前不支持原生 Webmail HTTPS 监听、IMAP RENAME、POP3、SMTP/IMAP OAuth2、内建 S3 上传客户端、
   远程 DSN、自动 DNS 写入。详见英文能力矩阵。
 
@@ -244,6 +245,7 @@ CI **不能替代**真实生产验证：公网 DNS（MX/SPF/DKIM/DMARC/PTR）、
 
 - [ ] 公网 DNS 与 PTR、防火墙 25/587/993 已配置并实际收发测试。
 - [ ] 如启用 `DMARC_ENFORCE=true`，已用真实域名验证 `p=reject` 拒绝、`p=quarantine`/`p=none` 及空发件人退信行为。
+- [ ] 如启用 `SMTP_DNSBL_ZONES`，已确认出站 DNS、公共 DNSBL 条款/配额、已知列名测试 IP 与查询失败时放行。
 - [ ] TLS 证书挂载正确、主机名匹配；续期后由新握手或指标/告警读取触发检查（最短间隔 10 秒，原子替换并挂载目录），无需重启；反向代理 HTTPS 正常。
 - [ ] PostgreSQL 17 持久化、独立账号强密码、网络隔离/TLS、已有备份策略。
 - [ ] `.env` 权限 `0600`、未提交 Git、强随机 `ADMIN_TOKEN`，首次 bootstrap 变量已删除。
