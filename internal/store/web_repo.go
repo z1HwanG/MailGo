@@ -422,16 +422,34 @@ func (d *DB) DeleteMessagesByIDs(ctx context.Context, owner string, ids []int64)
 
 // ChangeUserPassword verifies the current password and replaces it with a new hash.
 func (d *DB) ChangeUserPassword(ctx context.Context, email, oldPassword, newPassword string) error {
+	return d.ChangeUserPasswordKeepingSession(ctx, email, oldPassword, newPassword, "")
+}
+
+// ChangeUserPasswordKeepingSession changes the password and revokes the account's other
+// sessions in one transaction, keeping keepToken when provided.
+func (d *DB) ChangeUserPasswordKeepingSession(ctx context.Context, email, oldPassword, newPassword, keepToken string) error {
 	if len(newPassword) < 8 {
 		return errors.New("新密码长度至少为 8 位")
 	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	var userID int
 	var hash string
-	err := d.Pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE email=$1`, email).Scan(&hash)
+	err := d.Pool.QueryRow(ctx, `SELECT id, password_hash FROM users WHERE email=$1`, email).Scan(&userID, &hash)
 	if err != nil || !verifyPassword(hash, oldPassword) {
 		return errors.New("当前密码不正确")
 	}
-	_, err = d.Pool.Exec(ctx, `UPDATE users SET password_hash=$2 WHERE email=$1`, email, HashPassword(newPassword))
-	return err
+	newHash := HashPassword(newPassword)
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE users SET password_hash=$2
+			WHERE id=$1 AND email=$3 AND password_hash=$4`, userID, newHash, email, hash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errors.New("当前密码不正确")
+		}
+		return revokeOtherWebSessionsTx(ctx, tx, email, keepToken)
+	})
 }
 
 // UserUsage returns total indexed bytes and message count for a mailbox owner.

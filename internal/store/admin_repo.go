@@ -149,6 +149,17 @@ func (d *DB) DeleteUser(ctx context.Context, email string) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var lockedID int
+	err = tx.QueryRow(ctx, `SELECT id FROM users WHERE email=$1 FOR UPDATE`, email).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errors.New("用户不存在")
+	}
+	if err != nil {
+		return err
+	}
+	if err := revokeWebSessionsByAccountTx(ctx, tx, email); err != nil {
+		return err
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM users WHERE email=$1`, email)
 	if err != nil {
 		return err
@@ -167,14 +178,24 @@ func (d *DB) DeleteUser(ctx context.Context, email string) error {
 
 // SetUserAdmin updates admin privileges for a user.
 func (d *DB) SetUserAdmin(ctx context.Context, email string, isAdmin bool) error {
-	tag, err := d.Pool.Exec(ctx, `UPDATE users SET is_admin=$2 WHERE email=$1`, strings.ToLower(strings.TrimSpace(email)), isAdmin)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return errors.New("用户不存在")
-	}
-	return nil
+	email = strings.ToLower(strings.TrimSpace(email))
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE users SET is_admin=$2 WHERE email=$1 AND is_admin <> $2`, email, isAdmin)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			return revokeWebSessionsByAccountTx(ctx, tx, email)
+		}
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE email=$1)`, email).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return errors.New("用户不存在")
+		}
+		return nil
+	})
 }
 
 // UpdateUserQuota updates the mailbox quota in bytes.
@@ -239,17 +260,30 @@ func (d *DB) AddDomain(ctx context.Context, name string) error {
 
 // AdminResetPassword sets a new password for a user without requiring the old one.
 func (d *DB) AdminResetPassword(ctx context.Context, email, newPassword string) error {
+	return d.AdminResetPasswordKeepingSession(ctx, email, newPassword, "")
+}
+
+// AdminResetPasswordKeepingSession resets a password and revokes the account's other
+// sessions in one transaction, keeping keepToken when provided.
+func (d *DB) AdminResetPasswordKeepingSession(ctx context.Context, email, newPassword, keepToken string) error {
 	if len(newPassword) < 8 {
 		return errors.New("新密码长度至少为 8 位")
 	}
-	tag, err := d.Pool.Exec(ctx, `UPDATE users SET password_hash=$2 WHERE email=$1`, strings.ToLower(strings.TrimSpace(email)), HashPassword(newPassword))
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return errors.New("用户不存在")
-	}
-	return nil
+	email = strings.ToLower(strings.TrimSpace(email))
+	newHash := HashPassword(newPassword)
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE users SET password_hash=$2 WHERE email=$1`, email, newHash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errors.New("用户不存在")
+		}
+		if keepToken == "" {
+			return revokeWebSessionsByAccountTx(ctx, tx, email)
+		}
+		return revokeOtherWebSessionsTx(ctx, tx, email, keepToken)
+	})
 }
 
 // QueueEntry describes an outbound delivery job for the admin queue view.
