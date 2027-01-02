@@ -48,14 +48,15 @@ type sendLimitedDeliveryStore interface {
 
 // Server runs inbound SMTP (25) and authenticated submission (587).
 type Server struct {
-	cfg      config.Config
-	db       smtpStore
-	mail     *maildir.Store
-	spoolDir string
-	tlsCfg   *tls.Config
-	dkim     *dkim.Manager
-	notifier *notify.Notifier
-	limiter  *connlimit.Limiter
+	cfg           config.Config
+	db            smtpStore
+	mail          *maildir.Store
+	spoolDir      string
+	tlsCfg        *tls.Config
+	dkim          *dkim.Manager
+	notifier      *notify.Notifier
+	limiter       *connlimit.Limiter
+	mailAuthCheck func(context.Context, []byte, net.IP, string, string) mailauth.Result
 }
 
 // New creates the SMTP backend wrapper.
@@ -65,6 +66,13 @@ func New(cfg config.Config, db *store.DB, mail *maildir.Store, tlsCfg *tls.Confi
 	s := &Server{cfg: cfg, db: db, mail: mail, spoolDir: spool, tlsCfg: tlsCfg, dkim: signer, notifier: notify.New(db)}
 	s.limiter = connlimit.New(cfg.SMTPMaxConnectionsPerIP, cfg.SMTPConnectionsPerMinute)
 	return s
+}
+
+func (s *Server) checkMailAuth(ctx context.Context, raw []byte, remoteIP net.IP, helo, mailFrom string) mailauth.Result {
+	if s.mailAuthCheck != nil {
+		return s.mailAuthCheck(ctx, raw, remoteIP, helo, mailFrom)
+	}
+	return mailauth.Check(ctx, raw, remoteIP, helo, mailFrom)
 }
 
 // Start launches both listeners in background goroutines.
@@ -302,8 +310,12 @@ func (s *session) Data(r io.Reader) error {
 		if s.conn != nil {
 			helo = s.conn.Hostname()
 		}
-		result := mailauth.Check(ctx, raw, s.remoteIP, helo, s.from)
+		result := s.b.s.checkMailAuth(ctx, raw, s.remoteIP, helo, s.from)
 		log.Printf("mailauth from=%s ip=%v %s", s.from, s.remoteIP, result.Summary())
+		if s.b.s.cfg.DMARCEnforce && result.RejectsDMARC(s.from) {
+			log.Printf("dmarc rejected from=%s ip=%v policy=%s", s.from, s.remoteIP, result.DMARCPolicy)
+			return &smtp.SMTPError{Code: 550, Message: "Message rejected by DMARC policy"}
+		}
 		localRaw = mailauth.Annotate(raw, result, s.b.s.cfg.Hostname)
 	}
 	type deliveryTarget struct {

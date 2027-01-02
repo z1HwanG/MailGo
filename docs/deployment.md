@@ -10,7 +10,7 @@ examples, and recovery steps live in [docs/features-reference.md](features-refer
 
 | Area | Supported | Not built in / limits |
 |---|---|---|
-| SMTP inbound :25 | Local-recipient delivery, SPF/DKIM/DMARC verification and annotation, no open relay | Remote relay for unauthenticated clients; automatic DNS/PTR setup |
+| SMTP inbound :25 | Local-recipient delivery, SPF/DKIM/DMARC verification and annotation, opt-in DMARC `p=reject` enforcement, no open relay | Remote relay for unauthenticated clients; automatic DNS/PTR setup |
 | SMTP submission :587 | AUTH PLAIN only after STARTTLS, envelope sender must match the authenticated account, local/remote recipients, Sent copy, hourly send limit | Plaintext AUTH, OAuth2/XOAUTH2, automatic remote DSNs |
 | IMAP | IMAP4rev1 on :143 (STARTTLS when TLS is configured) and implicit TLS on :993; LOGIN/AUTH PLAIN, SELECT, LIST, STATUS, APPEND, FETCH, STORE, SEARCH, EXPUNGE, COPY, MOVE, IDLE | IMAP `RENAME` is not supported; SASL mechanisms other than PLAIN; POP3 is not provided |
 | Webmail / admin HTTP | Embedded Webmail and admin API on `HTTP_ADDR` (plain HTTP by default), PostgreSQL-backed cookie sessions, CSRF protection, `GET /healthz` | Native HTTPS listener on `HTTP_ADDR`; terminate TLS with a trusted reverse proxy |
@@ -213,6 +213,20 @@ release-binary path and `MAILGO_DIR="$PWD" sh ./smoke-check.sh` described above.
   behind one NAT share a bucket, so raise the limits for busy offices or relays; see
   [docs/features-reference.md](features-reference.md#configuration).
 
+### Inbound DMARC enforcement
+
+MailGO evaluates SPF, DKIM, and DMARC for inbound SMTP `:25` mail and prepends an
+`Authentication-Results` header to accepted messages. `DMARC_ENFORCE` defaults to `false`, which
+keeps DMARC failures annotation-only. When set to `true`, MailGO returns a permanent SMTP `550`
+response only when the envelope sender is non-empty, DMARC alignment fails, and the sender domain
+publishes `p=reject`. Messages with an empty envelope sender (bounces/DSNs) are accepted, and
+`p=quarantine` or `p=none` failures remain annotated and accepted. Authenticated submission on
+`:587` is unaffected.
+
+Recommended rollout: keep `DMARC_ENFORCE=false` until MX, SPF, DKIM, and DMARC DNS records are
+verified and you have reviewed `Authentication-Results` on real inbound messages, then enable
+enforcement and monitor logs.
+
 ## Alternative: native binary with systemd
 
 Run the same Linux binary directly when you do not want Compose:
@@ -383,6 +397,8 @@ or production host with your real domain and clients before relying on mail deli
 ## Production readiness checklist
 
 - [ ] Public DNS (MX/SPF/DKIM/DMARC/PTR) and firewall/port 25 routing verified externally.
+- [ ] If `DMARC_ENFORCE=true`, `p=reject` failures, `p=quarantine`/`p=none`, and empty-sender
+      bounce traffic were tested against the real domain.
 - [ ] TLS certificate/key mounted read-only or installed on host with correct permissions,
       matching `MAIL_HOSTNAME`; renewal is picked up by new connections without a restart
       (atomic replacement and a directory mount for containers; checks run on handshakes and
