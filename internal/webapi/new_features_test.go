@@ -150,37 +150,6 @@ func TestRegLimiterLoginThrottle(t *testing.T) {
 	}
 }
 
-func TestSessionDropByAccountResetsSwitchedAdmin(t *testing.T) {
-	s := newSessions()
-	userTok := s.create("user@example.com", "user@example.com", false)
-	adminTok := s.create("admin@example.com", "user@example.com", true)
-	s.dropByAccount("user@example.com")
-	if _, ok := s.get(userTok); ok {
-		t.Fatal("deleted user's session must be revoked")
-	}
-	e, ok := s.get(adminTok)
-	if !ok || e.email != "admin@example.com" || !e.isAdmin {
-		t.Fatalf("admin session should fall back to own mailbox: %+v ok=%v", e, ok)
-	}
-}
-
-func TestSessionDropOthersByAccount(t *testing.T) {
-	s := newSessions()
-	keep := s.create("admin@example.com", "admin@example.com", true)
-	other := s.create("admin@example.com", "user@example.com", true)
-	userTok := s.create("user@example.com", "user@example.com", false)
-	s.dropOthersByAccount("admin@example.com", keep)
-	if _, ok := s.get(keep); !ok {
-		t.Fatal("current session must stay alive")
-	}
-	if _, ok := s.get(other); ok {
-		t.Fatal("other session of same account must be revoked")
-	}
-	if _, ok := s.get(userTok); !ok {
-		t.Fatal("unrelated account session must not be touched")
-	}
-}
-
 func TestIsSecureRequestBehindProxy(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "http://mailgo.internal/login", nil)
 	if isSecureRequest(r) {

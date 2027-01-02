@@ -11,7 +11,7 @@
 | SMTP 25 收信 | 仅投递本地收件人，执行 SPF/DKIM/DMARC 验证与标注，不是开放中继 | 未认证客户端中继、自动配置 DNS/PTR |
 | SMTP 587 提交 | 仅 STARTTLS 后的 AUTH PLAIN，发件人须与登录账号一致，本地/远程收件人、Sent 副本、每小时发送限制 | 明文认证、OAuth2/XOAUTH2、自动发送远程 DSN |
 | IMAP | 143（配置证书后 STARTTLS）与 993（隐式 TLS）：LOGIN/AUTH PLAIN、SELECT/LIST/STATUS/APPEND/FETCH/STORE/SEARCH/EXPUNGE/COPY/MOVE/IDLE | **不支持 IMAP RENAME**；仅 PLAIN 认证；**不提供 POP3** |
-| Webmail/管理 HTTP | `HTTP_ADDR` 上的 Webmail、管理 API、Cookie 会话、CSRF、`GET /healthz` | 没有监听 HTTPS 的原生 HTTP TLS 入口，必须由反向代理终止 HTTPS |
+| Webmail/管理 HTTP | `HTTP_ADDR` 上的 Webmail、管理 API、PostgreSQL 持久化 Cookie 会话、CSRF、`GET /healthz` | 没有监听 HTTPS 的原生 HTTP TLS 入口，必须由反向代理终止 HTTPS |
 | 账号与域名 | 管理员建账号/域名、可选邀请/审核/人数上限/限流自助注册、按域 DKIM、DNS 指引与实时检查 | 不会自动调用 DNS 服务商创建记录 |
 | 外发队列 | PostgreSQL 持久化队列、直连 MX STARTTLS 或中继 STARTTLS+PLAIN、退避重试、手动重试/删除 | 没有内建高可用集群 |
 | 退信通知 | 最终失败/部分失败任务向本地发件人 INBOX 写至多一封本地 DSN | 不向外部发件人发送远程 DSN；不回填历史任务 |
@@ -216,6 +216,10 @@ docker ps --filter name=mailgo
   都会写入 PHC。旧版 v0.0.11 只能读取旧三段格式，因此一旦有账户写入 PHC，回滚到 v0.0.11
   （包括 `MAILGO_AUTO_ROLLBACK=1` 自动回滚或 `pre-tags` 快照）会导致这些账户无法登录；请先确认
   回滚目标支持 PHC，优先使用兼容版本或向前修复。恢复升级前备份也会丢失备份之后的所有变更。
+  Webmail 会话现已持久化到 PostgreSQL（仅保存令牌的 SHA-256 摘要），有效期 7 天，跨进程重启
+  和实例有效；升级前已有的内存会话需要重新登录一次，过期、已撤销或非活跃账号的会话会在启动时
+  及每 6 小时清理，数据库不可用时拒绝认证而不回退内存。回滚到不支持持久化会话的旧二进制仍兼容
+  数据库结构，但会回到内存会话，用户需要重新登录。
 
 完整发布链、服务器布局与回滚维护说明见英文 [docs/release.md](../release.md)。
 

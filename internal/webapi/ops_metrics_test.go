@@ -55,7 +55,8 @@ func TestMetricsAuthFormatHealthAndCollectionFailure(t *testing.T) {
 		BackupDir:       backupDir,
 		TLSCertNotAfter: certTime,
 	}
-	s := &Server{cfg: cfg, mail: nil, backups: &backup.Service{Dir: backupDir}, sess: newSessions()}
+	sess := newSessions()
+	s := &Server{cfg: cfg, mail: nil, backups: &backup.Service{Dir: backupDir}, sess: sess}
 	h := s.Handler()
 
 	for _, token := range []string{"", "wrong-token"} {
@@ -101,8 +102,8 @@ func TestMetricsAuthFormatHealthAndCollectionFailure(t *testing.T) {
 		t.Fatalf("/healthz changed: %d %q", health.Code, health.Body.String())
 	}
 
-	nonAdminCookie := s.sess.create("user@example.com", "user@example.com", false)
-	adminCookie := s.sess.create("admin@example.com", "admin@example.com", true)
+	nonAdminCookie := sess.create("user@example.com", "user@example.com", false)
+	adminCookie := sess.create("admin@example.com", "admin@example.com", true)
 	for _, tc := range []struct {
 		cookie string
 		want   int

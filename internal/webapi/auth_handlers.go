@@ -371,7 +371,15 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	token := s.sess.create(email, email, false)
+	token, err := s.sess.createSession(ctx, email)
+	if err != nil {
+		logSessionError("create", err)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "email": email, "status": status, "logged_in": false,
+			"message": "注册成功，但暂时无法自动登录，请稍后手动登录",
+		})
+		return
+	}
 	secure := isSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
 		Name: "session", Value: token, Path: "/", HttpOnly: true,
@@ -401,18 +409,24 @@ func (s *Server) switchMailbox(w http.ResponseWriter, r *http.Request) {
 	target := strings.ToLower(strings.TrimSpace(body.Email))
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	status, err := s.db.UserStatus(ctx, target)
-	if err != nil || status != "active" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目标邮箱不存在或不可用"})
-		return
-	}
-	c, err := r.Cookie("session")
-	if err != nil || c.Value == "" {
+	token := s.cookieToken(r)
+	if token == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "当前会话不支持切换邮箱"})
 		return
 	}
-	s.sess.setMailbox(c.Value, target)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "email": target})
+	ok, err := s.sess.setSessionMailbox(ctx, token, target)
+	switch {
+	case errors.Is(err, store.ErrSessionNotAdmin):
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可以切换邮箱"})
+	case errors.Is(err, store.ErrSessionMailboxUnavailable):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目标邮箱不存在或不可用"})
+	case err != nil:
+		writeSessionUnavailable(w, "update", err)
+	case !ok:
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "请先登录"})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "email": target})
+	}
 }
 
 func (s *Server) listMailboxes(w http.ResponseWriter, r *http.Request) {

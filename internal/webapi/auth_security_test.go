@@ -47,16 +47,17 @@ func TestSendRateLimitedReturns429BeforeDraftDelete(t *testing.T) {
 	// s.db is intentionally nil: if the handler reached deleteDraftByID after a rate-limit
 	// rejection (draft_id=5), this test would panic instead of preserving the draft.
 	db := &rateLimitedInjectorStore{}
+	sess := newSessions()
 	srv := &Server{
 		cfg:  config.Config{SendLimitPerHour: 100},
-		sess: newSessions(),
+		sess: sess,
 		inject: &smtpsrv.Injector{
 			Mail:     &maildir.Store{Root: t.TempDir()},
 			DB:       db,
 			SpoolDir: t.TempDir(),
 		},
 	}
-	token := srv.sess.create("alice@example.com", "alice@example.com", false)
+	token := sess.create("alice@example.com", "alice@example.com", false)
 	req := httptest.NewRequest(http.MethodPost, "/api/send", strings.NewReader(
 		`{"to":["bob@example.net"],"subject":"limit","text":"body","draft_id":5}`))
 	req.Header.Set("Content-Type", "application/json")

@@ -52,7 +52,7 @@ type Server struct {
 	messages     *mailstore.Service
 	backups      *backup.Service
 	inject       *smtpsrv.Injector
-	sess         *SessionStore
+	sess         sessionStore
 	dkim         *dkim.Manager
 	dns          dnsResolver
 	regLimiter   regLimiter
@@ -96,7 +96,7 @@ func (s *Server) tlsCertNotAfter() time.Time {
 // New builds the web server.
 func New(cfg config.Config, db *store.DB, mail *maildir.Store, backups *backup.Service, inject *smtpsrv.Injector, dkimMgr *dkim.Manager) *Server {
 	s := &Server{
-		cfg: cfg, db: db, mail: mail, messages: mailstore.New(db, mail), backups: backups, inject: inject, sess: newSessions(),
+		cfg: cfg, db: db, mail: mail, messages: mailstore.New(db, mail), backups: backups, inject: inject, sess: newDBSessions(db),
 		dkim: dkimMgr, dns: net.DefaultResolver, notifier: notify.New(db),
 		messageViews: newMessageViewCache(messageViewCacheMaxEntries, messageViewCacheMaxBytes),
 	}
@@ -279,6 +279,15 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, map[string]string{"error": err.Error()})
 }
 
+func logSessionError(action string, err error) {
+	log.Printf("%s web session failed: %v", action, err)
+}
+
+func writeSessionUnavailable(w http.ResponseWriter, action string, err error) {
+	logSessionError(action, err)
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "会话服务暂时不可用"})
+}
+
 func injectHeaderLine(raw []byte, line string) ([]byte, error) {
 	norm := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	norm = strings.ReplaceAll(norm, "\n", "\r\n")
@@ -289,13 +298,25 @@ func injectHeaderLine(raw []byte, line string) ([]byte, error) {
 	return []byte(norm[:sep] + "\r\n" + line + norm[sep:]), nil
 }
 
-func (s *Server) cookieSession(r *http.Request) (sessionEntry, string, bool) {
+func (s *Server) cookieToken(r *http.Request) string {
 	c, err := r.Cookie("session")
 	if err != nil {
-		return sessionEntry{}, "", false
+		return ""
 	}
-	e, ok := s.sess.get(c.Value)
-	return e, c.Value, ok
+	return c.Value
+}
+
+func (s *Server) cookieSession(r *http.Request) (sessionEntry, bool, error) {
+	token := s.cookieToken(r)
+	if token == "" {
+		return sessionEntry{}, false, nil
+	}
+	if s.sess == nil {
+		return sessionEntry{}, false, errSessionStoreUnavailable
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	return s.sess.getSession(ctx, token)
 }
 
 // isSecureRequest reports whether the client reached MailGO over HTTPS, either directly
@@ -314,7 +335,11 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (sessionEnt
 		email = strings.ToLower(email)
 		return sessionEntry{account: email, email: email, isAdmin: true}, true
 	}
-	e, _, ok := s.cookieSession(r)
+	e, ok, err := s.cookieSession(r)
+	if err != nil {
+		writeSessionUnavailable(w, "load", err)
+		return sessionEntry{}, false
+	}
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "请先登录"})
 		return sessionEntry{}, false
@@ -402,13 +427,17 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "账号状态异常，请联系管理员"})
 		return
 	}
+	token, err := s.sess.createSession(ctx, email)
+	if err != nil {
+		writeSessionUnavailable(w, "create", err)
+		return
+	}
 	s.regLimiter.clearLoginFail(ip)
 	if s.db != nil && s.db.Pool != nil {
 		if rerr := s.db.RecordLoginAttempt(ctx, ip, email, "success"); rerr != nil {
 			log.Printf("record successful login attempt failed: %v", rerr)
 		}
 	}
-	token := s.sess.create(email, email, isAdmin)
 	secure := isSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
 		Name: "session", Value: token, Path: "/", HttpOnly: true,
@@ -419,10 +448,22 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	if _, tok, ok := s.cookieSession(r); ok {
-		s.sess.drop(tok)
-	}
 	http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
+	token := s.cookieToken(r)
+	if token != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		var err error
+		if s.sess == nil {
+			err = errSessionStoreUnavailable
+		} else {
+			err = s.sess.dropSession(ctx, token)
+		}
+		if err != nil {
+			writeSessionUnavailable(w, "revoke", err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -458,12 +499,15 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	if err := s.db.ChangeUserPassword(ctx, account, body.OldPassword, body.NewPassword); err != nil {
+	var err error
+	if keep := s.cookieToken(r); keep != "" {
+		err = s.db.ChangeUserPasswordKeepingSession(ctx, account, body.OldPassword, body.NewPassword, keep)
+	} else {
+		err = s.db.ChangeUserPassword(ctx, account, body.OldPassword, body.NewPassword)
+	}
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
-	}
-	if _, tok, hasCookie := s.cookieSession(r); hasCookie {
-		s.sess.dropOthersByAccount(account, tok)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -2045,19 +2089,17 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		if email != e.account {
-			s.sess.dropByAccount(email)
-		}
 	}
 	if body.Password != "" {
-		if err := s.db.AdminResetPassword(ctx, email, body.Password); err != nil {
+		var err error
+		if keep := s.cookieToken(r); email == e.account && keep != "" {
+			err = s.db.AdminResetPasswordKeepingSession(ctx, email, body.Password, keep)
+		} else {
+			err = s.db.AdminResetPassword(ctx, email, body.Password)
+		}
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
-		}
-		if email != e.account {
-			s.sess.dropByAccount(email)
-		} else if _, tok, hasCookie := s.cookieSession(r); hasCookie {
-			s.sess.dropOthersByAccount(email, tok)
 		}
 	}
 	if body.Status != nil {
@@ -2065,9 +2107,6 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if err := s.db.SetUserStatus(ctx, email, status); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
-		}
-		if status != "active" {
-			s.sess.dropByAccount(email)
 		}
 	}
 	if body.QuotaMB != nil {
@@ -2099,7 +2138,6 @@ func (s *Server) adminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	s.sess.dropByAccount(email)
 	_ = os.RemoveAll(s.mail.UserDir(email))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
