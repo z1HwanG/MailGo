@@ -2,7 +2,6 @@ package store
 
 import (
 	"encoding/base64"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -20,34 +19,35 @@ func legacyHashForTest(pw string) string {
 }
 
 func phcHashForTest(pw string, p argon2Params) string {
-	key := deriveArgon2Key(pw, []byte(phcTestSalt), p)
-	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, p.memory, p.time, p.threads,
-		base64.RawStdEncoding.EncodeToString([]byte(phcTestSalt)), base64.RawStdEncoding.EncodeToString(key))
+	return encodePHC(p, []byte(phcTestSalt), deriveArgon2Key(pw, []byte(phcTestSalt), p))
 }
 
-func TestHashPasswordKeepsLegacyFormat(t *testing.T) {
+func TestHashPasswordUsesPHCFormat(t *testing.T) {
 	h := HashPassword(phcTestPassword)
 	parts := strings.Split(h, "$")
-	if len(parts) != 3 || parts[0] != "argon2id" {
-		t.Fatal("HashPassword no longer writes the legacy three-part format")
+	if len(parts) != 6 || parts[1] != "argon2id" || parts[2] != "v=19" || parts[3] != "m=65536,t=1,p=2" {
+		t.Fatal("new password hash is not canonical Argon2id PHC")
 	}
-	salt, err := base64.RawStdEncoding.DecodeString(parts[1])
+	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil || len(salt) != passwordSaltLen {
-		t.Fatal("legacy salt is not 16-byte raw base64")
+		t.Fatal("PHC salt is not 16-byte raw base64")
 	}
-	key, err := base64.RawStdEncoding.DecodeString(parts[2])
+	key, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil || len(key) != passwordKeyLen {
-		t.Fatal("legacy key is not 32-byte raw base64")
+		t.Fatal("PHC key is not 32-byte raw base64")
 	}
 	if !verifyPassword(h, phcTestPassword) || verifyPassword(h, "wrong-password") {
-		t.Fatal("legacy hash verification failed")
+		t.Fatal("PHC verification failed")
+	}
+	if ok, upgraded := verifyPasswordAndUpgrade(h, phcTestPassword); !ok || upgraded != "" {
+		t.Fatal("PHC hash requested a repeat upgrade")
 	}
 	if HashPassword(phcTestPassword) == h {
 		t.Fatal("two hashes reused the same salt")
 	}
 }
 
-func TestVerifyPasswordSupportsPHCParameters(t *testing.T) {
+func TestVerifyPasswordSupportsDifferentPHCParameters(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		p    argon2Params
@@ -60,6 +60,9 @@ func TestVerifyPasswordSupportsPHCParameters(t *testing.T) {
 			if !verifyPassword(raw, phcTestPassword) || verifyPassword(raw, "wrong-password") {
 				t.Fatal("parameterized PHC verification failed")
 			}
+			if ok, upgraded := verifyPasswordAndUpgrade(raw, phcTestPassword); !ok || upgraded != "" {
+				t.Fatal("valid PHC hash requested an upgrade")
+			}
 		})
 	}
 	raw := phcHashForTest(phcTestPassword, argon2Params{memory: 1024, time: 2, threads: 1})
@@ -70,14 +73,27 @@ func TestVerifyPasswordSupportsPHCParameters(t *testing.T) {
 	}
 }
 
-func TestLegacyHashUsesFixedParameters(t *testing.T) {
+func TestLegacyHashVerifiesAndUpgradesToEquivalentPHC(t *testing.T) {
 	legacy := legacyHashForTest(phcTestPassword)
-	parsed, ok := parsePasswordHash(legacy)
-	if !ok || parsed.params != legacyArgon2Params {
-		t.Fatal("legacy hash did not use the fixed legacy parameters")
-	}
 	if !verifyPassword(legacy, phcTestPassword) || verifyPassword(legacy, "wrong-password") {
 		t.Fatal("legacy verification failed")
+	}
+	ok, upgraded := verifyPasswordAndUpgrade(legacy, phcTestPassword)
+	if !ok || !strings.HasPrefix(upgraded, "$argon2id$v=19$m=65536,t=1,p=2$") {
+		t.Fatal("legacy hash did not produce a PHC upgrade")
+	}
+	legacyParts, phcParts := strings.Split(legacy, "$"), strings.Split(upgraded, "$")
+	if len(phcParts) != 6 || legacyParts[1] != phcParts[4] || legacyParts[2] != phcParts[5] {
+		t.Fatal("legacy upgrade did not reuse the verified salt and key")
+	}
+	if !verifyPassword(upgraded, phcTestPassword) {
+		t.Fatal("upgraded PHC hash did not verify")
+	}
+	if _, up := verifyPasswordAndUpgrade(legacy, "wrong-password"); up != "" {
+		t.Fatal("failed legacy verification produced an upgrade")
+	}
+	if _, up := verifyPasswordAndUpgrade(upgraded, phcTestPassword); up != "" {
+		t.Fatal("PHC hash requested a repeat upgrade")
 	}
 }
 

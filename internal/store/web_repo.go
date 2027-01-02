@@ -15,13 +15,22 @@ import (
 var ErrMaildirPathChanged = errors.New("maildir path changed")
 
 // CheckUserCredentials returns isAdmin, account status and error when credentials do not match.
+// A successful active login best-effort upgrades a verified legacy hash to PHC without
+// failing authentication if the write fails.
 func (d *DB) CheckUserCredentials(ctx context.Context, email, password string) (bool, string, error) {
 	var hash string
 	var isAdmin bool
 	var status string
 	err := d.Pool.QueryRow(ctx, `SELECT password_hash, is_admin, status FROM users WHERE email=$1`, email).Scan(&hash, &isAdmin, &status)
-	if err != nil || !verifyPassword(hash, password) {
+	if err != nil {
 		return false, "", errors.New("invalid credentials")
+	}
+	ok, upgraded := verifyPasswordAndUpgrade(hash, password)
+	if !ok {
+		return false, "", errors.New("invalid credentials")
+	}
+	if status == "active" && upgraded != "" {
+		d.upgradePasswordHash(ctx, email, hash, upgraded)
 	}
 	return isAdmin, status, nil
 }

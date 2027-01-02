@@ -345,7 +345,12 @@ keep TLS mounts, network, and environment customization there.
 For a release upgrade or rollback: confirm PostgreSQL schema changes are expand-only for
 the target version, take/verify a backup before major changes, deploy the target tag, run
 `MAILGO_DIR="$PWD" sh ./smoke-check.sh`, and fix forward with a new patch tag if needed. Never
-rewrite an existing tag or release.
+rewrite an existing tag or release. New, registered, changed and reset passwords use Argon2id
+PHC strings, and legacy hashes upgrade lazily on the first successful active login. v0.0.11
+reads only the legacy three-part format, so once any account has a PHC hash, rolling back to
+v0.0.11 (including automatic rollback) leaves that account unable to log in; roll back only
+to a PHC-compatible version, or fix forward. Restoring a pre-upgrade backup discards later
+changes.
 
 ## Continuous integration boundary
 

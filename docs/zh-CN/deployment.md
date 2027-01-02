@@ -212,6 +212,10 @@ docker ps --filter name=mailgo
   `basename`、`cat`、`ls`、`uname`、`sleep`）；可选 `GITHUB_TOKEN`；初始化数据库另需
   `psql`/`createdb`。升级/回滚前确认数据库变更为向后兼容的扩展式变更并先做备份。
   脚本不会覆盖生产环境定制的 `docker-compose.yml`。
+  密码哈希已改为 Argon2id PHC 格式：新建、注册、改密、重置密码以及活跃用户成功登录后的透明升级
+  都会写入 PHC。旧版 v0.0.11 只能读取旧三段格式，因此一旦有账户写入 PHC，回滚到 v0.0.11
+  （包括 `MAILGO_AUTO_ROLLBACK=1` 自动回滚或 `pre-tags` 快照）会导致这些账户无法登录；请先确认
+  回滚目标支持 PHC，优先使用兼容版本或向前修复。恢复升级前备份也会丢失备份之后的所有变更。
 
 完整发布链、服务器布局与回滚维护说明见英文 [docs/release.md](../release.md)。
 

@@ -110,11 +110,21 @@ func (d *DB) AddUser(ctx context.Context, email, password string, isAdmin bool) 
 	return nil
 }
 
-// CheckPassword verifies login credentials for an existing local user.
+// CheckPassword verifies login credentials for an existing local user and best-effort
+// upgrades a verified legacy hash to PHC. A failed upgrade does not affect login and is
+// retried on the next login.
 func (d *DB) CheckPassword(ctx context.Context, email, password string) bool {
+	email = strings.ToLower(email)
 	var hash string
-	err := d.Pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE email=$1 AND status='active'`, strings.ToLower(email)).Scan(&hash)
-	return err == nil && verifyPassword(hash, password)
+	err := d.Pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE email=$1 AND status='active'`, email).Scan(&hash)
+	if err != nil {
+		return false
+	}
+	ok, upgraded := verifyPasswordAndUpgrade(hash, password)
+	if ok && upgraded != "" {
+		d.upgradePasswordHash(ctx, email, hash, upgraded)
+	}
+	return ok
 }
 
 // IsLocalUser reports whether an email belongs to a local account.

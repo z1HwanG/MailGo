@@ -97,10 +97,10 @@ For operator-facing deployment layout, dependency, and smoke-check details, see 
 
 ## Rollback procedure
 
-1. Check whether the problematic version changed the database schema (`risk:db`). If changes are expand-only, binary rollback is safe. Replace `<prod>` and `<app-dir>` with real values before running, and keep the quotes to prevent shell redirection:
+1. Check whether the problematic version changed the database schema (`risk:db`) and whether it can read Argon2id PHC password hashes. Expand-only schema changes remain safe for binary rollback, but schema compatibility alone is not sufficient: v0.0.11 reads only the legacy three-part password hash format. Once any account has been created, registered, reset, changed, or lazily upgraded to PHC, rolling back to v0.0.11 leaves those accounts unable to log in. Before any manual rollback, `MAILGO_AUTO_ROLLBACK=1`, or `pre-tags` restore, confirm the target binary can read PHC hashes; prefer a PHC-compatible version or fix forward. Restoring a pre-upgrade backup also discards changes made after that backup. Replace `<prod>`, `<app-dir>`, and `vX.Y.Z` with real values and a PHC-compatible target version before running, and keep the quotes to prevent shell redirection:
 
    ```bash
-   ssh '<prod>' "'<app-dir>/update.sh' v0.0.1"
+   ssh '<prod>' "'<app-dir>/update.sh' vX.Y.Z"
    ```
 
    Use `./update.sh status` to list local versions under `releases/`. To restore the pre-versioning binary snapshot taken before the first tagged release, run:
@@ -108,6 +108,8 @@ For operator-facing deployment layout, dependency, and smoke-check details, see 
    ```bash
    ssh '<prod>' "'<app-dir>/update.sh' pre-tags"
    ```
+
+   Confirm that the `pre-tags` snapshot can read PHC hashes before using it.
 
 2. Re-run `smoke-check.sh` on the server (`ssh '<prod>' "sh '<app-dir>/smoke-check.sh'"`).
 3. Fix forward on `main` (or a `hotfix/*` branch from the last good tag, then merged back into `main`) and release a new patch version `vX.Y.(Z+1)` — never overwrite an old tag or release.
