@@ -4,7 +4,6 @@ package store
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/crypto/argon2"
 )
 
 //go:embed migrations/001_init.sql
@@ -98,29 +96,6 @@ func (d *DB) Migrate(ctx context.Context) error {
 
 // Close shuts down the connection pool.
 func (d *DB) Close() { d.Pool.Close() }
-
-// HashPassword hashes a password with Argon2id and a random 16-byte salt.
-func HashPassword(pw string) string {
-	salt := make([]byte, 16)
-	rand.Read(salt)
-	key := argon2.IDKey([]byte(pw), salt, 1, 64*1024, 2, 32)
-	return "argon2id$" + base64.RawStdEncoding.EncodeToString(salt) + "$" + base64.RawStdEncoding.EncodeToString(key)
-}
-
-func verifyPassword(encoded, pw string) bool {
-	parts := strings.Split(encoded, "$")
-	if len(parts) == 3 && parts[0] == "argon2id" {
-		salt, err1 := base64.RawStdEncoding.DecodeString(parts[1])
-		want, err2 := base64.RawStdEncoding.DecodeString(parts[2])
-		if err1 != nil || err2 != nil {
-			return false
-		}
-		got := argon2.IDKey([]byte(pw), salt, 1, 64*1024, 2, 32)
-		return subtle.ConstantTimeCompare(got, want) == 1
-	}
-	// Legacy sha256 hex fallback is intentionally omitted; reset legacy accounts.
-	return false
-}
 
 // AddUser inserts a local mailbox account, failing when the email already exists.
 func (d *DB) AddUser(ctx context.Context, email, password string, isAdmin bool) error {
