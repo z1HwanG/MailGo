@@ -61,6 +61,7 @@ type Server struct {
 	mailSync     maildirSyncGate
 	restoreMu    sync.Mutex
 	messageViews messageViewCache
+	certNotAfter func() time.Time
 }
 
 type maildirSyncGate struct {
@@ -80,6 +81,16 @@ func (g *maildirSyncGate) due(email string, interval time.Duration) bool {
 	}
 	g.last[email] = now
 	return true
+}
+
+// SetTLSCertNotAfter makes metrics and certificate alerts report the currently served certificate.
+func (s *Server) SetTLSCertNotAfter(fn func() time.Time) { s.certNotAfter = fn }
+
+func (s *Server) tlsCertNotAfter() time.Time {
+	if s.certNotAfter != nil {
+		return s.certNotAfter()
+	}
+	return s.cfg.TLSCertNotAfter
 }
 
 // New builds the web server.

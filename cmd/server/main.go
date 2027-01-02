@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"log"
 	"net/http"
 	"os"
@@ -20,6 +19,7 @@ import (
 	"github.com/z1HwanG/MailGo/internal/outbound"
 	"github.com/z1HwanG/MailGo/internal/smtpsrv"
 	"github.com/z1HwanG/MailGo/internal/store"
+	"github.com/z1HwanG/MailGo/internal/tlscert"
 	"github.com/z1HwanG/MailGo/internal/webapi"
 )
 
@@ -73,20 +73,15 @@ func runServer() {
 
 	mail := &maildir.Store{Root: cfg.MaildirRoot}
 	var tlsCfg *tls.Config
+	var certReloader *tlscert.Reloader
 	if cfg.TLSCertPath != "" && cfg.TLSKeyPath != "" {
-		cert, cerr := tls.LoadX509KeyPair(cfg.TLSCertPath, cfg.TLSKeyPath)
+		reloader, cerr := tlscert.New(cfg.TLSCertPath, cfg.TLSKeyPath)
 		if cerr != nil {
 			log.Fatalf("load TLS cert/key: %v", cerr)
 		}
-		leaf := cert.Leaf
-		if leaf == nil && len(cert.Certificate) > 0 {
-			leaf, cerr = x509.ParseCertificate(cert.Certificate[0])
-		}
-		if leaf == nil {
-			log.Fatalf("load TLS cert/key: missing leaf certificate")
-		}
-		cfg.TLSCertNotAfter = leaf.NotAfter
-		tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		certReloader = reloader
+		cfg.TLSCertNotAfter = reloader.NotAfter()
+		tlsCfg = reloader.TLSConfig()
 	}
 	fallbackSigner, derr := dkim.LoadSigner(cfg.DKIMKeyPath, cfg.DKIMDomain, cfg.DKIMSelector)
 	if derr != nil {
@@ -127,6 +122,9 @@ func runServer() {
 	go worker.Run(ctx)
 	inject.Notify = worker.Notify
 	webApp := webapi.New(cfg, db, mail, backups, inject, signer)
+	if certReloader != nil {
+		webApp.SetTLSCertNotAfter(certReloader.NotAfter)
+	}
 	go webApp.StartOpsAlerts(ctx)
 	webHandler := webApp.Handler()
 	bootEmail := os.Getenv("BOOTSTRAP_ADMIN_EMAIL")

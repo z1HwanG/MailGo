@@ -64,10 +64,13 @@ PostgreSQL 17（托管/私有实例、你自己加入同一编排的私有 Compo
    - `ADMIN_ALLOW_IPS`：限制可访问管理接口和 `/metrics` 的 IP/CIDR（建议仅 VPN/管理网）；
    - `TRUSTED_PROXY_CIDRS`：仅填写真正覆盖客户端 IP 请求头的反向代理 IP/CIDR；没有代理时留空。
 6. 配置 TLS：在 `deploy/docker-compose.yml` 旁新增本地 `docker-compose.override.yml`（不要改
-   生产环境中由运维维护的 `docker-compose.yml`），把证书链和私钥只读挂载到容器，并在 `.env`
-   设置 `TLS_CERT_PATH` / `TLS_KEY_PATH`（例如 `/etc/mailgo/tls/fullchain.pem` 与
+   生产环境中由运维维护的 `docker-compose.yml`），把专用 `certificates/` 目录只读挂载到容器
+   （例如 `./certificates:/etc/mailgo/tls:ro`，不要单独挂载两个文件，否则容器内看不到原子替换），
+   并在 `.env` 设置 `TLS_CERT_PATH` / `TLS_KEY_PATH`（例如 `/etc/mailgo/tls/fullchain.pem` 与
    `/etc/mailgo/tls/privkey.pem`）。留空可在无 TLS 情况下本地试跑，但**不要公开用于生产**。
-   MailGO 在进程启动时加载证书，续期证书后需重启容器/进程。
+   MailGO 会在新 TLS 握手以及 `/metrics` 或告警快照读取时检查证书文件（最短间隔 10 秒，无固定
+   后台轮询），因此新连接会自动使用更新后的证书，无需重启进程；续期文件缺失、损坏或证书与私钥
+   不匹配时继续使用上一份有效证书并记录安全日志，之后可自动恢复。
 7. 备份与告警（生产强烈建议）：设置不少于 16 字节的随机 `BACKUP_ENCRYPTION_KEY`，离线单独保管；
    未设置该密钥时 MailGO 会拒绝创建新备份（仅当明确接受明文归档时才设置
    `BACKUP_ALLOW_PLAINTEXT=true`，明文归档内的密码哈希与 DKIM 私钥为明文）；
@@ -125,8 +128,9 @@ docker run -d --name mailgo --restart unless-stopped \
 `certificates/` 目录为 `root:10001`、`0750`，仅 `fullchain.pem`/`privkey.pem` 为 `root:10001`、
 `0640`；容器内 UID/GID `10001` 可凭主组权限遍历并读取，无需放宽为全球可读。若在 `.env` 修改了
 `DATA_DIR`/`MAILDIR_ROOT`/`BACKUP_DIR`，请同步调整宿主机子目录与挂载。证书续签后，把更新后的
-证书链和私钥重新复制到这两个专用副本（保持相同属主与权限）并重启容器（`docker restart mailgo`）；
-MailGO 仅在进程启动时加载证书。
+证书链和私钥原子替换到这两个专用副本（保持相同属主与权限，例如在同目录写入临时文件后用 `mv`
+覆盖）；目录只读挂载使运行中的容器能看到新文件，MailGO 会在后续新 TLS 握手或指标/告警读取时
+检查文件（最短间隔 10 秒）并自动使用新证书，无需重启容器。
 
 这一独立 `docker run` 路径不使用 Compose/`update.sh` 的版本切换，**不适用** `smoke-check.sh`：
 该脚本依赖 `docker compose logs` 与 `current-release`。请改用真实健康检查命令和容器日志核实：
@@ -230,7 +234,7 @@ CI **不能替代**真实生产验证：公网 DNS（MX/SPF/DKIM/DMARC/PTR）、
 ## 7. 上线前检查清单（新手版）
 
 - [ ] 公网 DNS 与 PTR、防火墙 25/587/993 已配置并实际收发测试。
-- [ ] TLS 证书挂载正确、主机名匹配；续期后记得重启进程；反向代理 HTTPS 正常。
+- [ ] TLS 证书挂载正确、主机名匹配；续期后由新握手或指标/告警读取触发检查（最短间隔 10 秒，原子替换并挂载目录），无需重启；反向代理 HTTPS 正常。
 - [ ] PostgreSQL 17 持久化、独立账号强密码、网络隔离/TLS、已有备份策略。
 - [ ] `.env` 权限 `0600`、未提交 Git、强随机 `ADMIN_TOKEN`，首次 bootstrap 变量已删除。
 - [ ] `ADMIN_ALLOW_IPS`/`TRUSTED_PROXY_CIDRS` 配置正确，Webmail 管理端不暴露明文公网。

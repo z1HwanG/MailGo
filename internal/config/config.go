@@ -51,7 +51,7 @@ type Config struct {
 	IMAPMaxConnectionsPerIP  int
 	IMAPConnectionsPerMinute int
 
-	// TLSCertNotAfter is populated from the leaf certificate loaded by main at startup.
+	// TLSCertNotAfter is populated from the leaf certificate served by main.
 	TLSCertNotAfter         time.Time
 	OpsAlertsEnabled        bool
 	OpsAlertQueuePending    int
