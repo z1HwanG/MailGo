@@ -13,7 +13,7 @@ examples, and recovery steps live in [docs/features-reference.md](features-refer
 | SMTP inbound :25 | Local-recipient delivery, SPF/DKIM/DMARC verification and annotation, no open relay | Remote relay for unauthenticated clients; automatic DNS/PTR setup |
 | SMTP submission :587 | AUTH PLAIN only after STARTTLS, envelope sender must match the authenticated account, local/remote recipients, Sent copy, hourly send limit | Plaintext AUTH, OAuth2/XOAUTH2, automatic remote DSNs |
 | IMAP | IMAP4rev1 on :143 (STARTTLS when TLS is configured) and implicit TLS on :993; LOGIN/AUTH PLAIN, SELECT, LIST, STATUS, APPEND, FETCH, STORE, SEARCH, EXPUNGE, COPY, MOVE, IDLE | IMAP `RENAME` is not supported; SASL mechanisms other than PLAIN; POP3 is not provided |
-| Webmail / admin HTTP | Embedded Webmail and admin API on `HTTP_ADDR` (plain HTTP by default), cookie sessions, CSRF protection, `GET /healthz` | Native HTTPS listener on `HTTP_ADDR`; terminate TLS with a trusted reverse proxy |
+| Webmail / admin HTTP | Embedded Webmail and admin API on `HTTP_ADDR` (plain HTTP by default), PostgreSQL-backed cookie sessions, CSRF protection, `GET /healthz` | Native HTTPS listener on `HTTP_ADDR`; terminate TLS with a trusted reverse proxy |
 | Accounts / domains | Admin-created accounts and domains, optional self-registration with invite/approval/cap/rate limits, per-domain DKIM keys, DNS guidance and live DNS checks | Automatic registrar/DNS record creation |
 | Outbound mail | PostgreSQL-persistent queue, direct MX delivery with STARTTLS or relay via STARTTLS + PLAIN auth, retries/backoff, manual retry/delete | Built-in high-availability clustering |
 | Delivery failures | At most one local `multipart/report` DSN to the local envelope sender's INBOX, stored/indexed like local mail | Remote DSN generation or forwarding; historical queue jobs are not backfilled |
@@ -351,6 +351,14 @@ reads only the legacy three-part format, so once any account has a PHC hash, rol
 v0.0.11 (including automatic rollback) leaves that account unable to log in; roll back only
 to a PHC-compatible version, or fix forward. Restoring a pre-upgrade backup discards later
 changes.
+
+Webmail sessions are stored in PostgreSQL for 7 days and survive process restarts;
+existing in-memory sessions require one login after upgrading to this release, and
+expired, revoked, or inactive-account session rows are pruned at startup and every 6
+hours. If PostgreSQL is unavailable, Webmail authentication is rejected instead of
+falling back to process memory. Rolling back to an older binary without persistent
+sessions is schema-compatible but returns to in-memory sessions, so users must log in
+again.
 
 ## Continuous integration boundary
 
