@@ -11,6 +11,7 @@ func TestRuntimeSnapshotWhitelistAndSecretGating(t *testing.T) {
 	t.Setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
 	t.Setenv("SMTP_MAX_CONNECTIONS_PER_IP", "7")
 	t.Setenv("DMARC_ENFORCE", "true")
+	t.Setenv("SMTP_DNSBL_ZONES", "bl.example.test")
 	t.Setenv("BACKUP_ENCRYPTION_KEY", key)
 	t.Setenv("DATABASE_URL", "postgres://user:db-pass@db/mailgo")
 	t.Setenv("ADMIN_TOKEN", "admin-secret-token")
@@ -23,7 +24,7 @@ func TestRuntimeSnapshotWhitelistAndSecretGating(t *testing.T) {
 	if plain.Format != RuntimeSnapshotFormat || plain.SecretsIncluded {
 		t.Fatalf("plain snapshot metadata = %+v", plain)
 	}
-	if plain.Values["MAIL_HOSTNAME"] != "mail.example.test" || plain.Values["TRUSTED_PROXY_CIDRS"] != "10.0.0.0/8" || plain.Values["SMTP_MAX_CONNECTIONS_PER_IP"] != "7" || plain.Values["DMARC_ENFORCE"] != "true" {
+	if plain.Values["MAIL_HOSTNAME"] != "mail.example.test" || plain.Values["TRUSTED_PROXY_CIDRS"] != "10.0.0.0/8" || plain.Values["SMTP_MAX_CONNECTIONS_PER_IP"] != "7" || plain.Values["DMARC_ENFORCE"] != "true" || plain.Values["SMTP_DNSBL_ZONES"] != "bl.example.test" {
 		t.Fatalf("plain snapshot missing non-secret values: %v", plain.Values)
 	}
 	for _, excluded := range []string{

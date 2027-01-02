@@ -29,6 +29,7 @@ var runtimeSnapshotNonSecretKeys = []string{
 	"SMTP_ADDR",
 	"SUBMISSION_ADDR",
 	"DMARC_ENFORCE",
+	"SMTP_DNSBL_ZONES",
 	"IMAP_ADDR",
 	"IMAPS_ADDR",
 	"TLS_CERT_PATH",

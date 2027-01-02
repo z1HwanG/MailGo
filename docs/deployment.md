@@ -10,7 +10,7 @@ examples, and recovery steps live in [docs/features-reference.md](features-refer
 
 | Area | Supported | Not built in / limits |
 |---|---|---|
-| SMTP inbound :25 | Local-recipient delivery, SPF/DKIM/DMARC verification and annotation, opt-in DMARC `p=reject` enforcement, no open relay | Remote relay for unauthenticated clients; automatic DNS/PTR setup |
+| SMTP inbound :25 | Local-recipient delivery, SPF/DKIM/DMARC verification and annotation, opt-in DMARC `p=reject` enforcement, optional DNSBL rejection, no open relay | Remote relay for unauthenticated clients; automatic DNS/PTR setup |
 | SMTP submission :587 | AUTH PLAIN only after STARTTLS, envelope sender must match the authenticated account, local/remote recipients, Sent copy, hourly send limit | Plaintext AUTH, OAuth2/XOAUTH2, automatic remote DSNs |
 | IMAP | IMAP4rev1 on :143 (STARTTLS when TLS is configured) and implicit TLS on :993; LOGIN/AUTH PLAIN, SELECT, LIST, STATUS, APPEND, FETCH, STORE, SEARCH, EXPUNGE, COPY, MOVE, IDLE | IMAP `RENAME` is not supported; SASL mechanisms other than PLAIN; POP3 is not provided |
 | Webmail / admin HTTP | Embedded Webmail and admin API on `HTTP_ADDR` (plain HTTP by default), PostgreSQL-backed cookie sessions, CSRF protection, `GET /healthz` | Native HTTPS listener on `HTTP_ADDR`; terminate TLS with a trusted reverse proxy |
@@ -227,6 +227,20 @@ Recommended rollout: keep `DMARC_ENFORCE=false` until MX, SPF, DKIM, and DMARC D
 verified and you have reviewed `Authentication-Results` on real inbound messages, then enable
 enforcement and monitor logs.
 
+### Inbound SMTP DNSBL
+
+Set `SMTP_DNSBL_ZONES` to a comma-separated list of DNSBL zone domains (for example
+`bl.example.test,bl2.example.test`) to reject inbound SMTP `:25` mail from listed direct client IPs.
+The list is empty by default. Each transaction queries once at `MAIL FROM`, and a match returns a
+permanent SMTP `550` naming the matched zone; submission on `:587` is never checked. IPv4 reverses
+the octets, IPv6 reverses all 32 nibbles, IPv4-mapped IPv6 is normalized to IPv4, and loopback,
+private, invalid, and non-unicast addresses are skipped. Queries use absolute names with a trailing
+dot. NXDOMAIN means not listed; only trusted `127.0.0.0/8` answers outside the provider-error range
+`127.255.255.0/24` count. Lookup errors and timeouts fail open, log the affected zone, and continue
+to later zones within the finite 5-second total budget. Verify outbound DNS and the provider's terms, query
+quota, and privacy policy before enabling, and never put secrets in zone names because logs and
+`550` responses include the matched zone.
+
 ## Alternative: native binary with systemd
 
 Run the same Linux binary directly when you do not want Compose:
@@ -399,6 +413,8 @@ or production host with your real domain and clients before relying on mail deli
 - [ ] Public DNS (MX/SPF/DKIM/DMARC/PTR) and firewall/port 25 routing verified externally.
 - [ ] If `DMARC_ENFORCE=true`, `p=reject` failures, `p=quarantine`/`p=none`, and empty-sender
       bounce traffic were tested against the real domain.
+- [ ] If `SMTP_DNSBL_ZONES` is set, outbound DNS, the provider's terms/query quota, a known-listed
+      test IP, and fail-open behavior on lookup failure were verified.
 - [ ] TLS certificate/key mounted read-only or installed on host with correct permissions,
       matching `MAIL_HOSTNAME`; renewal is picked up by new connections without a restart
       (atomic replacement and a directory mount for containers; checks run on handshakes and

@@ -25,7 +25,10 @@ import (
 	"github.com/z1HwanG/MailGo/internal/store"
 )
 
-const maxMessageBytes = 25 << 20
+const (
+	maxMessageBytes = 25 << 20
+	dnsblTimeout    = 5 * time.Second
+)
 
 type smtpStore interface {
 	CheckPassword(ctx context.Context, email, password string) bool
@@ -57,6 +60,8 @@ type Server struct {
 	notifier      *notify.Notifier
 	limiter       *connlimit.Limiter
 	mailAuthCheck func(context.Context, []byte, net.IP, string, string) mailauth.Result
+	dnsblResolver mailauth.DNSBLResolver
+	dnsblTimeout  time.Duration
 }
 
 // New creates the SMTP backend wrapper.
@@ -73,6 +78,20 @@ func (s *Server) checkMailAuth(ctx context.Context, raw []byte, remoteIP net.IP,
 		return s.mailAuthCheck(ctx, raw, remoteIP, helo, mailFrom)
 	}
 	return mailauth.Check(ctx, raw, remoteIP, helo, mailFrom)
+}
+
+func (s *Server) checkDNSBL(ip net.IP) (string, bool, error) {
+	resolver := s.dnsblResolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	timeout := s.dnsblTimeout
+	if timeout <= 0 {
+		timeout = dnsblTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return mailauth.CheckDNSBL(ctx, resolver, ip, s.cfg.DNSBLZones)
 }
 
 // Start launches both listeners in background goroutines.
@@ -242,6 +261,16 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 	}
 	if opts != nil && opts.Size > maxMessageBytes {
 		return smtp.ErrDataTooLarge
+	}
+	if !s.b.submission && len(s.b.s.cfg.DNSBLZones) > 0 {
+		zone, listed, err := s.b.s.checkDNSBL(s.remoteIP)
+		if err != nil {
+			log.Printf("dnsbl lookup failed ip=%v: %v", s.remoteIP, err)
+		}
+		if listed {
+			log.Printf("dnsbl rejected ip=%v zone=%s", s.remoteIP, zone)
+			return &smtp.SMTPError{Code: 550, Message: "Client IP listed by DNSBL " + zone}
+		}
 	}
 	s.from = from
 	s.rcpts = nil

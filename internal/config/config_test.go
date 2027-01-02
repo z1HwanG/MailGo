@@ -81,6 +81,27 @@ func TestLoadDMARCEnforce(t *testing.T) {
 	}
 }
 
+func TestLoadSMTPDNSBLZones(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
+	t.Setenv("ADMIN_TOKEN", "tok")
+	t.Setenv("SMTP_DNSBL_ZONES", "")
+	cfg, err := Load()
+	if err != nil || len(cfg.DNSBLZones) != 0 {
+		t.Fatalf("SMTP_DNSBL_ZONES default = %v err = %v, want disabled", cfg.DNSBLZones, err)
+	}
+	t.Setenv("SMTP_DNSBL_ZONES", " BL.Example.Test. , bl2.example.test, bl.example.test ")
+	cfg, err = Load()
+	if err != nil || len(cfg.DNSBLZones) != 2 || cfg.DNSBLZones[0] != "bl.example.test" || cfg.DNSBLZones[1] != "bl2.example.test" {
+		t.Fatalf("SMTP_DNSBL_ZONES parsed = %v err = %v", cfg.DNSBLZones, err)
+	}
+	for _, bad := range []string{"not a zone", "http://bl.example.test", "bad..zone", "-bad.example.test", "singlelabel"} {
+		t.Setenv("SMTP_DNSBL_ZONES", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SMTP_DNSBL_ZONES") {
+			t.Fatalf("Load should reject SMTP_DNSBL_ZONES=%q", bad)
+		}
+	}
+}
+
 func TestLoadAdminTokensAndAllowIPs(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/mailgo")
 	t.Setenv("ADMIN_TOKEN", "old-token, new-token")

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -64,6 +65,9 @@ type Config struct {
 	// DMARCEnforce rejects inbound SMTP mail with a non-empty envelope sender
 	// when DMARC alignment fails under p=reject.
 	DMARCEnforce bool
+
+	// DNSBLZones lists optional DNSBL zones queried for inbound SMTP client IPs.
+	DNSBLZones []string
 }
 
 func env(key, fallback string) string {
@@ -118,6 +122,10 @@ func Load() (Config, error) {
 	dmarcEnforce, err := strconv.ParseBool(env("DMARC_ENFORCE", "false"))
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid DMARC_ENFORCE")
+	}
+	dnsblZones, err := parseDNSBLZones(env("SMTP_DNSBL_ZONES", ""))
+	if err != nil {
+		return Config{}, err
 	}
 	var smtpMaxConnections, smtpConnectionsPerMinute, imapMaxConnections, imapConnectionsPerMinute int
 	if smtpMaxConnections, err = envInt("SMTP_MAX_CONNECTIONS_PER_IP", 20); err != nil {
@@ -179,6 +187,7 @@ func Load() (Config, error) {
 		SMTPAddr:                env("SMTP_ADDR", ":25"),
 		SubmissionAddr:          env("SUBMISSION_ADDR", ":587"),
 		DMARCEnforce:            dmarcEnforce,
+		DNSBLZones:              dnsblZones,
 		IMAPAddr:                env("IMAP_ADDR", ":143"),
 		IMAPSAddr:               env("IMAPS_ADDR", ":993"),
 		TLSCertPath:             env("TLS_CERT_PATH", ""),
@@ -251,4 +260,22 @@ func parseIPPrefixes(raw string) ([]netip.Prefix, error) {
 		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
 	}
 	return out, nil
+}
+
+var dnsblZonePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
+func parseDNSBLZones(raw string) ([]string, error) {
+	var zones []string
+	seen := make(map[string]bool)
+	for _, item := range splitCSV(raw) {
+		zone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(item)), ".")
+		if len(zone) > 253 || !dnsblZonePattern.MatchString(zone) {
+			return nil, fmt.Errorf("invalid SMTP_DNSBL_ZONES")
+		}
+		if !seen[zone] {
+			seen[zone] = true
+			zones = append(zones, zone)
+		}
+	}
+	return zones, nil
 }
